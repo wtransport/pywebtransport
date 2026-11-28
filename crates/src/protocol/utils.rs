@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::io::Cursor;
+use std::net::Ipv6Addr;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tracing::debug;
@@ -16,6 +17,21 @@ const H3_ERROR_RESERVED_MODULO: u64 = 0x1F;
 const H3_ERROR_RESERVED_OFFSET: u64 = 0x21;
 const H3_FIELD_OVERHEAD_SIZE: u64 = 32;
 const WT_ERROR_MAP_DIVISOR: u64 = 0x1E;
+
+pub(super) fn application_error_code(error_code: ErrorCode) -> Option<u32> {
+    if !(ERR_WT_APPLICATION_ERROR_FIRST..=ERR_WT_APPLICATION_ERROR_LAST).contains(&error_code) {
+        return None;
+    }
+
+    if (error_code - H3_ERROR_RESERVED_OFFSET).is_multiple_of(H3_ERROR_RESERVED_MODULO) {
+        return None;
+    }
+
+    let shifted = error_code - ERR_WT_APPLICATION_ERROR_FIRST;
+    let result = shifted - (shifted / H3_ERROR_RESERVED_MODULO);
+
+    u32::try_from(result).ok()
+}
 
 pub(super) fn combine_header<'a>(headers: &'a Headers, key: &[u8]) -> Option<Cow<'a, [u8]>> {
     let values: Vec<&[u8]> = headers
@@ -69,20 +85,15 @@ pub(super) fn find_header<'a>(headers: &'a Headers, key: &[u8]) -> Option<&'a By
     None
 }
 
-pub(super) fn http_code_to_webtransport_code(http_error_code: ErrorCode) -> Option<u32> {
-    if !(ERR_WT_APPLICATION_ERROR_FIRST..=ERR_WT_APPLICATION_ERROR_LAST).contains(&http_error_code)
-    {
-        return None;
-    }
+pub(super) fn h3_error_code(error_code: u32) -> ErrorCode {
+    let error_code = u64::from(error_code);
+    let base = ERR_WT_APPLICATION_ERROR_FIRST;
+    let divisor = WT_ERROR_MAP_DIVISOR;
 
-    if (http_error_code - H3_ERROR_RESERVED_OFFSET).is_multiple_of(H3_ERROR_RESERVED_MODULO) {
-        return None;
-    }
+    let shifted = base + error_code;
+    let offset = error_code / divisor;
 
-    let shifted = http_error_code - ERR_WT_APPLICATION_ERROR_FIRST;
-    let result = shifted - (shifted / H3_ERROR_RESERVED_MODULO);
-
-    u32::try_from(result).ok()
+    shifted + offset
 }
 
 pub(super) fn is_connection_specific_header(key: &[u8], value: &[u8], is_request: bool) -> bool {
@@ -106,13 +117,51 @@ pub(super) fn is_unidirectional_stream(stream_id: StreamId) -> bool {
     (stream_id & QUIC_STREAM_DIRECTION_MASK) != 0
 }
 
+pub(super) fn is_valid_authority(authority: &[u8]) -> bool {
+    let host_port = match authority.iter().position(|&byte| byte == b'@') {
+        Some(index) => match authority.split_at(index) {
+            (userinfo, [_, host_port @ ..]) if is_valid_uri_component(userinfo, b":") => host_port,
+            _ => return false,
+        },
+        None => authority,
+    };
+
+    parse_host_port(host_port).is_some()
+}
+
 pub(super) fn is_valid_header(key: &[u8], value: &[u8]) -> bool {
     let name = key.strip_prefix(b":").unwrap_or(key);
 
-    !name.is_empty()
-        && name.iter().all(|&byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
+    is_valid_token(name)
+        && !name.iter().any(u8::is_ascii_uppercase)
+        && !matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t'])
+        && value
+            .iter()
+            .all(|&byte| matches!(byte, b'\t' | b' '..=b'~' | 0x80..=0xFF))
+}
+
+pub(super) fn is_valid_path(path: &[u8]) -> bool {
+    path.starts_with(b"/") && is_valid_uri_component(path, b"/:?@")
+}
+
+pub(super) fn is_valid_scheme(scheme: &[u8]) -> bool {
+    matches!(
+        scheme,
+        [first, rest @ ..] if first.is_ascii_alphabetic()
+            && rest
+                .iter()
+                .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    )
+}
+
+pub(super) fn is_valid_session_id(session_id: SessionId) -> bool {
+    (session_id & (QUIC_STREAM_DIRECTION_MASK | QUIC_STREAM_INITIATOR_MASK)) == 0
+}
+
+pub(super) fn is_valid_token(token: &[u8]) -> bool {
+    !token.is_empty()
+        && token.iter().all(|&byte| {
+            byte.is_ascii_alphanumeric()
                 || matches!(
                     byte,
                     b'!' | b'#'
@@ -131,14 +180,6 @@ pub(super) fn is_valid_header(key: &[u8], value: &[u8]) -> bool {
                         | b'~'
                 )
         })
-        && !matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t'])
-        && value
-            .iter()
-            .all(|&byte| matches!(byte, b'\t' | b' '..=b'~' | 0x80..=0xFF))
-}
-
-pub(super) fn is_valid_session_id(session_id: SessionId) -> bool {
-    (session_id & (QUIC_STREAM_DIRECTION_MASK | QUIC_STREAM_INITIATOR_MASK)) == 0
 }
 
 pub(super) fn is_valid_user_headers(headers: &Headers, is_request: bool) -> bool {
@@ -155,6 +196,24 @@ pub(super) fn is_valid_user_headers(headers: &Headers, is_request: bool) -> bool
                     b"content-length" | WT_AVAILABLE_PROTOCOLS | WT_PROTOCOL
                 ))
     })
+}
+
+pub(super) fn parse_host_port(host_port: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let host_length = match host_port {
+        [b'[', ..] => host_port.iter().position(|&byte| byte == b']')? + 1,
+        _ => host_port
+            .iter()
+            .position(|&byte| byte == b':')
+            .unwrap_or(host_port.len()),
+    };
+    let (host, port) = match host_port.split_at(host_length) {
+        (host, []) => (host, None),
+        (host, [b':', port @ ..]) => (host, Some(port)),
+        _ => return None,
+    };
+
+    (is_valid_host(host) && port.is_none_or(|port| port.iter().all(u8::is_ascii_digit)))
+        .then_some((host, port))
 }
 
 pub(super) fn parse_wt_protocol_list(header: &[u8]) -> Option<Vec<String>> {
@@ -245,17 +304,6 @@ pub(super) fn varint_length(value: u64) -> usize {
     } else {
         8
     }
-}
-
-pub(super) fn webtransport_code_to_http_code(application_error_code: u32) -> ErrorCode {
-    let application_error_code = u64::from(application_error_code);
-    let base = ERR_WT_APPLICATION_ERROR_FIRST;
-    let divisor = WT_ERROR_MAP_DIVISOR;
-
-    let shifted = base + application_error_code;
-    let offset = application_error_code / divisor;
-
-    shifted + offset
 }
 
 pub(super) fn write_varint(buffer: &mut BytesMut, value: u64) -> Option<()> {
@@ -431,6 +479,69 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
     }
 
     Some(())
+}
+
+fn is_valid_host(host: &[u8]) -> bool {
+    match host {
+        [b'[', b'v' | b'V', rest @ .., b']'] => {
+            let version_length = rest
+                .iter()
+                .take_while(|byte| byte.is_ascii_hexdigit())
+                .count();
+
+            matches!(
+                rest.split_at(version_length),
+                ([_, ..], [b'.', address @ ..])
+                    if !address.is_empty()
+                        && !address.contains(&b'%')
+                        && is_valid_uri_component(address, b":")
+            )
+        }
+        [b'[', address @ .., b']'] => {
+            str::from_utf8(address).is_ok_and(|address| address.parse::<Ipv6Addr>().is_ok())
+        }
+        _ => is_valid_uri_component(host, b""),
+    }
+}
+
+fn is_valid_uri_component(component: &[u8], delimiters: &[u8]) -> bool {
+    let mut bytes = component.iter();
+
+    while let Some(&byte) = bytes.next() {
+        let is_valid = match byte {
+            b'%' => {
+                bytes.next().is_some_and(u8::is_ascii_hexdigit)
+                    && bytes.next().is_some_and(u8::is_ascii_hexdigit)
+            }
+            _ => {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'$'
+                            | b'&'
+                            | b'\''
+                            | b'('
+                            | b')'
+                            | b'*'
+                            | b'+'
+                            | b','
+                            | b'-'
+                            | b'.'
+                            | b';'
+                            | b'='
+                            | b'_'
+                            | b'~'
+                    )
+                    || delimiters.contains(&byte)
+            }
+        };
+
+        if !is_valid {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn parse_string(cursor: &mut Cursor<&[u8]>) -> Option<String> {

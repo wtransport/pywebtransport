@@ -47,12 +47,12 @@ fn test_abort_bidirectional_success(mut fixture_stream: Stream) {
         ]
     ));
     assert_eq!(fixture_stream.send_state, Some(StreamSendState::ResetSent));
-    assert_eq!(fixture_stream.send_error_code, Some(500));
+    assert_eq!(fixture_stream.send_error_code, None);
     assert_eq!(
         fixture_stream.receive_state,
         Some(StreamReceiveState::ResetRead)
     );
-    assert_eq!(fixture_stream.receive_error_code, Some(500));
+    assert_eq!(fixture_stream.receive_error_code, None);
     assert!(fixture_stream.is_closed());
 }
 
@@ -67,17 +67,17 @@ fn test_abort_fails_pending_requests_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::ResetQuicStream { .. },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 1,
                 source: ErrorSource::Stream,
-                error_code: Some(500),
+                error_code: None,
                 ..
             },
             Effect::StopQuicStream { .. },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 2,
                 source: ErrorSource::Stream,
-                error_code: Some(500),
+                error_code: None,
                 ..
             }
         ]
@@ -94,8 +94,8 @@ fn test_abort_on_terminated_stream_idempotency_success(mut fixture_stream: Strea
     let effects = fixture_stream.abort(600);
 
     assert!(effects.is_empty());
-    assert_eq!(fixture_stream.send_error_code, Some(500));
-    assert_eq!(fixture_stream.receive_error_code, Some(500));
+    assert_eq!(fixture_stream.send_error_code, None);
+    assert_eq!(fixture_stream.receive_error_code, None);
 }
 
 #[rstest]
@@ -131,76 +131,6 @@ fn test_abort_send_only_success() {
 }
 
 #[rstest]
-fn test_complete_write_continues_partial_request_success(mut fixture_stream: Stream) {
-    fixture_stream.write(1, Bytes::from_static(b"long data"), false, 4);
-
-    let (effects, sent) = fixture_stream.complete_write(100);
-
-    assert_eq!(sent, 5);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::SendQuicData {
-            data,
-            end_stream: false,
-            ..
-        }] if data.as_ref() == b" data"
-    ));
-    assert_eq!(fixture_stream.pending_write_request, Some(1));
-    assert_eq!(fixture_stream.write_buffer_size, 0);
-}
-
-#[rstest]
-fn test_complete_write_flushes_next_request_success(mut fixture_stream: Stream) {
-    fixture_stream.write(1, Bytes::from_static(b"first"), false, 100);
-    fixture_stream.write(2, Bytes::from_static(b"second"), false, 100);
-
-    let (effects, sent) = fixture_stream.complete_write(100);
-
-    assert_eq!(sent, 6);
-    assert!(matches!(
-        effects.as_slice(),
-        [
-            Effect::NotifyRequestDone {
-                request_id: 1,
-                result: RequestResult::None,
-            },
-            Effect::SendQuicData { data, .. }
-        ] if data.as_ref() == b"second"
-    ));
-    assert_eq!(fixture_stream.pending_write_request, Some(2));
-}
-
-#[rstest]
-fn test_complete_write_without_pending_request_no_op_success(mut fixture_stream: Stream) {
-    let (effects, sent) = fixture_stream.complete_write(100);
-
-    assert_eq!(sent, 0);
-    assert!(effects.is_empty());
-}
-
-#[rstest]
-fn test_diagnose_snapshot_generation_success(mut fixture_stream: Stream) {
-    fixture_stream.reset(1, 404);
-
-    let effects = fixture_stream.diagnose(2);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::NotifyRequestDone {
-            request_id: 2,
-            result: RequestResult::StreamDiagnostics(diagnostics),
-        }] if diagnostics.stream_id == 0
-            && diagnostics.session_id == 0
-            && diagnostics.direction == StreamDirection::Bidirectional
-            && !diagnostics.is_peer_initiated
-            && diagnostics.receive_error_code.is_none()
-            && diagnostics.receive_state == Some(StreamReceiveState::Receive)
-            && diagnostics.send_error_code == Some(404)
-            && diagnostics.send_state == Some(StreamSendState::ResetSent)
-    ));
-}
-
-#[rstest]
 fn test_flush_writes_empty_buffer_no_op_success(mut fixture_stream: Stream) {
     let (effects, sent) = fixture_stream.flush_writes(100);
 
@@ -209,7 +139,7 @@ fn test_flush_writes_empty_buffer_no_op_success(mut fixture_stream: Stream) {
 }
 
 #[rstest]
-fn test_flush_writes_empty_fin_without_credit_success(mut fixture_stream: Stream) {
+fn test_flush_writes_empty_end_stream_without_credit_success(mut fixture_stream: Stream) {
     fixture_stream
         .write_buffer
         .push_back((Bytes::new(), 1, true));
@@ -219,7 +149,7 @@ fn test_flush_writes_empty_fin_without_credit_success(mut fixture_stream: Stream
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::SendQuicData {
+        [Effect::SendQuicStreamData {
             end_stream: true,
             ..
         }]
@@ -237,11 +167,33 @@ fn test_flush_writes_without_credit_keeps_buffer_success(mut fixture_stream: Str
     assert!(effects.is_empty());
     assert_eq!(fixture_stream.write_buffer.len(), 1);
     assert_eq!(fixture_stream.write_buffer_size, 4);
-    assert!(fixture_stream.pending_write_request.is_none());
+    assert!(fixture_stream.pending_write_request_id.is_none());
 }
 
 #[rstest]
-fn test_handle_data_acknowledged_before_fin_no_op_success(mut fixture_stream: Stream) {
+fn test_get_diagnostics_snapshot_generation_success(mut fixture_stream: Stream) {
+    fixture_stream.reset(1, 404);
+
+    let effects = fixture_stream.get_diagnostics(2);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CompleteUserRequest {
+            request_id: 2,
+            result: RequestResult::StreamDiagnostics(diagnostics),
+        }] if diagnostics.stream_id == 0
+            && diagnostics.session_id == 0
+            && diagnostics.direction == StreamDirection::Bidirectional
+            && !diagnostics.is_peer_initiated
+            && diagnostics.receive_error_code.is_none()
+            && diagnostics.receive_state == Some(StreamReceiveState::Receive)
+            && diagnostics.send_error_code == Some(404)
+            && diagnostics.send_state == Some(StreamSendState::ResetSent)
+    ));
+}
+
+#[rstest]
+fn test_handle_data_acknowledged_before_end_stream_no_op_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"data"), false, 100);
 
     fixture_stream.handle_data_acknowledged();
@@ -259,6 +211,54 @@ fn test_handle_data_acknowledged_completes_sending_part_success(mut fixture_stre
         fixture_stream.send_state,
         Some(StreamSendState::DataReceived)
     );
+}
+
+#[rstest]
+fn test_handle_data_sent_continues_partial_request_success(mut fixture_stream: Stream) {
+    fixture_stream.write(1, Bytes::from_static(b"long data"), false, 4);
+
+    let (effects, sent) = fixture_stream.handle_data_sent(100);
+
+    assert_eq!(sent, 5);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SendQuicStreamData {
+            data,
+            end_stream: false,
+            ..
+        }] if data.as_ref() == b" data"
+    ));
+    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
+    assert_eq!(fixture_stream.write_buffer_size, 0);
+}
+
+#[rstest]
+fn test_handle_data_sent_flushes_next_request_success(mut fixture_stream: Stream) {
+    fixture_stream.write(1, Bytes::from_static(b"first"), false, 100);
+    fixture_stream.write(2, Bytes::from_static(b"second"), false, 100);
+
+    let (effects, sent) = fixture_stream.handle_data_sent(100);
+
+    assert_eq!(sent, 6);
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::CompleteUserRequest {
+                request_id: 1,
+                result: RequestResult::None,
+            },
+            Effect::SendQuicStreamData { data, .. }
+        ] if data.as_ref() == b"second"
+    ));
+    assert_eq!(fixture_stream.pending_write_request_id, Some(2));
+}
+
+#[rstest]
+fn test_handle_data_sent_without_pending_request_no_op_success(mut fixture_stream: Stream) {
+    let (effects, sent) = fixture_stream.handle_data_sent(100);
+
+    assert_eq!(sent, 0);
+    assert!(effects.is_empty());
 }
 
 #[rstest]
@@ -333,58 +333,58 @@ fn test_new_stream_initialization_success(
 }
 
 #[rstest]
-fn test_read_after_fin_consumed_returns_eof_success(mut fixture_stream: Stream) {
-    fixture_stream.receive_state = Some(StreamReceiveState::DataRead);
-
-    let effects = fixture_stream.read(1, 100);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::NotifyRequestDone {
-            request_id: 1,
-            result: RequestResult::ReadData(read_data),
-        }] if read_data.is_empty()
-    ));
-    assert_eq!(
-        fixture_stream.receive_state,
-        Some(StreamReceiveState::DataRead)
-    );
-}
-
-#[rstest]
-fn test_read_after_fin_received_consumes_eof_success(mut fixture_stream: Stream) {
-    fixture_stream.receive_data(Bytes::new(), true);
-
-    let effects = fixture_stream.read(1, 100);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::NotifyRequestDone {
-            request_id: 1,
-            result: RequestResult::ReadData(read_data),
-        }] if read_data.is_empty()
-    ));
-    assert_eq!(
-        fixture_stream.receive_state,
-        Some(StreamReceiveState::DataRead)
-    );
-}
-
-#[rstest]
 fn test_read_after_reset_fails_with_peer_error_code(mut fixture_stream: Stream) {
-    fixture_stream.receive_reset(utils::webtransport_code_to_http_code(0x100));
+    fixture_stream.receive_reset(utils::h3_error_code(0x100));
 
     let effects = fixture_stream.read(1, 100);
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 1,
             source: ErrorSource::Stream,
             error_code: Some(0x100),
             ..
         }]
     ));
+}
+
+#[rstest]
+fn test_read_after_stream_ended_consumed_returns_eof_success(mut fixture_stream: Stream) {
+    fixture_stream.receive_state = Some(StreamReceiveState::DataRead);
+
+    let effects = fixture_stream.read(1, 100);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CompleteUserRequest {
+            request_id: 1,
+            result: RequestResult::StreamData(read_data),
+        }] if read_data.is_empty()
+    ));
+    assert_eq!(
+        fixture_stream.receive_state,
+        Some(StreamReceiveState::DataRead)
+    );
+}
+
+#[rstest]
+fn test_read_after_stream_ended_received_consumes_eof_success(mut fixture_stream: Stream) {
+    fixture_stream.receive_data(Bytes::new(), true);
+
+    let effects = fixture_stream.read(1, 100);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CompleteUserRequest {
+            request_id: 1,
+            result: RequestResult::StreamData(read_data),
+        }] if read_data.is_empty()
+    ));
+    assert_eq!(
+        fixture_stream.receive_state,
+        Some(StreamReceiveState::DataRead)
+    );
 }
 
 #[rstest]
@@ -401,12 +401,12 @@ fn test_read_queues_request_while_another_is_pending_success(mut fixture_stream:
 }
 
 #[rstest]
-fn test_read_requests_quic_data_success(mut fixture_stream: Stream) {
+fn test_read_requests_quic_stream_data_success(mut fixture_stream: Stream) {
     let effects = fixture_stream.read(1, 100);
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::ReceiveQuicData {
+        [Effect::ReceiveQuicStreamData {
             stream_id: 0,
             max_size: 100,
         }]
@@ -422,7 +422,7 @@ fn test_read_send_only_fails() {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 1,
             source: ErrorSource::Stream,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -432,15 +432,15 @@ fn test_read_send_only_fails() {
 }
 
 #[rstest]
-fn test_read_zero_size_after_fin_received_keeps_eof_success(mut fixture_stream: Stream) {
+fn test_read_zero_size_after_stream_ended_received_keeps_eof_success(mut fixture_stream: Stream) {
     fixture_stream.receive_data(Bytes::new(), true);
 
     let effects = fixture_stream.read(1, 0);
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestDone {
-            result: RequestResult::ReadData(read_data),
+        [Effect::CompleteUserRequest {
+            result: RequestResult::StreamData(read_data),
             ..
         }] if read_data.is_empty()
     ));
@@ -456,16 +456,16 @@ fn test_read_zero_size_returns_empty_success(mut fixture_stream: Stream) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestDone {
+        [Effect::CompleteUserRequest {
             request_id: 1,
-            result: RequestResult::ReadData(read_data),
+            result: RequestResult::StreamData(read_data),
         }] if read_data.is_empty()
     ));
     assert!(fixture_stream.pending_read_requests.is_empty());
 }
 
 #[rstest]
-fn test_receive_data_after_fin_ignored(mut fixture_stream: Stream) {
+fn test_receive_data_after_stream_ended_ignored(mut fixture_stream: Stream) {
     fixture_stream.receive_data(Bytes::new(), true);
 
     let effects = fixture_stream.receive_data(Bytes::from_static(b"ignore"), false);
@@ -481,90 +481,12 @@ fn test_receive_data_delivers_to_pending_read_success(mut fixture_stream: Stream
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestDone {
+        [Effect::CompleteUserRequest {
             request_id: 1,
-            result: RequestResult::ReadData(read_data),
+            result: RequestResult::StreamData(read_data),
         }] if read_data.as_ref() == b"incoming"
     ));
     assert!(fixture_stream.pending_read_requests.is_empty());
-}
-
-#[rstest]
-fn test_receive_data_fin_with_data_drains_remaining_pending_reads_success(
-    mut fixture_stream: Stream,
-) {
-    fixture_stream.read(1, 100);
-    fixture_stream.read(2, 100);
-
-    let effects = fixture_stream.receive_data(Bytes::from_static(b"final"), true);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [
-            Effect::NotifyRequestDone {
-                request_id: 1,
-                result: RequestResult::ReadData(first_read_data),
-            },
-            Effect::NotifyRequestDone {
-                request_id: 2,
-                result: RequestResult::ReadData(second_read_data),
-            }
-        ] if first_read_data.as_ref() == b"final" && second_read_data.is_empty()
-    ));
-    assert_eq!(
-        fixture_stream.receive_state,
-        Some(StreamReceiveState::DataRead)
-    );
-    assert!(fixture_stream.pending_read_requests.is_empty());
-}
-
-#[rstest]
-fn test_receive_data_fin_with_data_keeps_eof_for_next_read_success(mut fixture_stream: Stream) {
-    fixture_stream.read(1, 100);
-
-    let effects = fixture_stream.receive_data(Bytes::from_static(b"final"), true);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::NotifyRequestDone {
-            request_id: 1,
-            result: RequestResult::ReadData(read_data),
-        }] if read_data.as_ref() == b"final"
-    ));
-    assert_eq!(
-        fixture_stream.receive_state,
-        Some(StreamReceiveState::DataReceived)
-    );
-}
-
-#[rstest]
-fn test_receive_data_fin_without_data_delivers_eof_success(mut fixture_stream: Stream) {
-    fixture_stream.read(1, 100);
-
-    let effects = fixture_stream.receive_data(Bytes::new(), true);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::NotifyRequestDone {
-            request_id: 1,
-            result: RequestResult::ReadData(read_data),
-        }] if read_data.is_empty()
-    ));
-    assert_eq!(
-        fixture_stream.receive_state,
-        Some(StreamReceiveState::DataRead)
-    );
-}
-
-#[rstest]
-fn test_receive_data_fin_without_pending_read_success(mut fixture_stream: Stream) {
-    let effects = fixture_stream.receive_data(Bytes::new(), true);
-
-    assert!(effects.is_empty());
-    assert_eq!(
-        fixture_stream.receive_state,
-        Some(StreamReceiveState::DataReceived)
-    );
 }
 
 #[rstest]
@@ -577,8 +499,8 @@ fn test_receive_data_requests_data_for_next_pending_read_success(mut fixture_str
     assert!(matches!(
         effects.as_slice(),
         [
-            Effect::NotifyRequestDone { request_id: 1, .. },
-            Effect::ReceiveQuicData {
+            Effect::CompleteUserRequest { request_id: 1, .. },
+            Effect::ReceiveQuicStreamData {
                 stream_id: 0,
                 max_size: 50,
             }
@@ -587,6 +509,86 @@ fn test_receive_data_requests_data_for_next_pending_read_success(mut fixture_str
     assert_eq!(
         fixture_stream.pending_read_requests,
         VecDeque::from([(2, 50)])
+    );
+}
+
+#[rstest]
+fn test_receive_data_stream_ended_with_data_drains_remaining_pending_reads_success(
+    mut fixture_stream: Stream,
+) {
+    fixture_stream.read(1, 100);
+    fixture_stream.read(2, 100);
+
+    let effects = fixture_stream.receive_data(Bytes::from_static(b"final"), true);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::CompleteUserRequest {
+                request_id: 1,
+                result: RequestResult::StreamData(first_read_data),
+            },
+            Effect::CompleteUserRequest {
+                request_id: 2,
+                result: RequestResult::StreamData(second_read_data),
+            }
+        ] if first_read_data.as_ref() == b"final" && second_read_data.is_empty()
+    ));
+    assert_eq!(
+        fixture_stream.receive_state,
+        Some(StreamReceiveState::DataRead)
+    );
+    assert!(fixture_stream.pending_read_requests.is_empty());
+}
+
+#[rstest]
+fn test_receive_data_stream_ended_with_data_keeps_eof_for_next_read_success(
+    mut fixture_stream: Stream,
+) {
+    fixture_stream.read(1, 100);
+
+    let effects = fixture_stream.receive_data(Bytes::from_static(b"final"), true);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CompleteUserRequest {
+            request_id: 1,
+            result: RequestResult::StreamData(read_data),
+        }] if read_data.as_ref() == b"final"
+    ));
+    assert_eq!(
+        fixture_stream.receive_state,
+        Some(StreamReceiveState::DataReceived)
+    );
+}
+
+#[rstest]
+fn test_receive_data_stream_ended_without_data_delivers_eof_success(mut fixture_stream: Stream) {
+    fixture_stream.read(1, 100);
+
+    let effects = fixture_stream.receive_data(Bytes::new(), true);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CompleteUserRequest {
+            request_id: 1,
+            result: RequestResult::StreamData(read_data),
+        }] if read_data.is_empty()
+    ));
+    assert_eq!(
+        fixture_stream.receive_state,
+        Some(StreamReceiveState::DataRead)
+    );
+}
+
+#[rstest]
+fn test_receive_data_stream_ended_without_pending_read_success(mut fixture_stream: Stream) {
+    let effects = fixture_stream.receive_data(Bytes::new(), true);
+
+    assert!(effects.is_empty());
+    assert_eq!(
+        fixture_stream.receive_state,
+        Some(StreamReceiveState::DataReceived)
     );
 }
 
@@ -602,7 +604,7 @@ fn test_receive_data_without_pending_read_no_op_success(mut fixture_stream: Stre
 }
 
 #[rstest]
-fn test_receive_reset_after_fin_consumed_ignored(mut fixture_stream: Stream) {
+fn test_receive_reset_after_stream_ended_consumed_ignored(mut fixture_stream: Stream) {
     fixture_stream.receive_state = Some(StreamReceiveState::DataRead);
 
     let effects = fixture_stream.receive_reset(0x100);
@@ -619,7 +621,7 @@ fn test_receive_reset_fails_pending_reads_success(mut fixture_stream: Stream) {
     fixture_stream.read(1, 100);
     fixture_stream.read(2, 100);
 
-    let effects = fixture_stream.receive_reset(utils::webtransport_code_to_http_code(0x100));
+    let effects = fixture_stream.receive_reset(utils::h3_error_code(0x100));
 
     assert!(matches!(
         effects.as_slice(),
@@ -629,13 +631,13 @@ fn test_receive_reset_fails_pending_reads_success(mut fixture_stream: Stream) {
                 error_code: Some(0x100),
                 ..
             },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 1,
                 source: ErrorSource::Stream,
                 error_code: Some(0x100),
                 ..
             },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 2,
                 source: ErrorSource::Stream,
                 error_code: Some(0x100),
@@ -652,9 +654,9 @@ fn test_receive_reset_fails_pending_reads_success(mut fixture_stream: Stream) {
 
 #[rstest]
 fn test_receive_reset_on_reset_read_idempotency_success(mut fixture_stream: Stream) {
-    fixture_stream.receive_reset(utils::webtransport_code_to_http_code(0x100));
+    fixture_stream.receive_reset(utils::h3_error_code(0x100));
 
-    let effects = fixture_stream.receive_reset(utils::webtransport_code_to_http_code(0x200));
+    let effects = fixture_stream.receive_reset(utils::h3_error_code(0x200));
 
     assert!(effects.is_empty());
     assert_eq!(fixture_stream.receive_error_code, Some(0x100));
@@ -701,9 +703,9 @@ fn test_receive_stop_sending_after_data_acknowledged_ignored(mut fixture_stream:
 #[rstest]
 fn test_receive_stop_sending_fails_pending_write_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"data"), true, 100);
-    let network_code = utils::webtransport_code_to_http_code(0x100);
+    let h3_error_code = utils::h3_error_code(0x100);
 
-    let effects = fixture_stream.receive_stop_sending(network_code);
+    let effects = fixture_stream.receive_stop_sending(h3_error_code);
 
     assert!(matches!(
         effects.as_slice(),
@@ -714,15 +716,15 @@ fn test_receive_stop_sending_fails_pending_write_success(mut fixture_stream: Str
                 ..
             },
             Effect::ResetQuicStream { error_code, .. },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 1,
                 source: ErrorSource::Stream,
                 error_code: Some(0x100),
                 ..
             }
-        ] if *error_code == network_code
+        ] if *error_code == h3_error_code
     ));
-    assert!(fixture_stream.pending_write_request.is_none());
+    assert!(fixture_stream.pending_write_request_id.is_none());
 }
 
 #[rstest]
@@ -746,9 +748,9 @@ fn test_receive_stop_sending_receive_only_ignored() {
 
 #[rstest]
 fn test_receive_stop_sending_success(mut fixture_stream: Stream) {
-    let network_code = utils::webtransport_code_to_http_code(0x100);
+    let h3_error_code = utils::h3_error_code(0x100);
 
-    let effects = fixture_stream.receive_stop_sending(network_code);
+    let effects = fixture_stream.receive_stop_sending(h3_error_code);
 
     assert!(matches!(
         effects.as_slice(),
@@ -759,7 +761,7 @@ fn test_receive_stop_sending_success(mut fixture_stream: Stream) {
                 ..
             },
             Effect::ResetQuicStream { error_code, .. }
-        ] if *error_code == network_code
+        ] if *error_code == h3_error_code
     ));
     assert_eq!(fixture_stream.send_state, Some(StreamSendState::ResetSent));
     assert_eq!(fixture_stream.send_error_code, Some(0x100));
@@ -776,19 +778,19 @@ fn test_reset_fails_buffered_and_pending_writes_success(mut fixture_stream: Stre
         effects.as_slice(),
         [
             Effect::ResetQuicStream { .. },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 1,
                 source: ErrorSource::Stream,
                 error_code: Some(404),
                 ..
             },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 2,
                 source: ErrorSource::Stream,
                 error_code: Some(404),
                 ..
             },
-            Effect::NotifyRequestDone {
+            Effect::CompleteUserRequest {
                 request_id: 3,
                 result: RequestResult::None,
             }
@@ -808,8 +810,8 @@ fn test_reset_fails_partially_sent_write_once_success(mut fixture_stream: Stream
         effects.as_slice(),
         [
             Effect::ResetQuicStream { .. },
-            Effect::NotifyRequestFailed { request_id: 1, .. },
-            Effect::NotifyRequestDone { request_id: 2, .. }
+            Effect::FailUserRequest { request_id: 1, .. },
+            Effect::CompleteUserRequest { request_id: 2, .. }
         ]
     ));
 }
@@ -822,11 +824,11 @@ fn test_reset_local_command_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::ResetQuicStream { error_code, .. },
-            Effect::NotifyRequestDone {
+            Effect::CompleteUserRequest {
                 request_id: 1,
                 result: RequestResult::None,
             }
-        ] if *error_code == utils::webtransport_code_to_http_code(404)
+        ] if *error_code == utils::h3_error_code(404)
     ));
     assert_eq!(fixture_stream.send_state, Some(StreamSendState::ResetSent));
     assert_eq!(fixture_stream.send_error_code, Some(404));
@@ -843,10 +845,10 @@ fn test_reset_local_command_with_invalid_code_fallbacks_to_first(mut fixture_str
                 error_code: ERR_WT_APPLICATION_ERROR_FIRST,
                 ..
             },
-            Effect::NotifyRequestDone { request_id: 1, .. }
+            Effect::CompleteUserRequest { request_id: 1, .. }
         ]
     ));
-    assert_eq!(fixture_stream.send_error_code, Some(u64::MAX));
+    assert_eq!(fixture_stream.send_error_code, Some(0));
 }
 
 #[rstest]
@@ -857,7 +859,7 @@ fn test_reset_on_reset_sent_idempotency_success(mut fixture_stream: Stream) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestDone {
+        [Effect::CompleteUserRequest {
             request_id: 2,
             result: RequestResult::None,
         }]
@@ -873,7 +875,7 @@ fn test_reset_receive_only_fails() {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 1,
             source: ErrorSource::Stream,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -883,14 +885,16 @@ fn test_reset_receive_only_fails() {
 }
 
 #[rstest]
-fn test_stop_after_fin_received_terminates_without_frame_success(mut fixture_stream: Stream) {
+fn test_stop_after_stream_ended_received_terminates_without_frame_success(
+    mut fixture_stream: Stream,
+) {
     fixture_stream.receive_data(Bytes::new(), true);
 
     let effects = fixture_stream.stop(1, 500);
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestDone {
+        [Effect::CompleteUserRequest {
             request_id: 1,
             result: RequestResult::None,
         }]
@@ -912,17 +916,17 @@ fn test_stop_local_command_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::StopQuicStream { error_code, .. },
-            Effect::NotifyRequestFailed {
+            Effect::FailUserRequest {
                 request_id: 9,
                 source: ErrorSource::Stream,
                 error_code: Some(500),
                 ..
             },
-            Effect::NotifyRequestDone {
+            Effect::CompleteUserRequest {
                 request_id: 1,
                 result: RequestResult::None,
             }
-        ] if *error_code == utils::webtransport_code_to_http_code(500)
+        ] if *error_code == utils::h3_error_code(500)
     ));
     assert_eq!(
         fixture_stream.receive_state,
@@ -942,10 +946,10 @@ fn test_stop_local_command_with_invalid_code_fallbacks_to_first(mut fixture_stre
                 error_code: ERR_WT_APPLICATION_ERROR_FIRST,
                 ..
             },
-            Effect::NotifyRequestDone { request_id: 1, .. }
+            Effect::CompleteUserRequest { request_id: 1, .. }
         ]
     ));
-    assert_eq!(fixture_stream.receive_error_code, Some(u64::MAX));
+    assert_eq!(fixture_stream.receive_error_code, Some(0));
 }
 
 #[rstest]
@@ -956,7 +960,7 @@ fn test_stop_on_reset_read_idempotency_success(mut fixture_stream: Stream) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestDone {
+        [Effect::CompleteUserRequest {
             request_id: 2,
             result: RequestResult::None,
         }]
@@ -972,7 +976,7 @@ fn test_stop_send_only_fails() {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 1,
             source: ErrorSource::Stream,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -982,7 +986,7 @@ fn test_stop_send_only_fails() {
 }
 
 #[rstest]
-fn test_write_after_fin_buffered_fails(mut fixture_stream: Stream) {
+fn test_write_after_end_stream_buffered_fails(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"data"), true, 0);
 
     let (effects, sent) = fixture_stream.write(2, Bytes::from_static(b"more"), false, 100);
@@ -990,7 +994,7 @@ fn test_write_after_fin_buffered_fails(mut fixture_stream: Stream) {
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 2,
             source: ErrorSource::Stream,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -1010,7 +1014,7 @@ fn test_write_buffer_overflow_error_success(mut fixture_stream: Stream) {
     assert_eq!(fixture_stream.write_buffer_size, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 1,
             source: ErrorSource::Stream,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -1020,7 +1024,7 @@ fn test_write_buffer_overflow_error_success(mut fixture_stream: Stream) {
 }
 
 #[rstest]
-fn test_write_empty_fin_after_fin_sent_no_op_success(mut fixture_stream: Stream) {
+fn test_write_empty_end_stream_after_end_stream_sent_no_op_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::new(), true, 0);
 
     let (effects, sent) = fixture_stream.write(2, Bytes::new(), true, 100);
@@ -1028,7 +1032,7 @@ fn test_write_empty_fin_after_fin_sent_no_op_success(mut fixture_stream: Stream)
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestDone {
+        [Effect::CompleteUserRequest {
             request_id: 2,
             result: RequestResult::None,
         }]
@@ -1036,20 +1040,20 @@ fn test_write_empty_fin_after_fin_sent_no_op_success(mut fixture_stream: Stream)
 }
 
 #[rstest]
-fn test_write_empty_fin_success(mut fixture_stream: Stream) {
+fn test_write_empty_end_stream_success(mut fixture_stream: Stream) {
     let (effects, sent) = fixture_stream.write(1, Bytes::new(), true, 0);
 
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::SendQuicData {
+        [Effect::SendQuicStreamData {
             data,
             end_stream: true,
             ..
         }] if data.is_empty()
     ));
     assert_eq!(fixture_stream.send_state, Some(StreamSendState::DataSent));
-    assert_eq!(fixture_stream.pending_write_request, Some(1));
+    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
 }
 
 #[rstest]
@@ -1062,13 +1066,13 @@ fn test_write_full_credit_immediate_send_success(mut fixture_stream: Stream) {
     assert_eq!(fixture_stream.write_buffer_size, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::SendQuicData {
+        [Effect::SendQuicStreamData {
             stream_id: 0,
             data: sent_data,
             end_stream: false,
         }] if sent_data == &data
     ));
-    assert_eq!(fixture_stream.pending_write_request, Some(1));
+    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
 }
 
 #[rstest]
@@ -1089,7 +1093,7 @@ fn test_write_on_reset_sent_fails(mut fixture_stream: Stream) {
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 2,
             source: ErrorSource::Stream,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -1106,7 +1110,7 @@ fn test_write_partial_credit_buffering_success(mut fixture_stream: Stream) {
     assert_eq!(fixture_stream.write_buffer_size, 6);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::SendQuicData {
+        [Effect::SendQuicStreamData {
             data,
             end_stream: false,
             ..
@@ -1124,7 +1128,7 @@ fn test_write_receive_only_fails() {
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::NotifyRequestFailed {
+        [Effect::FailUserRequest {
             request_id: 1,
             source: ErrorSource::Stream,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -1142,5 +1146,5 @@ fn test_write_while_write_pending_buffers_success(mut fixture_stream: Stream) {
     assert_eq!(sent, 0);
     assert!(effects.is_empty());
     assert_eq!(fixture_stream.write_buffer_size, 6);
-    assert_eq!(fixture_stream.pending_write_request, Some(1));
+    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
 }

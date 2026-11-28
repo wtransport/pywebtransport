@@ -96,6 +96,7 @@ class TestStreamThroughput:
         async def run_scenario() -> int:
             async with WebTransportClient(config=client_config) as client:
                 async with await client.connect(url=url) as session:
+                    await session.wait_ready()
                     results = await asyncio.gather(*[stream_handler(session) for _ in range(STREAMS_PER_ROUND)])
                     return sum(results)
 

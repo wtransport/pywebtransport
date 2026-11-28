@@ -22,10 +22,10 @@ from pywebtransport import (
     WebTransportStream,
 )
 from pywebtransport._controller.events import (
-    UserDiagnoseStream,
+    UserGetStreamDiagnostics,
     UserReadStream,
     UserResetStream,
-    UserStopSending,
+    UserStopStream,
     UserWriteStream,
 )
 from pywebtransport.stream import StreamDiagnostics, _ensure_buffer
@@ -133,7 +133,7 @@ class TestWebTransportStream:
         mock_connection._execute_request.assert_awaited_once()
         kwargs = mock_connection._execute_request.call_args.kwargs
         event = kwargs["event_factory"](123)
-        assert isinstance(event, UserDiagnoseStream)
+        assert isinstance(event, UserGetStreamDiagnostics)
         assert event.stream_id == stream.stream_id
         assert diagnostics == StreamDiagnostics(**data)
 
@@ -784,7 +784,7 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
 
         mock_connection._execute_request.assert_awaited_once()
         event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
-        assert isinstance(event, UserStopSending)
+        assert isinstance(event, UserStopStream)
         assert event.stream_id == 2
         assert event.error_code == expected_code
 

@@ -24,7 +24,6 @@ pub(crate) enum ErrorSource {
     Datagram,
     Session,
     Stream,
-    Unspecified,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -7,6 +7,7 @@ use quinn_proto::ConnectionHandle as QuicConnectionHandle;
 use super::*;
 use crate::common::types::{ErrorCode, RequestId};
 use crate::protocol::events::ProtocolEvent;
+use crate::transport::endpoint::TransportEvent;
 
 fn create_dummy_socket_address() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443)
@@ -47,7 +48,7 @@ fn test_runtime_command_variants_debug() {
     let command_protocol = RuntimeCommand::ProtocolEvent {
         request_id: RequestId::from(2u64),
         handle: QuicConnectionHandle(0),
-        event: ProtocolEvent::InternalCleanupResources,
+        event: ProtocolEvent::InternalPruneEarlyEvents,
     };
     let command_shutdown = RuntimeCommand::ShutdownReactor;
 
@@ -59,20 +60,20 @@ fn test_runtime_command_variants_debug() {
 #[test]
 fn test_runtime_event_variants_debug() {
     let remote_address = create_dummy_socket_address();
-    let event_failed = RuntimeEvent::CommandFailed {
+    let event_failed = RuntimeEvent::TransportEvent(TransportEvent::CommandFailed {
         request_id: RequestId::from(2u64),
         error_code: Some(ErrorCode::from(0u64)),
         reason: "error".into(),
-    };
-    let event_effects = RuntimeEvent::ConnectionEffects {
+    });
+    let event_effects = RuntimeEvent::TransportEvent(TransportEvent::ConnectionEffects {
         handle: QuicConnectionHandle(0),
         effects: vec![],
-    };
-    let event_spawned = RuntimeEvent::ConnectionSpawned {
+    });
+    let event_spawned = RuntimeEvent::TransportEvent(TransportEvent::ConnectionSpawned {
         handle: QuicConnectionHandle(1),
         remote_address,
         effects: vec![],
-    };
+    });
     let event_shutdown = RuntimeEvent::ReactorShutdown;
 
     assert!(!format!("{event_failed:?}").is_empty());

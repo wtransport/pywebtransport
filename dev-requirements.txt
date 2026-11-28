@@ -64,7 +64,7 @@ pytest==9.2.0
     #   pytest-cov
     #   pytest-mock
     #   pywebtransport (pyproject.toml)
-pytest-asyncio==1.4.1
+pytest-asyncio==1.5.0
     # via pywebtransport (pyproject.toml)
 pytest-benchmark==5.3.1
     # via pywebtransport (pyproject.toml)
@@ -74,7 +74,7 @@ pytest-mock==3.17.0
     # via pywebtransport (pyproject.toml)
 pytokens==0.4.1
     # via black
-types-psutil==7.2.2.20261111
+types-psutil==7.2.2.20261122
     # via pywebtransport (pyproject.toml)
 typing-extensions==4.15.0
     # via mypy

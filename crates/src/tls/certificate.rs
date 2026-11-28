@@ -1,7 +1,8 @@
 //! TLS certificates.
 
-use std::fs;
-use std::io::{self, Error, ErrorKind};
+use std::fmt::{self, Debug, Formatter};
+use std::fs::{self, File};
+use std::io::{self, Error, ErrorKind, Write};
 use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -14,9 +15,14 @@ use rcgen::{
     Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::hash::{Hash, HashAlgorithm};
+use rustls::crypto::{self, CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::{Error as RustlsPemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+use rustls::{
+    CertificateError, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+    SupportedCipherSuite,
+};
 use time::{Duration, OffsetDateTime};
 
 #[derive(Debug)]
@@ -71,12 +77,106 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-pub(crate) fn generate_self_signed_cert(
-    hostname: &str,
-    output_dir: &Path,
-    validity_days: i64,
-) -> io::Result<(String, String, String)> {
-    let ca_parameters = build_ca_parameters(validity_days);
+pub(crate) struct ServerCertHashVerification {
+    hash_provider: &'static dyn Hash,
+    server_cert_hashes: Vec<Vec<u8>>,
+    signature_verification_algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertHashVerification {
+    pub(crate) fn new(
+        server_cert_hashes: Vec<Vec<u8>>,
+        provider: &CryptoProvider,
+    ) -> io::Result<Self> {
+        let hash_provider = provider
+            .cipher_suites
+            .iter()
+            .filter_map(SupportedCipherSuite::tls13)
+            .map(|cipher_suite| cipher_suite.common.hash_provider)
+            .find(|hash_provider| hash_provider.algorithm() == HashAlgorithm::SHA256)
+            .ok_or_else(|| Error::from(ErrorKind::Unsupported))?;
+
+        Ok(Self {
+            hash_provider,
+            server_cert_hashes,
+            signature_verification_algorithms: provider.signature_verification_algorithms,
+        })
+    }
+}
+
+impl Debug for ServerCertHashVerification {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerCertHashVerification")
+            .field("server_cert_hashes", &self.server_cert_hashes)
+            .field(
+                "signature_verification_algorithms",
+                &self.signature_verification_algorithms,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerCertVerifier for ServerCertHashVerification {
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signature_verification_algorithms.supported_schemes()
+    }
+
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let cert_hash = self.hash_provider.hash(end_entity);
+
+        if self
+            .server_cert_hashes
+            .iter()
+            .any(|server_cert_hash| server_cert_hash.as_slice() == cert_hash.as_ref())
+        {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(RustlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        crypto::verify_tls12_signature(message, cert, dss, &self.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        crypto::verify_tls13_signature(message, cert, dss, &self.signature_verification_algorithms)
+    }
+}
+
+pub(crate) fn generate_server_cert(
+    host: &str,
+    ca_certs: &Path,
+    certfile: &Path,
+    keyfile: &Path,
+    validity_days: u32,
+) -> io::Result<()> {
+    let now = OffsetDateTime::now_utc();
+    let not_before = now - Duration::hours(1);
+    let not_after = now
+        .checked_add(Duration::days(i64::from(validity_days)))
+        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+
+    let ca_parameters = build_ca_parameters(not_before, not_after);
     let ca_key_pair = KeyPair::generate().map_err(Error::other)?;
     let ca_cert = ca_parameters
         .self_signed(&ca_key_pair)
@@ -84,41 +184,27 @@ pub(crate) fn generate_self_signed_cert(
 
     let ca_issuer = Issuer::new(ca_parameters, &ca_key_pair);
 
-    let parameters = build_cert_parameters(hostname, validity_days)?;
+    let parameters = build_cert_parameters(host, not_before, not_after)?;
     let key_pair = KeyPair::generate().map_err(Error::other)?;
     let cert = parameters
         .signed_by(&key_pair, &ca_issuer)
         .map_err(Error::other)?;
 
-    if !output_dir.exists() {
-        fs::create_dir_all(output_dir)?;
-    }
+    fs::write(ca_certs, ca_cert.pem())?;
+    fs::write(certfile, cert.pem())?;
 
-    let safe_hostname = hostname.replace(['/', '\\'], "_");
-    let ca_filename = format!("{safe_hostname}_ca.crt");
-    let cert_filename = format!("{safe_hostname}.crt");
-    let key_filename = format!("{safe_hostname}.key");
-
-    let ca_path = output_dir.join(ca_filename);
-    let cert_path = output_dir.join(cert_filename);
-    let key_path = output_dir.join(key_filename);
-
-    fs::write(&ca_path, ca_cert.pem())?;
-    fs::write(&cert_path, cert.pem())?;
-    fs::write(&key_path, key_pair.serialize_pem())?;
+    let mut keyfile = File::create(keyfile)?;
 
     #[cfg(unix)]
     {
-        let mut permissions = fs::metadata(&key_path)?.permissions();
+        let mut permissions = keyfile.metadata()?.permissions();
         permissions.set_mode(0o600);
-        fs::set_permissions(&key_path, permissions)?;
+        keyfile.set_permissions(permissions)?;
     }
 
-    Ok((
-        ca_path.to_string_lossy().into_owned(),
-        cert_path.to_string_lossy().into_owned(),
-        key_path.to_string_lossy().into_owned(),
-    ))
+    keyfile.write_all(key_pair.serialize_pem().as_bytes())?;
+
+    Ok(())
 }
 
 pub(crate) fn load_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
@@ -137,7 +223,7 @@ pub(crate) fn load_private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>
     })
 }
 
-fn build_ca_parameters(validity_days: i64) -> CertificateParams {
+fn build_ca_parameters(not_before: OffsetDateTime, not_after: OffsetDateTime) -> CertificateParams {
     let mut parameters = CertificateParams::default();
 
     let mut distinguished_name = DistinguishedName::new();
@@ -151,14 +237,17 @@ fn build_ca_parameters(validity_days: i64) -> CertificateParams {
     parameters.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     parameters.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
 
-    let now = OffsetDateTime::now_utc();
-    parameters.not_before = now - Duration::hours(1);
-    parameters.not_after = now + Duration::days(validity_days);
+    parameters.not_before = not_before;
+    parameters.not_after = not_after;
 
     parameters
 }
 
-fn build_cert_parameters(hostname: &str, validity_days: i64) -> io::Result<CertificateParams> {
+fn build_cert_parameters(
+    host: &str,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> io::Result<CertificateParams> {
     let mut parameters = CertificateParams::default();
 
     let mut distinguished_name = DistinguishedName::new();
@@ -166,15 +255,14 @@ fn build_cert_parameters(hostname: &str, validity_days: i64) -> io::Result<Certi
     distinguished_name.push(DnType::StateOrProvinceName, "CA");
     distinguished_name.push(DnType::LocalityName, "San Francisco");
     distinguished_name.push(DnType::OrganizationName, "WTransport");
-    distinguished_name.push(DnType::CommonName, hostname);
+    distinguished_name.push(DnType::CommonName, host);
     parameters.distinguished_name = distinguished_name;
 
-    let subject_alt_name = if let Ok(hostname) = IpAddr::from_str(hostname) {
-        SanType::IpAddress(hostname)
+    let subject_alt_name = if let Ok(host) = IpAddr::from_str(host) {
+        SanType::IpAddress(host)
     } else {
-        let hostname =
-            Ia5String::try_from(hostname).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-        SanType::DnsName(hostname)
+        let host = Ia5String::try_from(host).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        SanType::DnsName(host)
     };
 
     parameters.subject_alt_names = vec![subject_alt_name];
@@ -185,9 +273,8 @@ fn build_cert_parameters(hostname: &str, validity_days: i64) -> io::Result<Certi
     ];
     parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
-    let now = OffsetDateTime::now_utc();
-    parameters.not_before = now - Duration::hours(1);
-    parameters.not_after = now + Duration::days(validity_days);
+    parameters.not_before = not_before;
+    parameters.not_after = not_after;
 
     Ok(parameters)
 }

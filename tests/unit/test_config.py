@@ -15,23 +15,24 @@ from pywebtransport.constants import (
     DEFAULT_CONNECTION_SEND_WINDOW,
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_INITIAL_MAX_DATA,
+    DEFAULT_INITIAL_RTT,
     DEFAULT_KEEP_ALIVE_INTERVAL,
     DEFAULT_MAX_CAPSULE_SIZE,
     DEFAULT_MAX_CONNECTIONS,
     DEFAULT_MAX_FIELD_SECTION_SIZE,
-    DEFAULT_MAX_PENDING_CAPSULES,
     DEFAULT_MAX_PENDING_DATAGRAMS,
     DEFAULT_MAX_PENDING_STREAMS,
+    DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_MAX_STREAMS_BIDI,
     DEFAULT_MAX_STREAMS_UNI,
-    DEFAULT_MAX_UDP_PAYLOAD_SIZE,
     DEFAULT_SESSION_RECEIVE_WINDOW,
     DEFAULT_STREAM_RECEIVE_WINDOW,
     H3_MIN_UNI_STREAM_COUNT,
     QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT,
     QUIC_UDP_PAYLOAD_SIZE_LIMIT,
     QUIC_VARINT_LIMIT,
+    UDP_IPV4_PAYLOAD_SIZE_LIMIT,
     WT_SESSION_CONNECT_STREAM_COUNT,
     WT_STREAMS_LIMIT,
 )
@@ -49,16 +50,19 @@ class TestClientConfig:
         assert config.connection_send_window == DEFAULT_CONNECTION_SEND_WINDOW
         assert config.headers == ()
         assert config.initial_max_data == DEFAULT_INITIAL_MAX_DATA
+        assert config.initial_rtt == DEFAULT_INITIAL_RTT
         assert config.keep_alive_interval == DEFAULT_KEEP_ALIVE_INTERVAL
         assert config.max_capsule_size == DEFAULT_MAX_CAPSULE_SIZE
         assert config.max_connections == DEFAULT_MAX_CONNECTIONS
         assert config.max_field_section_size == DEFAULT_MAX_FIELD_SECTION_SIZE
-        assert config.max_pending_capsules == DEFAULT_MAX_PENDING_CAPSULES
         assert config.max_pending_datagrams == DEFAULT_MAX_PENDING_DATAGRAMS
         assert config.max_pending_streams == DEFAULT_MAX_PENDING_STREAMS
+        assert config.max_send_udp_payload_size == DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE
         assert config.max_sessions == DEFAULT_MAX_SESSIONS
         assert config.max_streams_bidi == DEFAULT_MAX_STREAMS_BIDI
         assert config.max_streams_uni == DEFAULT_MAX_STREAMS_UNI
+        assert config.pending_datagram_ttl is None
+        assert config.server_cert_hashes is None
         assert config.session_receive_window == DEFAULT_SESSION_RECEIVE_WINDOW
         assert config.stream_receive_window == DEFAULT_STREAM_RECEIVE_WINDOW
         assert config.wt_available_protocols is None
@@ -82,15 +86,17 @@ class TestClientConfig:
     def test_initialization_with_duration_bounds(self, duration: float) -> None:
         config = ClientConfig(
             early_event_ttl=duration,
+            initial_rtt=duration,
             keep_alive_interval=duration,
             max_idle_timeout=duration,
-            resource_cleanup_interval=duration,
+            pending_datagram_ttl=duration,
         )
 
         assert config.early_event_ttl == duration
+        assert config.initial_rtt == duration
         assert config.keep_alive_interval == duration
         assert config.max_idle_timeout == duration
-        assert config.resource_cleanup_interval == duration
+        assert config.pending_datagram_ttl == duration
 
     def test_initialization_with_infinite_timeout(self) -> None:
         config = ClientConfig(
@@ -113,6 +119,15 @@ class TestClientConfig:
         assert config.keep_alive_interval is None
         assert config.read_timeout is None
 
+    @pytest.mark.parametrize(
+        argnames="max_send_udp_payload_size",
+        argvalues=[QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT, UDP_IPV4_PAYLOAD_SIZE_LIMIT],
+    )
+    def test_initialization_with_send_udp_payload_size_bounds(self, max_send_udp_payload_size: int) -> None:
+        config = ClientConfig(max_send_udp_payload_size=max_send_udp_payload_size)
+
+        assert config.max_send_udp_payload_size == max_send_udp_payload_size
+
     def test_is_frozen(self) -> None:
         config = ClientConfig()
 
@@ -120,17 +135,32 @@ class TestClientConfig:
             setattr(config, "max_connections", 1)
 
     def test_replace_preserves_normalized_fields(self) -> None:
-        config = ClientConfig(headers={"User-Agent": "Custom/1.0"}, wt_available_protocols=["dummy", "h3"])
+        config = ClientConfig(
+            headers={"User-Agent": "Custom/1.0"},
+            server_cert_hashes=[bytes(32)],
+            wt_available_protocols=["dummy", "h3"],
+        )
 
         replaced = dataclasses.replace(config, connect_timeout=1.0)
 
         assert replaced.headers == config.headers
+        assert replaced.server_cert_hashes == config.server_cert_hashes
         assert replaced.wt_available_protocols == config.wt_available_protocols
+
+    def test_server_cert_hashes_values_preserved(self) -> None:
+        config = ClientConfig(server_cert_hashes=[bytes(32), bytes([1] * 32)])
+
+        assert config.server_cert_hashes == (bytes(32), bytes([1] * 32))
 
     @pytest.mark.parametrize(
         argnames="invalid_attributes, error_match",
         argvalues=[
             ({"ca_certs": 123}, "cfg_ca_certs validate invalid"),
+            ({"ca_certs": None, "server_cert_hashes": {bytes(32)}}, "cfg_server_cert_hashes validate invalid"),
+            ({"ca_certs": None, "server_cert_hashes": []}, "cfg_server_cert_hashes validate invalid"),
+            ({"ca_certs": None, "server_cert_hashes": ["0" * 32]}, "cfg_server_cert_hashes validate invalid"),
+            ({"ca_certs": None, "server_cert_hashes": [bytes(31)]}, "cfg_server_cert_hashes validate invalid"),
+            ({"ca_certs": "dummy.pem", "server_cert_hashes": [bytes(32)]}, "cfg_server_cert_hashes validate invalid"),
             ({"certfile": "a.pem", "keyfile": None}, "cfg_keyfile validate invalid"),
             ({"certfile": None, "keyfile": "k.key"}, "cfg_certfile validate invalid"),
             ({"close_timeout": "invalid"}, "cfg_close_timeout validate invalid"),
@@ -146,6 +176,8 @@ class TestClientConfig:
             ({"connection_receive_window": QUIC_VARINT_LIMIT + 1}, "cfg_connection_receive_window validate invalid"),
             ({"connection_send_window": 0}, "cfg_connection_send_window validate invalid"),
             ({"connection_send_window": 5.5}, "cfg_connection_send_window validate invalid"),
+            ({"datagram_send_buffer_size": 0}, "cfg_datagram_send_buffer_size validate invalid"),
+            ({"datagram_send_buffer_size": 5.5}, "cfg_datagram_send_buffer_size validate invalid"),
             ({"early_event_ttl": 0}, "cfg_early_event_ttl validate invalid"),
             ({"early_event_ttl": 0.0005}, "cfg_early_event_ttl validate invalid"),
             ({"early_event_ttl": QUIC_VARINT_LIMIT // 1000 + 1}, "cfg_early_event_ttl validate invalid"),
@@ -161,6 +193,10 @@ class TestClientConfig:
             ({"initial_max_streams_uni": -1}, "cfg_initial_max_streams_uni validate invalid"),
             ({"initial_max_streams_uni": 5.5}, "cfg_initial_max_streams_uni validate invalid"),
             ({"initial_max_streams_uni": WT_STREAMS_LIMIT + 1}, "cfg_initial_max_streams_uni validate invalid"),
+            ({"initial_rtt": 0}, "cfg_initial_rtt validate invalid"),
+            ({"initial_rtt": 0.0005}, "cfg_initial_rtt validate invalid"),
+            ({"initial_rtt": QUIC_VARINT_LIMIT // 1000 + 1}, "cfg_initial_rtt validate invalid"),
+            ({"initial_rtt": math.nan}, "cfg_initial_rtt validate invalid"),
             ({"keep_alive_interval": -1}, "cfg_keep_alive_interval validate invalid"),
             ({"keep_alive_interval": 0.0005}, "cfg_keep_alive_interval validate invalid"),
             ({"keep_alive_interval": QUIC_VARINT_LIMIT // 1000 + 1}, "cfg_keep_alive_interval validate invalid"),
@@ -171,13 +207,6 @@ class TestClientConfig:
             ({"max_connection_early_events": 5.5}, "cfg_max_connection_early_events validate invalid"),
             ({"max_connections": 0}, "cfg_max_connections validate invalid"),
             ({"max_connections": 5.5}, "cfg_max_connections validate invalid"),
-            ({"max_datagram_size": 0}, "cfg_max_datagram_size validate invalid"),
-            (
-                {"max_datagram_size": 1, "max_udp_payload_size": QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT - 1},
-                "cfg_max_udp_payload_size validate invalid",
-            ),
-            ({"max_datagram_size": 5.5}, "cfg_max_datagram_size validate invalid"),
-            ({"max_datagram_size": DEFAULT_MAX_UDP_PAYLOAD_SIZE + 1}, "cfg_max_datagram_size validate invalid"),
             ({"max_field_section_size": 0}, "cfg_max_field_section_size validate invalid"),
             ({"max_field_section_size": 5.5}, "cfg_max_field_section_size validate invalid"),
             ({"max_field_section_size": _FIELD_SECTION_SIZE_LIMIT + 1}, "cfg_max_field_section_size validate invalid"),
@@ -185,12 +214,19 @@ class TestClientConfig:
             ({"max_idle_timeout": 0.0005}, "cfg_max_idle_timeout validate invalid"),
             ({"max_idle_timeout": QUIC_VARINT_LIMIT // 1000 + 1}, "cfg_max_idle_timeout validate invalid"),
             ({"max_idle_timeout": math.nan}, "cfg_max_idle_timeout validate invalid"),
-            ({"max_pending_capsules": 0}, "cfg_max_pending_capsules validate invalid"),
-            ({"max_pending_capsules": 5.5}, "cfg_max_pending_capsules validate invalid"),
             ({"max_pending_datagrams": 0}, "cfg_max_pending_datagrams validate invalid"),
             ({"max_pending_datagrams": 5.5}, "cfg_max_pending_datagrams validate invalid"),
             ({"max_pending_streams": 0}, "cfg_max_pending_streams validate invalid"),
             ({"max_pending_streams": 5.5}, "cfg_max_pending_streams validate invalid"),
+            ({"max_send_udp_payload_size": 5000.5}, "cfg_max_send_udp_payload_size validate invalid"),
+            (
+                {"max_send_udp_payload_size": QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT - 1},
+                "cfg_max_send_udp_payload_size validate invalid",
+            ),
+            (
+                {"max_send_udp_payload_size": UDP_IPV4_PAYLOAD_SIZE_LIMIT + 1},
+                "cfg_max_send_udp_payload_size validate invalid",
+            ),
             ({"max_session_early_events": 0}, "cfg_max_session_early_events validate invalid"),
             ({"max_session_early_events": 5.5}, "cfg_max_session_early_events validate invalid"),
             ({"max_sessions": 0}, "cfg_max_sessions validate invalid"),
@@ -215,20 +251,21 @@ class TestClientConfig:
             ),
             ({"max_udp_payload_size": 5000.5}, "cfg_max_udp_payload_size validate invalid"),
             (
+                {"max_udp_payload_size": QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT - 1},
+                "cfg_max_udp_payload_size validate invalid",
+            ),
+            (
                 {"max_udp_payload_size": QUIC_UDP_PAYLOAD_SIZE_LIMIT + 1},
                 "cfg_max_udp_payload_size validate invalid",
             ),
             ({"max_write_buffer_size": 0}, "cfg_max_write_buffer_size validate invalid"),
             ({"max_write_buffer_size": 5.5}, "cfg_max_write_buffer_size validate invalid"),
+            ({"pending_datagram_ttl": -1}, "cfg_pending_datagram_ttl validate invalid"),
+            ({"pending_datagram_ttl": 0.0005}, "cfg_pending_datagram_ttl validate invalid"),
+            ({"pending_datagram_ttl": QUIC_VARINT_LIMIT // 1000 + 1}, "cfg_pending_datagram_ttl validate invalid"),
+            ({"pending_datagram_ttl": math.nan}, "cfg_pending_datagram_ttl validate invalid"),
             ({"read_timeout": -1}, "cfg_read_timeout validate invalid"),
             ({"read_timeout": math.nan}, "cfg_read_timeout validate invalid"),
-            ({"resource_cleanup_interval": -1}, "cfg_resource_cleanup_interval validate invalid"),
-            ({"resource_cleanup_interval": 0.0005}, "cfg_resource_cleanup_interval validate invalid"),
-            (
-                {"resource_cleanup_interval": QUIC_VARINT_LIMIT // 1000 + 1},
-                "cfg_resource_cleanup_interval validate invalid",
-            ),
-            ({"resource_cleanup_interval": math.nan}, "cfg_resource_cleanup_interval validate invalid"),
             ({"session_receive_window": 0}, "cfg_session_receive_window validate invalid"),
             ({"session_receive_window": 5.5}, "cfg_session_receive_window validate invalid"),
             ({"session_receive_window": QUIC_VARINT_LIMIT + 1}, "cfg_session_receive_window validate invalid"),
@@ -262,13 +299,15 @@ class TestServerConfig:
         assert config.bind_host == "::"
         assert config.congestion_control_algorithm == "cubic"
         assert config.initial_max_data == DEFAULT_INITIAL_MAX_DATA
+        assert config.initial_rtt == DEFAULT_INITIAL_RTT
         assert config.keep_alive_interval == DEFAULT_KEEP_ALIVE_INTERVAL
         assert config.max_capsule_size == DEFAULT_MAX_CAPSULE_SIZE
         assert config.max_connections == DEFAULT_MAX_CONNECTIONS
         assert config.max_field_section_size == DEFAULT_MAX_FIELD_SECTION_SIZE
-        assert config.max_pending_capsules == DEFAULT_MAX_PENDING_CAPSULES
         assert config.max_pending_datagrams == DEFAULT_MAX_PENDING_DATAGRAMS
         assert config.max_pending_streams == DEFAULT_MAX_PENDING_STREAMS
+        assert config.max_send_udp_payload_size == DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE
+        assert config.pending_datagram_ttl is None
         assert config.session_receive_window == DEFAULT_SESSION_RECEIVE_WINDOW
 
     def test_initialization_fails_without_bind_host(self) -> None:
@@ -311,6 +350,7 @@ class TestServerConfig:
             ({"congestion_control_algorithm": "invalid_algo"}, "cfg_congestion_control_algorithm validate invalid"),
             ({"connection_receive_window": 0}, "cfg_connection_receive_window validate invalid"),
             ({"connection_send_window": 0}, "cfg_connection_send_window validate invalid"),
+            ({"datagram_send_buffer_size": 0}, "cfg_datagram_send_buffer_size validate invalid"),
             ({"early_event_ttl": -1.0}, "cfg_early_event_ttl validate invalid"),
             ({"initial_max_data": -1}, "cfg_initial_max_data validate invalid"),
             ({"initial_max_data": QUIC_VARINT_LIMIT + 1}, "cfg_initial_max_data validate invalid"),
@@ -318,21 +358,23 @@ class TestServerConfig:
             ({"initial_max_streams_bidi": WT_STREAMS_LIMIT + 1}, "cfg_initial_max_streams_bidi validate invalid"),
             ({"initial_max_streams_uni": -1}, "cfg_initial_max_streams_uni validate invalid"),
             ({"initial_max_streams_uni": WT_STREAMS_LIMIT + 1}, "cfg_initial_max_streams_uni validate invalid"),
+            ({"initial_rtt": -1}, "cfg_initial_rtt validate invalid"),
             ({"keep_alive_interval": -1}, "cfg_keep_alive_interval validate invalid"),
             ({"max_capsule_size": 0}, "cfg_max_capsule_size validate invalid"),
             ({"max_connection_early_events": 0}, "cfg_max_connection_early_events validate invalid"),
             ({"max_connections": 0}, "cfg_max_connections validate invalid"),
-            ({"max_datagram_size": 0}, "cfg_max_datagram_size validate invalid"),
-            (
-                {"max_datagram_size": 1, "max_udp_payload_size": QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT - 1},
-                "cfg_max_udp_payload_size validate invalid",
-            ),
-            ({"max_datagram_size": DEFAULT_MAX_UDP_PAYLOAD_SIZE + 1}, "cfg_max_datagram_size validate invalid"),
             ({"max_field_section_size": 0}, "cfg_max_field_section_size validate invalid"),
             ({"max_field_section_size": _FIELD_SECTION_SIZE_LIMIT + 1}, "cfg_max_field_section_size validate invalid"),
-            ({"max_pending_capsules": 0}, "cfg_max_pending_capsules validate invalid"),
             ({"max_pending_datagrams": 0}, "cfg_max_pending_datagrams validate invalid"),
             ({"max_pending_streams": 0}, "cfg_max_pending_streams validate invalid"),
+            (
+                {"max_send_udp_payload_size": QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT - 1},
+                "cfg_max_send_udp_payload_size validate invalid",
+            ),
+            (
+                {"max_send_udp_payload_size": UDP_IPV4_PAYLOAD_SIZE_LIMIT + 1},
+                "cfg_max_send_udp_payload_size validate invalid",
+            ),
             ({"max_session_early_events": 0}, "cfg_max_session_early_events validate invalid"),
             ({"max_sessions": 0}, "cfg_max_sessions validate invalid"),
             (
@@ -352,10 +394,15 @@ class TestServerConfig:
                 "cfg_max_streams_uni validate invalid",
             ),
             (
+                {"max_udp_payload_size": QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT - 1},
+                "cfg_max_udp_payload_size validate invalid",
+            ),
+            (
                 {"max_udp_payload_size": QUIC_UDP_PAYLOAD_SIZE_LIMIT + 1},
                 "cfg_max_udp_payload_size validate invalid",
             ),
             ({"max_write_buffer_size": 0}, "cfg_max_write_buffer_size validate invalid"),
+            ({"pending_datagram_ttl": -1}, "cfg_pending_datagram_ttl validate invalid"),
             ({"session_receive_window": 0}, "cfg_session_receive_window validate invalid"),
             ({"stream_receive_window": 0}, "cfg_stream_receive_window validate invalid"),
             ({"verify_mode": "INVALID"}, "cfg_verify_mode validate invalid"),

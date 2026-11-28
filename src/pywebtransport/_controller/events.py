@@ -20,7 +20,7 @@ from pywebtransport.types import (
 
 __all__: list[str] = []
 
-type Effect = EmitConnectionEvent | EmitSessionEvent | EmitStreamEvent | NotifyRequestDone | NotifyRequestFailed
+type Effect = CompleteUserRequest | EmitConnectionEvent | EmitSessionEvent | EmitStreamEvent | FailUserRequest
 type RuntimeEvent = CommandFailed | ConnectionEffects | ConnectionSpawned | ReactorShutdown
 
 
@@ -29,6 +29,13 @@ class CommandFailed:
 
     request_id: RequestId
     exception: Exception
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class CompleteUserRequest:
+
+    request_id: RequestId
+    result: Any
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -69,6 +76,7 @@ class EmitSessionEvent:
     max_data: int | None
     max_streams: int | None
     ready_at: float | None
+    response_headers: Headers | None
     status_code: int | None
     error_code: ErrorCode | None
     reason: str | None
@@ -86,14 +94,7 @@ class EmitStreamEvent:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class NotifyRequestDone:
-
-    request_id: RequestId
-    result: Any
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class NotifyRequestFailed:
+class FailUserRequest:
 
     request_id: RequestId
     exception: Exception
@@ -126,11 +127,6 @@ class UserCloseConnection(ProtocolEvent):
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserCloseConnectionGracefully(ProtocolEvent):
-    pass
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
 class UserCloseSession(ProtocolEvent):
 
     session_id: SessionId
@@ -148,15 +144,6 @@ class UserCreateSession(ProtocolEvent):
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserCreateSessionOptimistic(ProtocolEvent):
-
-    authority: str
-    path: str
-    headers: Headers
-    wt_available_protocols: list[str] | None = None
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
 class UserCreateStream(ProtocolEvent):
 
     session_id: SessionId
@@ -164,29 +151,40 @@ class UserCreateStream(ProtocolEvent):
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserDiagnoseConnection(ProtocolEvent):
+class UserDrainConnection(ProtocolEvent):
     pass
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserDiagnoseSession(ProtocolEvent):
-
-    session_id: SessionId
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class UserDiagnoseStream(ProtocolEvent):
-
-    stream_id: StreamId
+class UserGetConnectionDiagnostics(ProtocolEvent):
+    pass
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserExportKeyingMaterial(ProtocolEvent):
+class UserGetKeyingMaterial(ProtocolEvent):
 
     session_id: SessionId
     label: str
     context: Buffer
     length: int
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetMaxDatagramSize(ProtocolEvent):
+
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetSessionDiagnostics(ProtocolEvent):
+
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetStreamDiagnostics(ProtocolEvent):
+
+    stream_id: StreamId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -225,7 +223,7 @@ class UserSendDatagram(ProtocolEvent):
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserStopSending(ProtocolEvent):
+class UserStopStream(ProtocolEvent):
 
     stream_id: StreamId
     error_code: ErrorCode

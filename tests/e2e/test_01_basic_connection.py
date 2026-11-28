@@ -60,6 +60,7 @@ async def test_basic_connection() -> bool:
             logger.info("Client activated, attempting connection...")
             start_time = time.time()
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 connect_time = time.time() - start_time
                 diagnostics = await session.diagnose()
 

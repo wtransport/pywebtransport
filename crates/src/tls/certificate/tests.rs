@@ -7,27 +7,22 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use rcgen::SanType;
-use rstest::rstest;
+use rcgen::{CertificateParams, KeyPair, SanType};
+use rustls::crypto::hash::HashAlgorithm;
+use rustls::crypto::ring;
+use rustls::internal::msgs::codec::{Codec, Reader};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, Error as RustlsError};
+use time::{Duration, OffsetDateTime};
 
 use super::*;
 
-#[rstest]
-#[case("localhost")]
-#[case("valid-host.com")]
-#[case("webtransport.server")]
-fn test_build_cert_parameters_hostname_acceptance_success(#[case] hostname: &str) {
-    let result = build_cert_parameters(hostname, 1);
-
-    assert!(result.is_ok(), "should succeed");
-}
-
 #[test]
-fn test_build_cert_parameters_ip_address_hostname_success() {
-    let hostname = "127.0.0.1";
+fn test_build_cert_parameters_ip_address_host_success() {
+    let host = "127.0.0.1";
 
-    let result = build_cert_parameters(hostname, 1);
+    let result =
+        build_cert_parameters(host, OffsetDateTime::UNIX_EPOCH, OffsetDateTime::UNIX_EPOCH);
 
     assert!(result.is_ok(), "should succeed");
 
@@ -41,25 +36,27 @@ fn test_build_cert_parameters_ip_address_hostname_success() {
 
 #[test]
 fn test_build_cert_parameters_logic_defaults_success() {
-    let hostname = "example.com";
-    let validity_days = 30;
+    let host = "example.com";
+    let not_before = OffsetDateTime::UNIX_EPOCH;
+    let not_after = not_before + Duration::days(30);
 
-    let result = build_cert_parameters(hostname, validity_days);
+    let result = build_cert_parameters(host, not_before, not_after);
 
     assert!(result.is_ok(), "should succeed");
 
     let Ok(parameters) = result else { return };
 
-    assert!(!format!("{:?}", parameters.distinguished_name).is_empty());
     assert_eq!(parameters.subject_alt_names.len(), 1);
-    assert!(parameters.not_after > parameters.not_before);
+    assert_eq!(parameters.not_before, not_before);
+    assert_eq!(parameters.not_after, not_after);
 }
 
 #[test]
-fn test_build_cert_parameters_utf8_hostname_rejection_failure() {
-    let hostname = "测试.com";
+fn test_build_cert_parameters_utf8_host_rejection_failure() {
+    let host = "测试.com";
 
-    let result = build_cert_parameters(hostname, 1);
+    let result =
+        build_cert_parameters(host, OffsetDateTime::UNIX_EPOCH, OffsetDateTime::UNIX_EPOCH);
 
     assert!(result.is_err(), "should fail");
 
@@ -69,22 +66,53 @@ fn test_build_cert_parameters_utf8_hostname_rejection_failure() {
 }
 
 #[test]
-fn test_generate_self_signed_cert_io_operations_success() {
+fn test_generate_server_cert_fails_with_missing_directory() {
+    let temp_dir = env::temp_dir().join("pywebtransport_cert_gen_missing_directory_test");
+    drop(fs::remove_dir_all(&temp_dir));
+    let ca_path = temp_dir.join("ca.pem");
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    let host = "test-node";
+
+    let result = generate_server_cert(host, &ca_path, &cert_path, &key_path, 1);
+
+    let Err(e) = result else {
+        assert_eq!("err", "ok");
+        unreachable!()
+    };
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+}
+
+#[test]
+fn test_generate_server_cert_fails_with_validity_overflow() {
+    let temp_dir = env::temp_dir().join("pywebtransport_cert_gen_validity_overflow_test");
+    let ca_path = temp_dir.join("ca.pem");
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    let host = "test-node";
+
+    let result = generate_server_cert(host, &ca_path, &cert_path, &key_path, u32::MAX);
+
+    let Err(e) = result else {
+        assert_eq!("err", "ok");
+        unreachable!()
+    };
+    assert_eq!(e.kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn test_generate_server_cert_io_operations_success() {
     let temp_dir = env::temp_dir().join("pywebtransport_cert_gen_test");
     drop(fs::remove_dir_all(&temp_dir));
-    let hostname = "test-node";
+    let ca_path = temp_dir.join("ca.pem");
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    let host = "test-node";
+    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
 
-    let result = generate_self_signed_cert(hostname, &temp_dir, 1);
+    let result = generate_server_cert(host, &ca_path, &cert_path, &key_path, 1);
 
     assert!(result.is_ok(), "should succeed");
-
-    let Ok((ca_path, cert_path, key_path)) = result else {
-        return;
-    };
-    let ca_path = Path::new(&ca_path);
-    let cert_path = Path::new(&cert_path);
-    let key_path = Path::new(&key_path);
-
     assert!(ca_path.exists());
     assert!(cert_path.exists());
     assert!(key_path.exists());
@@ -102,18 +130,19 @@ fn test_generate_self_signed_cert_io_operations_success() {
 
 #[cfg(unix)]
 #[test]
-fn test_generate_self_signed_cert_key_permissions_unix_success() {
+fn test_generate_server_cert_key_permissions_unix_success() {
     let temp_dir = env::temp_dir().join("pywebtransport_perm_test");
     drop(fs::remove_dir_all(&temp_dir));
-    let hostname = "secure-node";
+    let ca_path = temp_dir.join("ca.pem");
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    let host = "secure-node";
+    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
 
-    let result = generate_self_signed_cert(hostname, &temp_dir, 1);
+    let result = generate_server_cert(host, &ca_path, &cert_path, &key_path, 1);
 
     assert!(result.is_ok(), "should succeed");
 
-    let Ok((_, _, key_path)) = result else {
-        return;
-    };
     let metadata_result = fs::metadata(key_path);
 
     assert!(metadata_result.is_ok(), "should succeed");
@@ -128,7 +157,7 @@ fn test_generate_self_signed_cert_key_permissions_unix_success() {
     drop(fs::remove_dir_all(&temp_dir));
 }
 
-#[rstest]
+#[test]
 fn test_load_certs_fails_with_invalid_path() {
     let path = Path::new("/non/existent/path/certs.pem");
 
@@ -167,14 +196,18 @@ fn test_load_certs_fails_with_malformed_pem() {
 fn test_load_certs_succeeds_with_valid_pem() {
     let temp_dir = env::temp_dir().join("pywebtransport_load_certs_test");
     drop(fs::remove_dir_all(&temp_dir));
-    let hostname = "load-certs-node";
+    let ca_path = temp_dir.join("ca.pem");
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    let host = "load-certs-node";
+    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
 
-    let Ok((ca_path, _, _)) = generate_self_signed_cert(hostname, &temp_dir, 1) else {
+    let Ok(()) = generate_server_cert(host, &ca_path, &cert_path, &key_path, 1) else {
         assert_eq!("ok", "err");
         unreachable!()
     };
 
-    let result = load_certs(Path::new(&ca_path));
+    let result = load_certs(&ca_path);
 
     let Ok(certs) = result else {
         assert_eq!("ok", "err");
@@ -185,7 +218,7 @@ fn test_load_certs_succeeds_with_valid_pem() {
     drop(fs::remove_dir_all(&temp_dir));
 }
 
-#[rstest]
+#[test]
 fn test_load_private_key_fails_with_invalid_path() {
     let path = Path::new("/non/existent/path/key.pem");
 
@@ -202,14 +235,18 @@ fn test_load_private_key_fails_with_invalid_path() {
 fn test_load_private_key_fails_without_private_key() {
     let temp_dir = env::temp_dir().join("pywebtransport_load_private_key_test");
     drop(fs::remove_dir_all(&temp_dir));
-    let hostname = "load-private-key-node";
+    let ca_path = temp_dir.join("ca.pem");
+    let cert_path = temp_dir.join("cert.pem");
+    let key_path = temp_dir.join("key.pem");
+    let host = "load-private-key-node";
+    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
 
-    let Ok((ca_path, _, _)) = generate_self_signed_cert(hostname, &temp_dir, 1) else {
+    let Ok(()) = generate_server_cert(host, &ca_path, &cert_path, &key_path, 1) else {
         assert_eq!("ok", "err");
         unreachable!()
     };
 
-    let result = load_private_key(Path::new(&ca_path));
+    let result = load_private_key(&ca_path);
 
     let Err(e) = result else {
         assert_eq!("err", "ok");
@@ -229,14 +266,138 @@ fn test_no_certificate_verification_accepts_all() {
         unreachable!()
     };
     let now = UnixTime::now();
+    let Ok(dss) = DigitallySignedStruct::read(&mut Reader::init(&[0x04, 0x03, 0x00, 0x00])) else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
 
     let schemes = verifier.supported_verify_schemes();
-    match verifier.verify_server_cert(&cert, &[], &server_name, &[], now) {
-        Ok(_) => {}
-        Err(e) => {
-            assert_eq!(format!("{e:?}"), "");
-        }
-    }
+    let result = verifier.verify_server_cert(&cert, &[], &server_name, &[], now);
+    let tls12_result = verifier.verify_tls12_signature(b"message", &cert, &dss);
+    let tls13_result = verifier.verify_tls13_signature(b"message", &cert, &dss);
 
     assert!(!schemes.is_empty());
+    assert!(result.is_ok(), "should succeed");
+    assert!(tls12_result.is_ok(), "should succeed");
+    assert!(tls13_result.is_ok(), "should succeed");
+}
+
+#[test]
+fn test_server_cert_hash_verification_accepts_listed_hash() {
+    let provider = ring::default_provider();
+    let cert = CertificateDer::from(b"abc".to_vec());
+    let cert_hash = vec![
+        0xBA, 0x78, 0x16, 0xBF, 0x8F, 0x01, 0xCF, 0xEA, 0x41, 0x41, 0x40, 0xDE, 0x5D, 0xAE, 0x22,
+        0x23, 0xB0, 0x03, 0x61, 0xA3, 0x96, 0x17, 0x7A, 0x9C, 0xB4, 0x10, 0xFF, 0x61, 0xF2, 0x00,
+        0x15, 0xAD,
+    ];
+    let Ok(verifier) = ServerCertHashVerification::new(vec![vec![0; 32], cert_hash], &provider)
+    else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let Ok(server_name) = ServerName::try_from("localhost") else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let now = UnixTime::now();
+
+    let schemes = verifier.supported_verify_schemes();
+    let result = verifier.verify_server_cert(&cert, &[], &server_name, &[], now);
+
+    assert!(!schemes.is_empty());
+    assert!(result.is_ok(), "should succeed");
+}
+
+#[test]
+fn test_server_cert_hash_verification_debug_lists_hashes() {
+    let provider = ring::default_provider();
+    let Ok(verifier) = ServerCertHashVerification::new(vec![vec![0; 32]], &provider) else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+
+    let debug_output = format!("{verifier:?}");
+
+    assert!(debug_output.contains("ServerCertHashVerification"));
+    assert!(debug_output.contains("server_cert_hashes: [[0, 0"));
+}
+
+#[test]
+fn test_server_cert_hash_verification_new_fails_without_sha256() {
+    let mut provider = ring::default_provider();
+    provider.cipher_suites.retain(|cipher_suite| {
+        cipher_suite.tls13().is_some_and(|cipher_suite| {
+            cipher_suite.common.hash_provider.algorithm() != HashAlgorithm::SHA256
+        })
+    });
+
+    let result = ServerCertHashVerification::new(Vec::new(), &provider);
+
+    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::Unsupported));
+}
+
+#[test]
+fn test_server_cert_hash_verification_rejects_invalid_signature() {
+    let provider = ring::default_provider();
+    let Ok(verifier) = ServerCertHashVerification::new(Vec::new(), &provider) else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let Ok(key_pair) = KeyPair::generate() else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let Ok(parameters) = CertificateParams::new(vec!["localhost".to_owned()]) else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let Ok(cert) = parameters.self_signed(&key_pair) else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let Ok(dss) = DigitallySignedStruct::read(&mut Reader::init(&[0x04, 0x03, 0x00, 0x00])) else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+
+    let tls12_result = verifier.verify_tls12_signature(b"message", cert.der(), &dss);
+    let tls13_result = verifier.verify_tls13_signature(b"message", cert.der(), &dss);
+
+    assert!(matches!(
+        tls12_result,
+        Err(RustlsError::InvalidCertificate(
+            CertificateError::BadSignature
+        ))
+    ));
+    assert!(matches!(
+        tls13_result,
+        Err(RustlsError::InvalidCertificate(
+            CertificateError::BadSignature
+        ))
+    ));
+}
+
+#[test]
+fn test_server_cert_hash_verification_rejects_unlisted_hash() {
+    let provider = ring::default_provider();
+    let Ok(verifier) = ServerCertHashVerification::new(vec![vec![0; 32]], &provider) else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let cert = CertificateDer::from(b"abc".to_vec());
+    let Ok(server_name) = ServerName::try_from("localhost") else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let now = UnixTime::now();
+
+    let result = verifier.verify_server_cert(&cert, &[], &server_name, &[], now);
+
+    assert!(matches!(
+        result,
+        Err(RustlsError::InvalidCertificate(
+            CertificateError::UnknownIssuer
+        ))
+    ));
 }

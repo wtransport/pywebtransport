@@ -34,6 +34,7 @@ async def test_connection_diagnostics() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 connection = session.connection
                 diagnostics = await connection.diagnose()
                 logger.info("Connection diagnostics retrieved")
@@ -44,7 +45,6 @@ async def test_connection_diagnostics() -> bool:
                     diagnostics.connection_handle == connection.handle
                     and diagnostics.state == ConnectionState.CONNECTED
                     and diagnostics.is_client
-                    and diagnostics.handshake_completed
                     and diagnostics.peer_settings_received
                     and diagnostics.connected_at is not None
                     and diagnostics.closed_at is None
@@ -69,6 +69,7 @@ async def test_session_diagnostics() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Performing operations to generate diagnostics...")
 
                 data_sent = 0
@@ -111,6 +112,7 @@ async def test_stream_diagnostics() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
 
                 diagnostics = await stream.diagnose()

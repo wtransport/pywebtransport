@@ -1,6 +1,5 @@
 //! Runtime channels.
 
-use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -8,8 +7,9 @@ use crossbeam_queue::SegQueue;
 use quinn_proto::ConnectionHandle as QuicConnectionHandle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::common::types::{ErrorCode, RequestId};
-use crate::protocol::events::{Effect, ProtocolEvent};
+use crate::common::types::RequestId;
+use crate::protocol::events::ProtocolEvent;
+use crate::transport::endpoint::TransportEvent;
 
 pub(crate) type RuntimeCommandRx = UnboundedReceiver<RuntimeCommand>;
 pub(crate) type RuntimeCommandTx = UnboundedSender<RuntimeCommand>;
@@ -54,21 +54,8 @@ pub(crate) enum RuntimeCommand {
 
 #[derive(Debug)]
 pub(crate) enum RuntimeEvent {
-    CommandFailed {
-        request_id: RequestId,
-        error_code: Option<ErrorCode>,
-        reason: Cow<'static, str>,
-    },
-    ConnectionEffects {
-        handle: QuicConnectionHandle,
-        effects: Vec<Effect>,
-    },
-    ConnectionSpawned {
-        handle: QuicConnectionHandle,
-        remote_address: SocketAddr,
-        effects: Vec<Effect>,
-    },
     ReactorShutdown,
+    TransportEvent(TransportEvent),
 }
 
 #[cfg(test)]

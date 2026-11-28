@@ -49,7 +49,7 @@ class TestSubclassExceptions:
         argvalues=[
             (ConfigurationError, {"config_key": "timeout", "config_value": -1}),
             (ConnectionError, {"connection_handle": 42}),
-            (SessionError, {"session_id": 100}),
+            (SessionError, {"session_id": 100, "response_headers": [(b":status", b"403")], "status_code": 403}),
             (StreamError, {"stream_id": 5}),
         ],
     )

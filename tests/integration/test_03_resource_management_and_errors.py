@@ -1,5 +1,7 @@
 """Integration tests for resource management and error handling."""
 
+import asyncio
+
 import pytest
 
 from pywebtransport import ClientConfig, ClientError, TimeoutError, WebTransportClient, WebTransportSession
@@ -27,3 +29,14 @@ async def test_max_streams_limit(sessions: tuple[WebTransportSession, WebTranspo
 
     with pytest.raises(expected_exception=TimeoutError):
         await client_session.create_bidirectional_stream()
+
+
+@pytest.mark.parametrize(argnames="client_config", argvalues=[{"pending_datagram_ttl": 0.2}], indirect=True)
+async def test_pending_datagram_ttl_expiry(sessions: tuple[WebTransportSession, WebTransportSession]) -> None:
+    client_session, server_session = sessions
+
+    await server_session.send_datagram(data=b"stale")
+    await asyncio.sleep(delay=0.5)
+    await server_session.send_datagram(data=b"fresh")
+
+    assert await client_session.read_datagram() == b"fresh"

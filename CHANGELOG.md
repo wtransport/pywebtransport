@@ -11,6 +11,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _(No planned changes for the next release yet.)_
 
+## [0.23.0] - 2026-11-28
+
+This release unifies session establishment on a single path answered at CONNECT stream creation, exposes the CONNECT response to the application, and completes CONNECT stream termination, capsule processing, and request target validation. It additionally moves UDP I/O to `quinn-udp` with path MTU discovery, adds server certificate hash verification, and replaces `generate_self_signed_cert()` with `generate_server_cert()`.
+
+### Added
+
+- **Server Certificate Hashes**: Introduced `ClientConfig.server_cert_hashes`, authenticating the server by the SHA-256 hash of its end-entity certificate instead of a certificate chain. The field is mutually exclusive with `ca_certs` (Overview-14, Sec. 6).
+- **CONNECT Response**: Exposed the final CONNECT response as `response_headers` and `status_code` on `WebTransportSession`, `SessionDiagnostics`, `SessionError`, and the `SESSION_READY` and `SESSION_CLOSED` event data.
+- **Maximum Datagram Size**: Introduced `WebTransportSession.get_max_datagram_size()`, returning the largest datagram payload the session can currently send (Overview-14, Sec. 4.2).
+- **Pending Datagram Expiry**: Introduced the `pending_datagram_ttl` configuration field, disabled by default, dropping received datagrams that wait for a reader longer than the limit (Overview-14, Sec. 4.2).
+- **Transport Configuration**: Introduced the `initial_rtt` and `max_send_udp_payload_size` configuration fields with their `DEFAULT_*` constants, setting the RTT assumed before the first sample and the upper bound of path MTU discovery, and exported `UDP_IPV4_PAYLOAD_SIZE_LIMIT`.
+
+### Changed
+
+- **Session Establishment**: `connect()` and `create_session()` return once the CONNECT stream is open, with the session in the `Connecting` state, and `ensure_ready()` is renamed to `wait_ready()`. A rejected or failed session request is reported through `SESSION_CLOSED` and a `SessionError` from `wait_ready()`, which carries the response in place of the `H3_REQUEST_REJECTED` error code.
+- **Session Headers**: Client `WebTransportSession.headers`, `SessionDiagnostics.headers`, and the `SESSION_PENDING` event data carry the complete request field section, pseudo-header fields included, as on the server.
+- **Datagram Buffer Configuration**: Replaced `max_datagram_size`, which sized the datagram buffers without limiting a single datagram, with `datagram_send_buffer_size`, the byte capacity of the datagram send buffer, along with their `DEFAULT_*` constants.
+- **Socket Addresses**: `local_addresses` and `remote_address` report IPv6 addresses as `(host, port, flowinfo, scope_id)`, preserving the flow information and scope ID, and `Address` is widened accordingly. IPv4 addresses remain `(host, port)`.
+- **Certificate Generation**: Replaced `generate_self_signed_cert()` with `generate_server_cert()`, which renames `hostname` to `host`, takes the required `ca_certs`, `certfile`, and `keyfile` output paths, no longer creates directories or returns paths, and raises `OSError` subclasses on failure. Output file names derived from the host failed on Windows for IPv6 literals, wildcard names, and reserved device names.
+- **UDP I/O**: Moved socket configuration and datagram I/O to `quinn-udp`, sending each transmit in one call with its segment size, ECN codepoint, and source IP, and read the sockets directly in the reactor in place of per-socket receive tasks.
+- **Path MTU Discovery**: Enabled path MTU discovery on endpoints whose sockets prohibit IP fragmentation. Packets were previously fixed at 1200 bytes.
+- **Endpoint Startup Errors**: Address resolution, socket binding, thread creation, and runtime creation failures are raised by the extension as `OSError` in place of `RuntimeError`, reporting the last bind error when no socket can be bound. A socket that cannot be registered with the runtime fails the startup instead of being skipped.
+- **FFI Contract**: Incremented `ABI_VERSION` to 9 to accommodate the renamed, merged, and added opcodes and the extended session event payload.
+
+### Removed
+
+- **Optimistic Methods**: Removed `WebTransportClient.connect_optimistic()` and `WebTransportConnection.create_session_optimistic()`, superseded by `connect()` and `create_session()`.
+- **Configuration Fields**: Removed `max_pending_capsules` and `resource_cleanup_interval` with their `DEFAULT_*` constants.
+- **Diagnostics Fields**: Removed `handshake_completed` and `peer_max_datagram_frame_size` from `ConnectionDiagnostics`.
+
+### Fixed
+
+- **Request Target Validation**: Treated requests whose method or target is outside URI syntax as malformed. `:path` must be an absolute path with an optional query, the authority of `http` and `https` requests a non-empty host with an optional port taken from `:authority` or a single `Host` line, and the `:authority` of a plain CONNECT must include a port (RFC 9114, Sec. 4.3).
+- **Client URL Handling**: Derived the host, authority, and path from the RFC 3986 form of the URL before name resolution, TLS, and the request, percent-decoding and lowercasing the host, omitting the default port, and removing dot-segments. URLs with non-ASCII characters, IPv6 zone identifiers, IPvFuture literals, or ports above 65535 raise `ClientError`, and `create_session()` fails for an authority or path outside URI syntax (RFC 9110, Sec. 4.2.3).
+- **Session Request Rejection**: Reset session requests beyond the single-session limit without flow control, and requests not processed before a local `GOAWAY`, with `H3_REQUEST_REJECTED` instead of answering them with status 429 (Draft-17, Sec. 5.1; RFC 9114, Sec. 5.2).
+- **GOAWAY Identifier**: Derived the sent `GOAWAY` identifier from the requests processed instead of the open sessions, so requests answered without a session are covered (RFC 9114, Sec. 5.2).
+- **Capsule Processing**: Stopped reading the CONNECT stream between the request and the 2xx response, so bytes received before acceptance are no longer processed as capsules, and read capsules one at a time, making the handling of data after `WT_CLOSE_SESSION` independent of read batching (Draft-17, Sec. 3.2 & 6).
+- **Unanswered Session Close**: Cancelled the request with `H3_REQUEST_CANCELLED` when a server session is closed before it is accepted or rejected, instead of ending the CONNECT stream without a response.
+- **CONNECT Stream Termination**: Stopped receiving on the CONNECT stream with the abort code when a session is aborted and with `H3_NO_ERROR` instead of `H3_REQUEST_REJECTED` after a rejection response, closed the local side when the peer ends the stream cleanly, and completed a local close when the peer answers it with `WT_CLOSE_SESSION` or a reset (Draft-17, Sec. 6).
+- **CONNECT Stream STOP_SENDING**: Answered `STOP_SENDING` on the CONNECT stream with `RESET_STREAM` carrying the peer's error code and moved the session to `Closing` instead of terminating it, so a `WT_CLOSE_SESSION` that follows still delivers its code and reason. Request streams whose receive part has ended are answered likewise (Draft-17, Sec. 6; RFC 9000, Sec. 3.5).
+- **Terminated Session Streams**: Reset streams arriving for a terminated session with `WT_SESSION_GONE` and dropped its datagrams when the session had been accepted, rejected the streams of sessions never accepted with `WT_BUFFERED_STREAM_REJECTED`, and removed sessions as they close. The disposition previously depended on whether the periodic cleanup had run (Draft-17, Sec. 4.6 & 6).
+- **Application Error Codes**: Restricted the session close code and reason to the content of `WT_CLOSE_SESSION` or a clean CONNECT stream end, instead of reporting HTTP/3 error codes in the same field. Sessions aborted or ended by connection termination report neither, a local close records the clamped code and truncated reason actually sent, and stream error codes outside the application range are left unset (Draft-17, Sec. 4.4 & 6).
+- **Early Event Disposal**: Rejected buffered streams and dropped buffered datagrams as soon as their session request is refused, the connection terminates, or the server sends `GOAWAY`, instead of holding them until `early_event_ttl` expires.
+- **Datagram Sends**: Answered `send_datagram()` with the result of the QUIC send, raising `DatagramError` when the datagram is too large, the send buffer is full, or datagrams are unsupported, instead of reporting success before the send against a size captured at handshake.
+- **Datagram Settings**: Closed the connection with `H3_SETTINGS_ERROR` when `SETTINGS_H3_DATAGRAM` is neither 0 nor 1, and no longer when the datagram size captured at handshake is zero (RFC 9297, Sec. 2.1.1).
+- **IP Fragmentation**: Set the Don't Fragment option on UDP sockets (RFC 9000, Sec. 14).
+
 ## [0.22.1] - 2026-11-11
 
 This release completes the client handling of CONNECT responses and CONNECT stream termination, enforces field section limits in both directions, and applies received GOAWAY identifiers. It additionally retains events parsed before an HTTP/3 error and removes `WebTransportServer.serve_forever()` and `ProtocolError`.
@@ -1209,7 +1256,8 @@ This is a major release focused on enhancing runtime safety and modernizing the 
 - cryptography (>=45.0.4,<46.0.0) for SSL/TLS operations
 - typing-extensions (>=4.14.0,<5.0.0) for Python <3.10 support
 
-[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.22.1...HEAD
+[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/wtransport/pywebtransport/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/wtransport/pywebtransport/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/wtransport/pywebtransport/compare/v0.21.1...v0.22.0
 [0.21.1]: https://github.com/wtransport/pywebtransport/compare/v0.21.0...v0.21.1

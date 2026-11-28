@@ -10,10 +10,10 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Final, Self
 
 from pywebtransport._controller.events import (
-    UserDiagnoseStream,
+    UserGetStreamDiagnostics,
     UserReadStream,
     UserResetStream,
-    UserStopSending,
+    UserStopStream,
     UserWriteStream,
 )
 from pywebtransport.constants import ErrorCodes
@@ -105,7 +105,9 @@ class WebTransportStream:
 
         try:
             diagnostic_data: dict[str, Any] = await connection._execute_request(
-                event_factory=lambda request_id: UserDiagnoseStream(request_id=request_id, stream_id=self.stream_id)
+                event_factory=lambda request_id: UserGetStreamDiagnostics(
+                    request_id=request_id, stream_id=self.stream_id
+                )
             )
         except (ConnectionError, StreamError, asyncio.CancelledError):
             raise
@@ -429,7 +431,7 @@ class WebTransportReceiveStream(WebTransportStream):
 
         try:
             await connection._execute_request(
-                event_factory=lambda request_id: UserStopSending(
+                event_factory=lambda request_id: UserStopStream(
                     request_id=request_id, stream_id=self.stream_id, error_code=error_code
                 )
             )

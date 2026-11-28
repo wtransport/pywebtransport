@@ -38,7 +38,7 @@ allow-workspace = false
 deny = []
 skip = [
     { crate = "getrandom@0.2.17", reason = "Ecosystem diamond dependency bifurcation via ring." },
-    { crate = "syn@3.0.6", reason = "Procedural-macro AST toolchain bifurcation via thiserror-impl." },
+    { crate = "syn@2.0.119", reason = "Procedural-macro AST toolchain bifurcation via tracing-attributes." },
     { crate = "windows-sys@0.52.0", reason = "OS-level API binding bifurcation via ring." },
 ]
 skip-tree = []

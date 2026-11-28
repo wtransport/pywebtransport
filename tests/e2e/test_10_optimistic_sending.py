@@ -30,16 +30,16 @@ if DEBUG_MODE:
 logger = logging.getLogger(name="test_optimistic_sending")
 
 
-async def test_optimistic_basic_connection() -> bool:
-    """Test that an optimistically created session starts connecting and resolves to connected."""
-    logger.info("Test 10A: Optimistic Basic Connection")
+async def test_session_establishment() -> bool:
+    """Test that a session starts connecting and resolves to connected."""
+    logger.info("Test 10A: Session Establishment")
     logger.info("-" * 50)
 
     config = ClientConfig(verify_mode=ssl.CERT_NONE)
 
     try:
         async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(url=SERVER_URL + "acceptance-delay") as session:
+            async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 state_before = (await session.diagnose()).state
                 logger.info("Session returned with state: %s", state_before)
 
@@ -47,64 +47,53 @@ async def test_optimistic_basic_connection() -> bool:
                     logger.error("FAILURE: Session should start in CONNECTING state, got %s", state_before)
                     return False
 
-                await session.ensure_ready()
+                await session.wait_ready()
                 state_after = (await session.diagnose()).state
                 logger.info("Session ready with state: %s", state_after)
 
                 if state_after != SessionState.CONNECTED:
-                    logger.error("FAILURE: Session should be CONNECTED after ensure_ready, got %s", state_after)
+                    logger.error("FAILURE: Session should be CONNECTED after wait_ready, got %s", state_after)
                     return False
 
-                logger.info("SUCCESS: Optimistic session transitioned CONNECTING -> CONNECTED correctly")
+                logger.info("SUCCESS: Session transitioned CONNECTING -> CONNECTED correctly")
                 return True
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
         return False
 
 
-async def test_optimistic_lifecycle_events() -> bool:
-    """Test that optimistic sessions start unconfirmed and emit SESSION_READY before SESSION_CLOSED."""
-    logger.info("Test 10B: Optimistic Lifecycle Events")
+async def test_lifecycle_events() -> bool:
+    """Test that a session emits SESSION_READY before SESSION_CLOSED."""
+    logger.info("Test 10B: Lifecycle Events")
     logger.info("-" * 50)
 
     config = ClientConfig(verify_mode=ssl.CERT_NONE)
 
     try:
         async with WebTransportClient(config=config) as client:
-            optimistic_observed: list[EventType] = []
+            observed: list[EventType] = []
+            session_closed = asyncio.Event()
 
-            async def record_optimistic(event: Event) -> None:
-                optimistic_observed.append(event.type)
+            async def record(event: Event) -> None:
+                observed.append(event.type)
+                if event.type == EventType.SESSION_CLOSED:
+                    session_closed.set()
 
-            async with await client.connect_optimistic(url=SERVER_URL + "acceptance-delay") as optimistic_session:
-                optimistic_session.events.on(event_type=EventType.SESSION_READY, handler=record_optimistic)
-                optimistic_session.events.on(event_type=EventType.SESSION_CLOSED, handler=record_optimistic)
-                state_before_ready = (await optimistic_session.diagnose()).state
+            async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
+                session.events.on(event_type=EventType.SESSION_READY, handler=record)
+                session.events.on(event_type=EventType.SESSION_CLOSED, handler=record)
 
-                await optimistic_session.ensure_ready()
-                await optimistic_session.close()
+                await session.wait_ready()
+                await session.close()
+                await asyncio.wait_for(fut=session_closed.wait(), timeout=5.0)
 
-            expected_optimistic = [EventType.SESSION_READY, EventType.SESSION_CLOSED]
+            expected = [EventType.SESSION_READY, EventType.SESSION_CLOSED]
 
-            standard_closed = asyncio.Event()
-
-            async def record_standard(event: Event) -> None:
-                standard_closed.set()
-
-            async with await client.connect(url=SERVER_URL) as standard_session:
-                standard_session.events.on(event_type=EventType.SESSION_CLOSED, handler=record_standard)
-                await standard_session.close()
-                await asyncio.wait_for(fut=standard_closed.wait(), timeout=5.0)
-
-            if state_before_ready != SessionState.CONNECTING:
-                logger.error("FAILURE: Optimistic session should start unconfirmed, got %s", state_before_ready)
+            if observed != expected:
+                logger.error("FAILURE: Event order incorrect: %s", observed)
                 return False
 
-            if optimistic_observed != expected_optimistic:
-                logger.error("FAILURE: Optimistic event order incorrect: %s", optimistic_observed)
-                return False
-
-            logger.info("SUCCESS: Optimistic and standard sessions emitted correct, distinct event sequences")
+            logger.info("SUCCESS: Session emitted SESSION_READY before SESSION_CLOSED")
             return True
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -120,15 +109,15 @@ async def test_optimistic_early_stream_write() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(url=SERVER_URL + "acceptance-delay") as session:
+            async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Session state before write: %s", (await session.diagnose()).state)
 
                 test_message = b"Hello from an unconfirmed session!"
                 stream = await session.create_bidirectional_stream()
                 await stream.write(data=test_message, end_stream=True)
-                logger.info("Sent data before calling ensure_ready()")
+                logger.info("Sent data before calling wait_ready()")
 
-                await session.ensure_ready()
+                await session.wait_ready()
                 logger.info("Session confirmed with state: %s", (await session.diagnose()).state)
 
                 response_data = await stream.read_all()
@@ -154,16 +143,16 @@ async def test_optimistic_early_datagram_send() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(url=SERVER_URL + "acceptance-delay") as session:
+            async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Session state before send: %s", (await session.diagnose()).state)
 
                 test_message = b"Hello, unconfirmed datagram!"
                 expected_response = b"ECHO: " + test_message
 
                 await session.send_datagram(data=test_message)
-                logger.info("Sent datagram before calling ensure_ready()")
+                logger.info("Sent datagram before calling wait_ready()")
 
-                await session.ensure_ready()
+                await session.wait_ready()
                 logger.info("Session confirmed with state: %s", (await session.diagnose()).state)
 
                 async with asyncio.timeout(delay=5.0):
@@ -180,42 +169,16 @@ async def test_optimistic_early_datagram_send() -> bool:
         return False
 
 
-async def test_optimistic_rejection_via_ensure_ready() -> bool:
-    """Test that connect_optimistic returns immediately while rejection surfaces from ensure_ready."""
-    logger.info("Test 10E: Optimistic Rejection via ensure_ready")
-    logger.info("-" * 50)
-
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
-
-    try:
-        async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(
-                url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["unknown-proto"]
-            ) as session:
-                logger.info("connect_optimistic returned without raising")
-
-                try:
-                    await session.ensure_ready()
-                    logger.error("FAILURE: ensure_ready should have raised for a rejected session")
-                    return False
-                except SessionError as e:
-                    logger.info("SUCCESS: ensure_ready correctly raised SessionError for rejection: %s", e)
-                    return True
-    except Exception as e:
-        logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
-        return False
-
-
 async def test_optimistic_early_send_before_rejection() -> bool:
     """Test that sending data before a subsequent rejection does not crash or hang the client."""
-    logger.info("Test 10F: Optimistic Early Send Before Rejection")
+    logger.info("Test 10E: Optimistic Early Send Before Rejection")
     logger.info("-" * 50)
 
     config = ClientConfig(verify_mode=ssl.CERT_NONE)
 
     try:
         async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(
+            async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["unknown-proto"]
             ) as session:
                 try:
@@ -226,14 +189,14 @@ async def test_optimistic_early_send_before_rejection() -> bool:
 
                 try:
                     async with asyncio.timeout(delay=5.0):
-                        await session.ensure_ready()
-                    logger.error("FAILURE: ensure_ready should have raised for a rejected session")
+                        await session.wait_ready()
+                    logger.error("FAILURE: wait_ready should have raised for a rejected session")
                     return False
                 except SessionError as e:
-                    logger.info("SUCCESS: ensure_ready correctly raised SessionError after early send: %s", e)
+                    logger.info("SUCCESS: wait_ready correctly raised SessionError after early send: %s", e)
                     return True
                 except asyncio.TimeoutError:
-                    logger.error("FAILURE: ensure_ready hung instead of raising promptly")
+                    logger.error("FAILURE: wait_ready hung instead of raising promptly")
                     return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -242,14 +205,14 @@ async def test_optimistic_early_send_before_rejection() -> bool:
 
 async def test_server_buffers_early_stream_data() -> bool:
     """Test that stream data sent before the server accepts the session is buffered and processed."""
-    logger.info("Test 10G: Server Buffers Early Stream Data")
+    logger.info("Test 10F: Server Buffers Early Stream Data")
     logger.info("-" * 50)
 
     config = ClientConfig(verify_mode=ssl.CERT_NONE)
 
     try:
         async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(url=SERVER_URL + "acceptance-delay") as session:
+            async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Session state before write: %s", (await session.diagnose()).state)
 
                 test_message = b"Data sent before the server accepted."
@@ -263,7 +226,7 @@ async def test_server_buffers_early_stream_data() -> bool:
                 expected_response = b"ECHO: " + test_message
                 if response_data == expected_response:
                     logger.info("SUCCESS: Server correctly buffered and processed pre-acceptance stream data")
-                    await session.ensure_ready()
+                    await session.wait_ready()
                     return True
                 else:
                     logger.error("FAILURE: Echo mismatch. Expected: %r, Got: %r", expected_response, response_data)
@@ -275,7 +238,7 @@ async def test_server_buffers_early_stream_data() -> bool:
 
 async def test_server_stream_overflow_drop() -> bool:
     """Test that exceeding the pending stream buffer before acceptance rejects streams without aborting."""
-    logger.info("Test 10H: Server Stream Overflow Drop")
+    logger.info("Test 10G: Server Stream Overflow Drop")
     logger.info("-" * 50)
 
     filler_count = 8
@@ -302,7 +265,7 @@ async def test_server_stream_overflow_drop() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(url=SERVER_URL + "acceptance-delay") as session:
+            async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Filling the pending stream buffer with %d unidirectional streams...", filler_count)
                 await asyncio.gather(*[open_filler_stream(session=session) for _ in range(filler_count)])
 
@@ -312,7 +275,7 @@ async def test_server_stream_overflow_drop() -> bool:
                 succeeded = sum(probe_results)
                 rejected = probe_count - succeeded
 
-                await session.ensure_ready()
+                await session.wait_ready()
 
                 if 0 < succeeded < probe_count and rejected > 0:
                     logger.info("SUCCESS: Session correctly survived the stream buffer overflow")
@@ -331,7 +294,7 @@ async def test_server_stream_overflow_drop() -> bool:
 
 async def test_server_datagram_overflow_drop() -> bool:
     """Test that exceeding the pending datagram buffer before acceptance drops datagrams without aborting."""
-    logger.info("Test 10I: Server Datagram Overflow Drop")
+    logger.info("Test 10H: Server Datagram Overflow Drop")
     logger.info("-" * 50)
 
     burst_count = 150
@@ -339,7 +302,7 @@ async def test_server_datagram_overflow_drop() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            async with await client.connect_optimistic(url=SERVER_URL + "acceptance-delay") as session:
+            async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Sending a burst of %d datagrams before the server accepts...", burst_count)
 
                 tasks = [session.send_datagram(data=f"Overflow {index}".encode()) for index in range(burst_count)]
@@ -347,7 +310,7 @@ async def test_server_datagram_overflow_drop() -> bool:
 
                 try:
                     async with asyncio.timeout(delay=10.0):
-                        await session.ensure_ready()
+                        await session.wait_ready()
                 except Exception as e:
                     logger.error("FAILURE: Session did not become ready after the datagram burst: %s", e)
                     return False
@@ -382,11 +345,10 @@ async def main() -> int:
     logger.info("Starting Test 10: Optimistic Sending")
 
     tests: list[tuple[str, Callable[[], Awaitable[bool]]]] = [
-        ("Optimistic Basic Connection", test_optimistic_basic_connection),
-        ("Optimistic Lifecycle Events", test_optimistic_lifecycle_events),
+        ("Session Establishment", test_session_establishment),
+        ("Lifecycle Events", test_lifecycle_events),
         ("Optimistic Early Stream Write", test_optimistic_early_stream_write),
         ("Optimistic Early Datagram Send", test_optimistic_early_datagram_send),
-        ("Optimistic Rejection via ensure_ready", test_optimistic_rejection_via_ensure_ready),
         ("Optimistic Early Send Before Rejection", test_optimistic_early_send_before_rejection),
         ("Server Buffers Early Stream Data", test_server_buffers_early_stream_data),
         ("Server Stream Overflow Drop", test_server_stream_overflow_drop),

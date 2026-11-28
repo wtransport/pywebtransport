@@ -8,12 +8,12 @@ The test configuration detailed below serves as the reference environment for al
 
 | Component            | Specification                                      |
 | :------------------- | :------------------------------------------------- |
-| **Library Version**  | `PyWebTransport v0.22.1` (Ref: `HEAD`)             |
+| **Library Version**  | `PyWebTransport v0.23.0` (Ref: `HEAD`)             |
 | **Python Runtime**   | CPython 3.14.10                                    |
 | **Rust Compiler**    | rustc 1.97.1                                       |
 | **Cryptography**     | `rustls` v0.23.46 (ring)                           |
 | **Test Suite**       | `pytest-benchmark`                                 |
-| **OS / Kernel**      | Debian 13.7 / Linux 6.12.115                       |
+| **OS / Kernel**      | Debian 13.7 / Linux 6.12.118                       |
 | **CPU Architecture** | x86-64                                             |
 | **CPU Scaling**      | Dual-threaded (GIL-bound Loop + Dedicated Reactor) |
 | **vCPU Allocation**  | 4 Cores                                            |
@@ -38,9 +38,9 @@ This section details the sustained goodput over reliable WebTransport streams, u
 
 | Scenario     | Result        |
 | :----------- | :------------ |
-| **Upload**   | `253.95` MB/s |
-| **Download** | `258.80` MB/s |
-| **Duplex**   | `251.32` MB/s |
+| **Upload**   | `589.13` MB/s |
+| **Download** | `595.73` MB/s |
+| **Duplex**   | `575.86` MB/s |
 
 ## 4. Latency & RTT
 
@@ -48,10 +48,10 @@ This section measures the Round-Trip Time (RTT) for application-layer interactio
 
 | Metric                          | Min       | Median (p50) | Max       |
 | :------------------------------ | :-------- | :----------- | :-------- |
-| **Handshake** (Connect → Ready) | `3.07` ms | `3.28` ms    | `4.88` ms |
-| **Request-Response** (64 B)     | `0.71` ms | `0.78` ms    | `1.29` ms |
-| **Request-Response** (1 KB)     | `0.71` ms | `0.79` ms    | `1.38` ms |
-| **Datagram RTT**                | `0.23` ms | `0.25` ms    | `0.51` ms |
+| **Handshake** (Connect → Ready) | `3.03` ms | `3.45` ms    | `4.51` ms |
+| **Request-Response** (64 B)     | `0.72` ms | `0.81` ms    | `1.57` ms |
+| **Request-Response** (1 KB)     | `0.72` ms | `0.83` ms    | `1.50` ms |
+| **Datagram RTT**                | `0.23` ms | `0.27` ms    | `0.73` ms |
 
 ## 5. Concurrency & Multiplexing
 
@@ -59,8 +59,8 @@ This section evaluates stream multiplexing within a single session and concurren
 
 | Metric              | Result                   | Description                                                                |
 | :------------------ | :----------------------- | :------------------------------------------------------------------------- |
-| **Stream Rate**     | `2,640.29` streams/s     | Measures streams per second with 20 concurrent streams using 64 KB payload |
-| **Connection Rate** | `1,546.85` connections/s | Measures connections per second sustaining 50 concurrent handshakes        |
+| **Stream Rate**     | `3,205.62` streams/s     | Measures streams per second with 20 concurrent streams using 64 KB payload |
+| **Connection Rate** | `1,192.85` connections/s | Measures connections per second sustaining 50 concurrent handshakes        |
 
 ## 6. Datagram Performance
 
@@ -68,7 +68,7 @@ This section measures the packet processing rate for unreliable datagrams (HTTP/
 
 | Metric        | Result                  | Description                                                              |
 | :------------ | :---------------------- | :----------------------------------------------------------------------- |
-| **Send Rate** | `33,394.09` datagrams/s | Measures datagrams per second using 64 B payload in a non-blocking burst |
+| **Send Rate** | `76,420.50` datagrams/s | Measures datagrams per second using 64 B payload in a non-blocking burst |
 
 ## 7. Resource Utilization
 
@@ -76,4 +76,4 @@ This section measures the system memory footprint per connection in a steady, id
 
 | Metric                         | Result     |
 | :----------------------------- | :--------- |
-| **Memory per Idle Connection** | `58.54` KB |
+| **Memory per Idle Connection** | `59.36` KB |

@@ -42,6 +42,7 @@ async def test_sequential_streams() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Connected, session ID: %d", session.session_id)
 
                 for index in range(stream_count):
@@ -99,6 +100,7 @@ async def test_concurrent_streams() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Starting %d concurrent stream tasks...", stream_count)
                 start_time = time.time()
 
@@ -135,6 +137,7 @@ async def test_stream_lifecycle() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
                 logger.info("Stream created: %d", stream.stream_id)
 
@@ -168,6 +171,7 @@ async def test_stream_stress() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Starting stress test with %d iterations...", iteration_count)
 
                 start_time = time.time()

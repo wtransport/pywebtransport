@@ -64,8 +64,8 @@ class TestConcurrency:
             async with WebTransportClient(config=client_config) as client:
 
                 async def connect_worker() -> None:
-                    async with await client.connect(url=url):
-                        pass
+                    async with await client.connect(url=url) as session:
+                        await session.wait_ready()
 
                 tasks = [asyncio.create_task(coro=connect_worker()) for _ in range(CONCURRENT_CONNECTIONS)]
                 await asyncio.gather(*tasks)
@@ -93,6 +93,7 @@ class TestConcurrency:
                 client = loop.run_until_complete(future=stack.enter_async_context(cm=WebTransportClient(config=config)))
                 session = loop.run_until_complete(future=client.connect(url=url))
                 loop.run_until_complete(future=stack.enter_async_context(cm=session))
+                loop.run_until_complete(future=session.wait_ready())
                 yield loop, session
             finally:
                 loop.run_until_complete(future=stack.aclose())

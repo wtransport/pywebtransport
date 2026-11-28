@@ -5,7 +5,7 @@ import contextlib
 import gc
 import logging
 import ssl
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from typing import Any, Final, cast
 
 import pytest
@@ -16,6 +16,7 @@ from pywebtransport import ClientConfig, WebTransportClient, WebTransportSession
 SERVER_URL_BASE: Final[str] = "https://127.0.0.1:4433"
 WARMUP_ROUNDS: Final[int] = 5
 BURST_COUNT: Final[int] = 30000
+CONCURRENT_DATAGRAMS: Final[int] = 64
 PAYLOAD_SIZE: Final[int] = 64
 STATIC_VIEW: Final[memoryview] = memoryview(b"x" * PAYLOAD_SIZE)
 
@@ -34,8 +35,15 @@ class TestDatagramPerformance:
 
         with self._sync_session(config=client_config, url=url) as (loop, session):
 
+            async def datagram_worker(*, remaining: Iterator[int]) -> None:
+                for _ in remaining:
+                    await session.send_datagram(data=STATIC_VIEW)
+
             async def run_burst() -> None:
-                tasks = [session.send_datagram(data=STATIC_VIEW) for _ in range(BURST_COUNT)]
+                remaining = iter(range(BURST_COUNT))
+                tasks = [
+                    asyncio.create_task(coro=datagram_worker(remaining=remaining)) for _ in range(CONCURRENT_DATAGRAMS)
+                ]
                 await asyncio.gather(*tasks)
 
             for _ in range(WARMUP_ROUNDS):
@@ -61,6 +69,7 @@ class TestDatagramPerformance:
                 client = loop.run_until_complete(future=stack.enter_async_context(cm=WebTransportClient(config=config)))
                 session = loop.run_until_complete(future=client.connect(url=url))
                 loop.run_until_complete(future=stack.enter_async_context(cm=session))
+                loop.run_until_complete(future=session.wait_ready())
                 yield loop, session
             finally:
                 loop.run_until_complete(future=stack.aclose())

@@ -1,6 +1,6 @@
 [package]
 name = "pywebtransport-engine"
-version = "0.22.1"
+version = "0.23.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.97.1"
@@ -12,10 +12,11 @@ name = "_pywebtransport"
 crate-type = ["cdylib"]
 
 [dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 crossbeam-queue = "0.3.14"
 pyo3 = { version = "0.30.1", features = ["abi3-py312", "extension-module"] }
 quinn-proto = "0.11.19"
+quinn-udp = "0.5.16"
 rcgen = "0.14.10"
 rustc-hash = "2.1.3"
 rustls = { version = "0.23.46", default-features = false, features = [
@@ -25,7 +26,6 @@ rustls = { version = "0.23.46", default-features = false, features = [
 rustls-native-certs = "0.8.5"
 time = "0.3.55"
 tokio = { version = "1.54.1", features = [
-    "io-util",
     "macros",
     "net",
     "rt",
@@ -38,11 +38,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 webpki-roots = "1.0.12"
 
 [dev-dependencies]
-rstest = "0.28.0"
+rstest = "0.29.0"
 
 [build-dependencies]
 bindgen = "0.73.2"
-cc = "1.11.1"
+cc = "1.12.0"
 
 [lints.rust]
 absolute_paths_not_starting_with_crate = "warn"

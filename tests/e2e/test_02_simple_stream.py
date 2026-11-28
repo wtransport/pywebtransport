@@ -34,6 +34,7 @@ async def test_stream_creation() -> bool:
         async with WebTransportClient(config=config) as client:
             logger.info("Connecting to %s...", SERVER_URL)
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Connected, session ID: %d", session.session_id)
 
                 logger.info("Creating bidirectional stream...")
@@ -67,6 +68,7 @@ async def test_simple_echo() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
                 logger.info("Stream %d created for echo test", stream.stream_id)
 
@@ -105,6 +107,7 @@ async def test_multiple_messages() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 messages = [b"Message 1", b"Message 2", b"Message 3"]
                 success_count = 0
 

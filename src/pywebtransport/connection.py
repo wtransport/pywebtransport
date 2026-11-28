@@ -14,10 +14,9 @@ from pywebtransport._controller.controller import EndpointController
 from pywebtransport._controller.events import (
     ProtocolEvent,
     UserCloseConnection,
-    UserCloseConnectionGracefully,
     UserCreateSession,
-    UserCreateSessionOptimistic,
-    UserDiagnoseConnection,
+    UserDrainConnection,
+    UserGetConnectionDiagnostics,
 )
 from pywebtransport.config import ClientConfig, ServerConfig
 from pywebtransport.constants import ErrorCodes
@@ -56,14 +55,12 @@ class ConnectionDiagnostics:
     closed_at: float | None
     connected_at: float | None
     connection_handle: ConnectionHandle
-    handshake_completed: bool
     is_client: bool
     local_goaway_sent: bool
     peer_goaway_received: bool
     peer_initial_max_data: int
     peer_initial_max_streams_bidi: int
     peer_initial_max_streams_uni: int
-    peer_max_datagram_frame_size: int | None
     peer_max_field_section_size: int | None
     peer_settings_received: bool
     state: ConnectionState
@@ -183,9 +180,7 @@ class WebTransportConnection:
 
         try:
             async with asyncio.timeout(delay=self.config.close_timeout):
-                await self._execute_request(
-                    event_factory=lambda request_id: UserCloseConnectionGracefully(request_id=request_id)
-                )
+                await self._execute_request(event_factory=lambda request_id: UserDrainConnection(request_id=request_id))
 
                 for session in self.sessions:
                     if not session.is_closed:
@@ -209,34 +204,36 @@ class WebTransportConnection:
         wt_available_protocols: list[str] | None = None,
     ) -> WebTransportSession:
         """Instantiate a session."""
-        return await self._create_session(
-            event_factory=lambda request_id: UserCreateSession(
-                request_id=request_id,
-                authority=authority,
-                path=path,
-                headers=headers if headers is not None else {},
-                wt_available_protocols=wt_available_protocols,
-            )
-        )
+        if not self.is_client:
+            raise ConnectionError(message=f"wt_connection validate failed actual={self.is_client} expected=true")
 
-    async def create_session_optimistic(
-        self,
-        *,
-        authority: str,
-        path: str,
-        headers: Headers | None = None,
-        wt_available_protocols: list[str] | None = None,
-    ) -> WebTransportSession:
-        """Initiate a session optimistically."""
-        return await self._create_session(
-            event_factory=lambda request_id: UserCreateSessionOptimistic(
-                request_id=request_id,
-                authority=authority,
-                path=path,
-                headers=headers if headers is not None else {},
-                wt_available_protocols=wt_available_protocols,
+        if self._is_closed:
+            raise ConnectionError(
+                message=f"wt_connection resolve failed connection_handle={self.handle}", connection_handle=self.handle
             )
-        )
+
+        try:
+            return cast(
+                WebTransportSession,
+                await self._execute_request(
+                    event_factory=lambda request_id: UserCreateSession(
+                        request_id=request_id,
+                        authority=authority,
+                        path=path,
+                        headers=headers if headers is not None else {},
+                        wt_available_protocols=wt_available_protocols,
+                    ),
+                    resolver=self._resolve_session_handle,
+                ),
+            )
+        except (ConnectionError, asyncio.CancelledError):
+            raise
+        except asyncio.TimeoutError:
+            raise TimeoutError(message=f"wt_session create failed connection_handle={self.handle}") from None
+        except Exception as e:
+            raise SessionError.from_cause(
+                message=f"wt_session create failed connection_handle={self.handle}", cause=e
+            ) from e
 
     async def diagnose(self) -> ConnectionDiagnostics:
         """Diagnose the connection."""
@@ -247,7 +244,7 @@ class WebTransportConnection:
 
         try:
             diagnostic_data: dict[str, Any] = await self._execute_request(
-                event_factory=lambda request_id: UserDiagnoseConnection(request_id=request_id)
+                event_factory=lambda request_id: UserGetConnectionDiagnostics(request_id=request_id)
             )
         except (ConnectionError, asyncio.CancelledError):
             raise
@@ -269,29 +266,6 @@ class WebTransportConnection:
                 return
             yield session
 
-    async def _create_session(self, *, event_factory: Callable[[int], ProtocolEvent]) -> WebTransportSession:
-        if not self.is_client:
-            raise ConnectionError(message=f"wt_connection validate failed actual={self.is_client} expected=true")
-
-        if self._is_closed:
-            raise ConnectionError(
-                message=f"wt_connection resolve failed connection_handle={self.handle}", connection_handle=self.handle
-            )
-
-        try:
-            return cast(
-                WebTransportSession,
-                await self._execute_request(event_factory=event_factory, resolver=self._resolve_session_handle),
-            )
-        except (ConnectionError, asyncio.CancelledError):
-            raise
-        except asyncio.TimeoutError:
-            raise TimeoutError(message=f"wt_session create failed connection_handle={self.handle}") from None
-        except Exception as e:
-            raise SessionError.from_cause(
-                message=f"wt_session create failed connection_handle={self.handle}", cause=e
-            ) from e
-
     async def _dispatch_final_event(
         self, *, emitter: EventEmitter, event_type: EventType, data: dict[str, Any]
     ) -> None:
@@ -311,7 +285,7 @@ class WebTransportConnection:
     def _handle_closed(self) -> None:
         self._is_closed = True
         for session in self._session_handles.values():
-            session._handle_closed(error_code=None)
+            session._handle_closed(response_headers=None, status_code=None, error_code=None)
         for stream in self._stream_handles.values():
             stream._handle_closed()
         self._session_handles.clear()
@@ -330,7 +304,7 @@ class WebTransportConnection:
             if event_type == EventType.CONNECTION_CLOSED:
                 self._handle_closed()
 
-            if event_type in (EventType.SESSION_PENDING, EventType.SESSION_READY, EventType.SESSION_REQUEST_RECEIVED):
+            if event_type in (EventType.SESSION_PENDING, EventType.SESSION_REQUEST_RECEIVED):
                 self._handle_session_event(event_type=event_type, data=data)
 
             if event_type in (
@@ -373,15 +347,10 @@ class WebTransportConnection:
         if session_id is None:
             return
 
-        create_handle = (not self.is_client and event_type == EventType.SESSION_REQUEST_RECEIVED) or (
-            self.is_client and event_type in (EventType.SESSION_PENDING, EventType.SESSION_READY)
-        )
-
-        if create_handle and session_id not in self._session_handles:
+        if session_id not in self._session_handles:
             path = data.get("path")
             headers = data.get("headers")
             wt_available_protocols = data.get("wt_available_protocols")
-            wt_protocol = data.get("wt_protocol")
 
             if path is not None and headers is not None:
                 session = WebTransportSession(
@@ -390,7 +359,6 @@ class WebTransportConnection:
                     path=path,
                     headers=headers,
                     wt_available_protocols=wt_available_protocols,
-                    wt_protocol=wt_protocol,
                 )
                 self._session_handles[session_id] = session
                 data["session"] = session
@@ -455,11 +423,19 @@ class WebTransportConnection:
             data["session"] = session
 
             if event_type == EventType.SESSION_READY:
-                session._handle_ready(wt_protocol=data.get("wt_protocol"))
+                session._handle_ready(
+                    response_headers=data.get("response_headers"),
+                    wt_protocol=data.get("wt_protocol"),
+                    status_code=data.get("status_code"),
+                )
 
             if event_type == EventType.SESSION_CLOSED:
                 self._session_handles.pop(session_id, None)
-                session._handle_closed(error_code=data.get("error_code"))
+                session._handle_closed(
+                    response_headers=data.get("response_headers"),
+                    status_code=data.get("status_code"),
+                    error_code=data.get("error_code"),
+                )
                 self._controller.create_task(
                     coro=self._dispatch_final_event(emitter=session.events, event_type=event_type, data=data)
                 )

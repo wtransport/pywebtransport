@@ -90,6 +90,7 @@ async def test_stream_errors() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
                 await stream.close()
                 logger.info("Stream closed for testing subsequent operations")
@@ -121,6 +122,7 @@ async def test_read_timeout() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
                 logger.info("Attempting to read from a stream with no data...")
                 start_time = time.time()
@@ -152,6 +154,7 @@ async def test_session_closure_handling() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Connected, session ID: %d", session.session_id)
                 await session.close()
                 logger.info("Session closed")
@@ -194,6 +197,7 @@ async def test_malformed_operations() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
 
                 logger.info("Testing invalid write data (None)...")

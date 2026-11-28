@@ -41,6 +41,7 @@ async def test_small_data() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 for size in test_sizes:
                     logger.info("Testing %d bytes transfer...", size)
                     test_data = generate_test_data(size=size)
@@ -76,6 +77,7 @@ async def test_medium_data() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 for size in test_sizes:
                     size_kb = size / 1024
                     logger.info("Testing %.1f KB transfer...", size_kb)
@@ -113,6 +115,7 @@ async def test_chunked_transfer() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 test_data = generate_test_data(size=total_size)
                 stream = await session.create_bidirectional_stream()
                 logger.info("Sending %d bytes in %d-byte chunks...", total_size, chunk_size)
@@ -151,6 +154,7 @@ async def test_binary_data() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 binary_data = bytes(range(256)) * 100
                 logger.info("Testing transfer of %d raw binary bytes", len(binary_data))
                 stream = await session.create_bidirectional_stream()
@@ -184,6 +188,7 @@ async def test_performance_benchmark() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 test_data = generate_test_data(size=test_size)
                 stream = await session.create_bidirectional_stream()
 

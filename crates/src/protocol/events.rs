@@ -15,17 +15,28 @@ use crate::protocol::stream::StreamDiagnostics;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Effect {
+    CloseH3RequestStream {
+        stream_id: StreamId,
+    },
     CloseQuicConnection {
         error_code: ErrorCode,
         reason: Option<Cow<'static, str>>,
     },
-    CreateH3ConnectStream {
+    CompleteUserRequest {
+        request_id: RequestId,
+        result: RequestResult,
+    },
+    CreateH3RequestStream {
         request_id: RequestId,
     },
-    CreateH3LocalStreams,
-    CreateQuicStream {
+    CreateH3WebTransportStream {
         request_id: RequestId,
         session_id: SessionId,
+        is_unidirectional: bool,
+    },
+    CreateQuicStream {
+        request_id: Option<RequestId>,
+        session_id: Option<SessionId>,
         is_unidirectional: bool,
     },
     EmitConnectionEvent {
@@ -46,6 +57,7 @@ pub(crate) enum Effect {
         max_data: Option<u64>,
         max_streams: Option<u64>,
         ready_at: Option<f64>,
+        response_headers: Option<Headers>,
         status_code: Option<u16>,
         error_code: Option<ErrorCode>,
         reason: Option<Cow<'static, str>>,
@@ -58,25 +70,36 @@ pub(crate) enum Effect {
         is_peer_initiated: Option<bool>,
         error_code: Option<ErrorCode>,
     },
-    ExportTlsKeyingMaterial {
-        request_id: RequestId,
-        label: String,
-        context: Bytes,
-        length: u32,
-    },
-    NotifyRequestDone {
-        request_id: RequestId,
-        result: RequestResult,
-    },
-    NotifyRequestFailed {
+    FailUserRequest {
         request_id: RequestId,
         source: ErrorSource,
         error_code: Option<ErrorCode>,
         reason: Cow<'static, str>,
     },
-    ReceiveQuicData {
+    GetH3MaxDatagramSize {
+        request_id: RequestId,
+        session_id: SessionId,
+    },
+    GetQuicMaxDatagramSize {
+        request_id: RequestId,
+        header_length: usize,
+    },
+    GetTlsKeyingMaterial {
+        request_id: RequestId,
+        label: String,
+        context: Bytes,
+        length: u32,
+    },
+    ReceiveH3Capsule {
+        stream_id: StreamId,
+    },
+    ReceiveQuicStreamData {
         stream_id: StreamId,
         max_size: u64,
+    },
+    ResetH3RequestStream {
+        stream_id: StreamId,
+        error_code: ErrorCode,
     },
     ResetQuicStream {
         stream_id: StreamId,
@@ -89,25 +112,29 @@ pub(crate) enum Effect {
         end_stream: bool,
     },
     SendH3Datagram {
+        request_id: RequestId,
         session_id: SessionId,
         data: Bytes,
     },
-    SendH3Goaway {
-        identifier: u64,
-    },
+    SendH3Goaway,
     SendH3Headers {
         stream_id: StreamId,
         headers: Headers,
         end_stream: bool,
     },
-    SendQuicData {
+    SendQuicDatagram {
+        request_id: RequestId,
+        header: Bytes,
+        payload: Bytes,
+    },
+    SendQuicStreamData {
         stream_id: StreamId,
         data: Bytes,
         end_stream: bool,
     },
-    SendQuicDatagram {
-        header: Bytes,
-        payload: Bytes,
+    StopH3RequestStream {
+        stream_id: StreamId,
+        error_code: ErrorCode,
     },
     StopQuicStream {
         stream_id: StreamId,
@@ -122,13 +149,6 @@ pub(crate) enum ProtocolEvent {
         capsule_type: u64,
         capsule_value: Bytes,
     },
-    H3ConnectStreamClosed {
-        stream_id: StreamId,
-        error_code: Option<ErrorCode>,
-    },
-    H3ConnectStreamRejected {
-        stream_id: StreamId,
-    },
     H3DatagramReceived {
         session_id: SessionId,
         data: Bytes,
@@ -138,74 +158,90 @@ pub(crate) enum ProtocolEvent {
         stream_id: StreamId,
         headers: Headers,
     },
+    H3RequestStreamBlocked {
+        request_id: RequestId,
+    },
+    H3RequestStreamClosed {
+        stream_id: StreamId,
+        error_code: Option<ErrorCode>,
+    },
+    H3RequestStreamCreated {
+        request_id: RequestId,
+        stream_id: StreamId,
+    },
+    H3RequestStreamRejected {
+        stream_id: StreamId,
+    },
+    H3ResetStreamReceived {
+        stream_id: StreamId,
+        error_code: ErrorCode,
+    },
     H3SettingsReceived {
         settings: H3Settings,
     },
-    H3WebTransportStreamOpened {
-        session_id: SessionId,
+    H3StopSendingReceived {
         stream_id: StreamId,
+        error_code: ErrorCode,
     },
-    InternalBindH3ConnectStream {
+    H3WebTransportStreamBlocked {
         request_id: RequestId,
-        stream_id: StreamId,
+        session_id: SessionId,
+        is_unidirectional: bool,
     },
-    InternalBindH3LocalStreams {
-        control_stream_id: StreamId,
-        encoder_stream_id: StreamId,
-        decoder_stream_id: StreamId,
-    },
-    InternalBindQuicStream {
+    H3WebTransportStreamCreated {
         request_id: RequestId,
         stream_id: StreamId,
         session_id: SessionId,
         is_unidirectional: bool,
     },
-    InternalCleanupEarlyEvents,
-    InternalCleanupResources,
+    H3WebTransportStreamReceived {
+        session_id: SessionId,
+        stream_id: StreamId,
+    },
     InternalCloseConnection,
-    InternalCompleteQuicData {
-        stream_id: StreamId,
-    },
-    InternalDeferH3ConnectStream {
-        request_id: RequestId,
-    },
-    InternalDeferQuicStream {
-        request_id: RequestId,
-        session_id: SessionId,
-        is_unidirectional: bool,
-    },
-    InternalFailH3LocalStreams,
-    TransportConnectionTerminated {
+    InternalPruneEarlyEvents,
+    QuicConnectionClosed {
         error_code: ErrorCode,
         reason: Cow<'static, str>,
     },
-    TransportDatagramReceived {
+    QuicConnectionEstablished,
+    QuicDatagramReceived {
         data: Bytes,
     },
-    TransportHandshakeCompleted,
-    TransportMaxStreamsReceived {
+    QuicMaxStreamsReceived {
         is_unidirectional: bool,
     },
-    TransportQuicParametersReceived {
-        peer_max_datagram_frame_size: u64,
-    },
-    TransportResetStreamReceived {
+    QuicResetStreamReceived {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
-    TransportStopSendingReceived {
+    QuicStopSendingReceived {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
-    TransportStreamDataAcknowledged {
+    QuicStreamBlocked {
+        request_id: Option<RequestId>,
+        session_id: Option<SessionId>,
+        is_unidirectional: bool,
+    },
+    QuicStreamCreated {
+        request_id: Option<RequestId>,
+        stream_id: StreamId,
+        session_id: Option<SessionId>,
+        is_unidirectional: bool,
+    },
+    QuicStreamDataAcknowledged {
         stream_id: StreamId,
     },
-    TransportStreamDataReceived {
+    QuicStreamDataReceived {
         stream_id: StreamId,
         data: Bytes,
-        end_stream: bool,
+        stream_ended: bool,
     },
-    TransportStreamOpened {
+    QuicStreamDataSent {
+        stream_id: StreamId,
+    },
+    QuicStreamReceived {
         stream_id: StreamId,
     },
     UserAcceptSession {
@@ -218,9 +254,6 @@ pub(crate) enum ProtocolEvent {
         request_id: RequestId,
         error_code: ErrorCode,
         reason: Option<Cow<'static, str>>,
-    },
-    UserCloseConnectionGracefully {
-        request_id: RequestId,
     },
     UserCloseSession {
         request_id: RequestId,
@@ -235,35 +268,35 @@ pub(crate) enum ProtocolEvent {
         headers: Headers,
         wt_available_protocols: Option<Vec<String>>,
     },
-    UserCreateSessionOptimistic {
-        request_id: RequestId,
-        authority: String,
-        path: String,
-        headers: Headers,
-        wt_available_protocols: Option<Vec<String>>,
-    },
     UserCreateStream {
         request_id: RequestId,
         session_id: SessionId,
         is_unidirectional: bool,
     },
-    UserDiagnoseConnection {
+    UserDrainConnection {
         request_id: RequestId,
     },
-    UserDiagnoseSession {
+    UserGetConnectionDiagnostics {
         request_id: RequestId,
-        session_id: SessionId,
     },
-    UserDiagnoseStream {
-        request_id: RequestId,
-        stream_id: StreamId,
-    },
-    UserExportKeyingMaterial {
+    UserGetKeyingMaterial {
         request_id: RequestId,
         session_id: SessionId,
         label: String,
         context: Bytes,
         length: u32,
+    },
+    UserGetMaxDatagramSize {
+        request_id: RequestId,
+        session_id: SessionId,
+    },
+    UserGetSessionDiagnostics {
+        request_id: RequestId,
+        session_id: SessionId,
+    },
+    UserGetStreamDiagnostics {
+        request_id: RequestId,
+        stream_id: StreamId,
     },
     UserReadDatagram {
         request_id: RequestId,
@@ -290,7 +323,7 @@ pub(crate) enum ProtocolEvent {
         session_id: SessionId,
         data: Bytes,
     },
-    UserStopSending {
+    UserStopStream {
         request_id: RequestId,
         stream_id: StreamId,
         error_code: ErrorCode,
@@ -313,10 +346,11 @@ pub(crate) enum RequestResult {
     ConnectionHandle(ConnectionHandle),
     Datagram(Bytes),
     KeyingMaterial(Bytes),
+    MaxDatagramSize(u64),
     None,
-    ReadData(Bytes),
     SessionDiagnostics(Box<SessionDiagnostics>),
     SessionId(SessionId),
+    StreamData(Bytes),
     StreamDiagnostics(Box<StreamDiagnostics>),
     StreamId(StreamId),
 }

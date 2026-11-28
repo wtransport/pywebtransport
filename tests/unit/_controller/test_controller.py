@@ -11,13 +11,13 @@ from pytest_mock import MockerFixture
 from pywebtransport import ClientConfig, ConnectionError, WebTransportConnection
 from pywebtransport._controller.abi import (
     COMMAND_FAILED,
+    COMPLETE_USER_REQUEST,
     CONNECTION_EFFECTS,
     CONNECTION_SPAWNED,
     EMIT_CONNECTION_EVENT,
     EMIT_SESSION_EVENT,
     EMIT_STREAM_EVENT,
-    NOTIFY_REQUEST_DONE,
-    NOTIFY_REQUEST_FAILED,
+    FAIL_USER_REQUEST,
     REACTOR_SHUTDOWN,
 )
 from pywebtransport._controller.controller import EndpointController
@@ -239,6 +239,15 @@ class TestEndpointController:
         assert controller._write_socket is None
         assert controller._waker_task is None
 
+    async def test_process_effects_complete_user_request(self, controller: EndpointController) -> None:
+        request_id, future = controller._pending_manager.create_request()
+        effects = [(COMPLETE_USER_REQUEST, (request_id, "success_result"))]
+
+        controller._process_effects(handle=1, effects=effects)
+
+        assert future.done()
+        assert future.result() == "success_result"
+
     def test_process_effects_emit_connection_event_closed(
         self, controller: EndpointController, mock_connection: Any
     ) -> None:
@@ -309,6 +318,7 @@ class TestEndpointController:
                     100,
                     5,
                     0.5,
+                    [(b":status", b"403")],
                     403,
                     0,
                     "done",
@@ -331,6 +341,7 @@ class TestEndpointController:
                 "max_data": 100,
                 "max_streams": 5,
                 "ready_at": 0.5,
+                "response_headers": [(b":status", b"403")],
                 "status_code": 403,
                 "error_code": 0,
                 "reason": "done",
@@ -347,6 +358,7 @@ class TestEndpointController:
                 (
                     10,
                     EventType.SESSION_DRAINING,
+                    None,
                     None,
                     None,
                     None,
@@ -380,6 +392,7 @@ class TestEndpointController:
                 (
                     10,
                     EventType.SESSION_DRAINING,
+                    None,
                     None,
                     None,
                     None,
@@ -444,11 +457,21 @@ class TestEndpointController:
 
     def test_process_effects_exception(self, controller: EndpointController, mocker: MockerFixture) -> None:
         mock_warning = mocker.patch(target="pywebtransport._controller.controller._logger.warning")
-        effects = [(NOTIFY_REQUEST_DONE, "not_a_tuple"), (NOTIFY_REQUEST_FAILED, "not_a_tuple")]
+        effects = [(COMPLETE_USER_REQUEST, "not_a_tuple"), (FAIL_USER_REQUEST, "not_a_tuple")]
 
         controller._process_effects(handle=1, effects=effects)
 
         assert mock_warning.call_count == 2
+
+    async def test_process_effects_fail_user_request(self, controller: EndpointController) -> None:
+        request_id, future = controller._pending_manager.create_request()
+        exception = ValueError("fail")
+        effects = [(FAIL_USER_REQUEST, (request_id, exception))]
+
+        controller._process_effects(handle=1, effects=effects)
+
+        assert future.done()
+        assert future.exception() == exception
 
     def test_process_effects_multiple_effects_in_batch(
         self, controller: EndpointController, mock_connection: Any
@@ -462,25 +485,6 @@ class TestEndpointController:
         controller._process_effects(handle=1, effects=effects)
 
         assert mock_connection._handle_event.call_count == 2
-
-    async def test_process_effects_notify_request_done(self, controller: EndpointController) -> None:
-        request_id, future = controller._pending_manager.create_request()
-        effects = [(NOTIFY_REQUEST_DONE, (request_id, "success_result"))]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        assert future.done()
-        assert future.result() == "success_result"
-
-    async def test_process_effects_notify_request_failed(self, controller: EndpointController) -> None:
-        request_id, future = controller._pending_manager.create_request()
-        exception = ValueError("fail")
-        effects = [(NOTIFY_REQUEST_FAILED, (request_id, exception))]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        assert future.done()
-        assert future.exception() == exception
 
     def test_process_effects_unknown_opcode(self, controller: EndpointController, mocker: MockerFixture) -> None:
         mock_warning = mocker.patch(target="pywebtransport._controller.controller._logger.warning")

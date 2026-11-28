@@ -16,20 +16,21 @@ from pywebtransport.constants import (
     DEFAULT_CONNECTION_RECEIVE_WINDOW,
     DEFAULT_CONNECTION_SEND_WINDOW,
     DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_DATAGRAM_SEND_BUFFER_SIZE,
     DEFAULT_EARLY_EVENT_TTL,
     DEFAULT_INITIAL_MAX_DATA,
     DEFAULT_INITIAL_MAX_STREAMS_BIDI,
     DEFAULT_INITIAL_MAX_STREAMS_UNI,
+    DEFAULT_INITIAL_RTT,
     DEFAULT_KEEP_ALIVE_INTERVAL,
     DEFAULT_MAX_CAPSULE_SIZE,
     DEFAULT_MAX_CONNECTIONS,
     DEFAULT_MAX_CONNECTION_EARLY_EVENTS,
-    DEFAULT_MAX_DATAGRAM_SIZE,
     DEFAULT_MAX_FIELD_SECTION_SIZE,
     DEFAULT_MAX_IDLE_TIMEOUT,
-    DEFAULT_MAX_PENDING_CAPSULES,
     DEFAULT_MAX_PENDING_DATAGRAMS,
     DEFAULT_MAX_PENDING_STREAMS,
+    DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_MAX_SESSION_EARLY_EVENTS,
     DEFAULT_MAX_STREAMS_BIDI,
@@ -37,7 +38,6 @@ from pywebtransport.constants import (
     DEFAULT_MAX_UDP_PAYLOAD_SIZE,
     DEFAULT_MAX_WRITE_BUFFER_SIZE,
     DEFAULT_READ_TIMEOUT,
-    DEFAULT_RESOURCE_CLEANUP_INTERVAL,
     DEFAULT_SESSION_RECEIVE_WINDOW,
     DEFAULT_STREAM_CREATE_TIMEOUT,
     DEFAULT_STREAM_RECEIVE_WINDOW,
@@ -45,6 +45,7 @@ from pywebtransport.constants import (
     QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT,
     QUIC_UDP_PAYLOAD_SIZE_LIMIT,
     QUIC_VARINT_LIMIT,
+    UDP_IPV4_PAYLOAD_SIZE_LIMIT,
     WT_SESSION_CONNECT_STREAM_COUNT,
     WT_STREAMS_LIMIT,
 )
@@ -57,6 +58,7 @@ _CLIENT_VERIFY_MODES: Final[tuple[ssl.VerifyMode, ...]] = (ssl.CERT_NONE, ssl.CE
 _CONGESTION_CONTROL_ALGORITHMS: Final[tuple[str, ...]] = ("bbr", "cubic", "reno")
 _FIELD_SECTION_SIZE_LIMIT: Final[int] = 16 * 1024 * 1024
 _SERVER_VERIFY_MODES: Final[tuple[ssl.VerifyMode, ...]] = (ssl.CERT_NONE, ssl.CERT_REQUIRED)
+_SHA256_DIGEST_SIZE: Final[int] = 32
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -67,28 +69,29 @@ class _BaseConfig(ABC):
     congestion_control_algorithm: str = DEFAULT_CONGESTION_CONTROL_ALGORITHM
     connection_receive_window: int = DEFAULT_CONNECTION_RECEIVE_WINDOW
     connection_send_window: int = DEFAULT_CONNECTION_SEND_WINDOW
+    datagram_send_buffer_size: int = DEFAULT_DATAGRAM_SEND_BUFFER_SIZE
     early_event_ttl: float = DEFAULT_EARLY_EVENT_TTL
     initial_max_data: int = DEFAULT_INITIAL_MAX_DATA
     initial_max_streams_bidi: int = DEFAULT_INITIAL_MAX_STREAMS_BIDI
     initial_max_streams_uni: int = DEFAULT_INITIAL_MAX_STREAMS_UNI
+    initial_rtt: float = DEFAULT_INITIAL_RTT
     keep_alive_interval: float | None = DEFAULT_KEEP_ALIVE_INTERVAL
     max_capsule_size: int = DEFAULT_MAX_CAPSULE_SIZE
     max_connection_early_events: int = DEFAULT_MAX_CONNECTION_EARLY_EVENTS
     max_connections: int = DEFAULT_MAX_CONNECTIONS
-    max_datagram_size: int = DEFAULT_MAX_DATAGRAM_SIZE
     max_field_section_size: int = DEFAULT_MAX_FIELD_SECTION_SIZE
     max_idle_timeout: float = DEFAULT_MAX_IDLE_TIMEOUT
-    max_pending_capsules: int = DEFAULT_MAX_PENDING_CAPSULES
     max_pending_datagrams: int = DEFAULT_MAX_PENDING_DATAGRAMS
     max_pending_streams: int = DEFAULT_MAX_PENDING_STREAMS
+    max_send_udp_payload_size: int = DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE
     max_session_early_events: int = DEFAULT_MAX_SESSION_EARLY_EVENTS
     max_sessions: int = DEFAULT_MAX_SESSIONS
     max_streams_bidi: int = DEFAULT_MAX_STREAMS_BIDI
     max_streams_uni: int = DEFAULT_MAX_STREAMS_UNI
     max_udp_payload_size: int = DEFAULT_MAX_UDP_PAYLOAD_SIZE
     max_write_buffer_size: int = DEFAULT_MAX_WRITE_BUFFER_SIZE
+    pending_datagram_ttl: float | None = None
     read_timeout: float | None = DEFAULT_READ_TIMEOUT
-    resource_cleanup_interval: float = DEFAULT_RESOURCE_CLEANUP_INTERVAL
     session_receive_window: int = DEFAULT_SESSION_RECEIVE_WINDOW
     stream_create_timeout: float = DEFAULT_STREAM_CREATE_TIMEOUT
     stream_receive_window: int = DEFAULT_STREAM_RECEIVE_WINDOW
@@ -140,6 +143,17 @@ class _BaseConfig(ABC):
             )
 
         if (
+            not isinstance(self.datagram_send_buffer_size, int)
+            or isinstance(self.datagram_send_buffer_size, bool)
+            or self.datagram_send_buffer_size <= 0
+        ):
+            raise ConfigurationError(
+                message=f"cfg_datagram_send_buffer_size validate invalid actual={self.datagram_send_buffer_size}",
+                config_key="datagram_send_buffer_size",
+                config_value=self.datagram_send_buffer_size,
+            )
+
+        if (
             not isinstance(self.early_event_ttl, (int, float))
             or isinstance(self.early_event_ttl, bool)
             or not (0.001 <= self.early_event_ttl <= QUIC_VARINT_LIMIT // 1000)
@@ -184,6 +198,17 @@ class _BaseConfig(ABC):
                 message=f"cfg_initial_max_streams_uni validate invalid actual={self.initial_max_streams_uni}",
                 config_key="initial_max_streams_uni",
                 config_value=self.initial_max_streams_uni,
+            )
+
+        if (
+            not isinstance(self.initial_rtt, (int, float))
+            or isinstance(self.initial_rtt, bool)
+            or not (0.001 <= self.initial_rtt <= QUIC_VARINT_LIMIT // 1000)
+        ):
+            raise ConfigurationError(
+                message=f"cfg_initial_rtt validate invalid actual={self.initial_rtt}",
+                config_key="initial_rtt",
+                config_value=self.initial_rtt,
             )
 
         if self.keep_alive_interval is not None and (
@@ -231,18 +256,6 @@ class _BaseConfig(ABC):
             )
 
         if (
-            not isinstance(self.max_datagram_size, int)
-            or isinstance(self.max_datagram_size, bool)
-            or self.max_datagram_size <= 0
-            or self.max_datagram_size > self.max_udp_payload_size
-        ):
-            raise ConfigurationError(
-                message=f"cfg_max_datagram_size validate invalid actual={self.max_datagram_size}",
-                config_key="max_datagram_size",
-                config_value=self.max_datagram_size,
-            )
-
-        if (
             not isinstance(self.max_field_section_size, int)
             or isinstance(self.max_field_section_size, bool)
             or self.max_field_section_size <= 0
@@ -266,17 +279,6 @@ class _BaseConfig(ABC):
             )
 
         if (
-            not isinstance(self.max_pending_capsules, int)
-            or isinstance(self.max_pending_capsules, bool)
-            or self.max_pending_capsules <= 0
-        ):
-            raise ConfigurationError(
-                message=f"cfg_max_pending_capsules validate invalid actual={self.max_pending_capsules}",
-                config_key="max_pending_capsules",
-                config_value=self.max_pending_capsules,
-            )
-
-        if (
             not isinstance(self.max_pending_datagrams, int)
             or isinstance(self.max_pending_datagrams, bool)
             or self.max_pending_datagrams <= 0
@@ -296,6 +298,18 @@ class _BaseConfig(ABC):
                 message=f"cfg_max_pending_streams validate invalid actual={self.max_pending_streams}",
                 config_key="max_pending_streams",
                 config_value=self.max_pending_streams,
+            )
+
+        if (
+            not isinstance(self.max_send_udp_payload_size, int)
+            or isinstance(self.max_send_udp_payload_size, bool)
+            or self.max_send_udp_payload_size < QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT
+            or self.max_send_udp_payload_size > UDP_IPV4_PAYLOAD_SIZE_LIMIT
+        ):
+            raise ConfigurationError(
+                message=f"cfg_max_send_udp_payload_size validate invalid actual={self.max_send_udp_payload_size}",
+                config_key="max_send_udp_payload_size",
+                config_value=self.max_send_udp_payload_size,
             )
 
         if (
@@ -363,6 +377,17 @@ class _BaseConfig(ABC):
                 config_value=self.max_write_buffer_size,
             )
 
+        if self.pending_datagram_ttl is not None and (
+            not isinstance(self.pending_datagram_ttl, (int, float))
+            or isinstance(self.pending_datagram_ttl, bool)
+            or not (0.001 <= self.pending_datagram_ttl <= QUIC_VARINT_LIMIT // 1000)
+        ):
+            raise ConfigurationError(
+                message=f"cfg_pending_datagram_ttl validate invalid actual={self.pending_datagram_ttl}",
+                config_key="pending_datagram_ttl",
+                config_value=self.pending_datagram_ttl,
+            )
+
         if self.read_timeout is not None and (
             not isinstance(self.read_timeout, (int, float))
             or isinstance(self.read_timeout, bool)
@@ -372,17 +397,6 @@ class _BaseConfig(ABC):
                 message=f"cfg_read_timeout validate invalid actual={self.read_timeout}",
                 config_key="read_timeout",
                 config_value=self.read_timeout,
-            )
-
-        if (
-            not isinstance(self.resource_cleanup_interval, (int, float))
-            or isinstance(self.resource_cleanup_interval, bool)
-            or not (0.001 <= self.resource_cleanup_interval <= QUIC_VARINT_LIMIT // 1000)
-        ):
-            raise ConfigurationError(
-                message=f"cfg_resource_cleanup_interval validate invalid actual={self.resource_cleanup_interval}",
-                config_key="resource_cleanup_interval",
-                config_value=self.resource_cleanup_interval,
             )
 
         if (
@@ -431,6 +445,7 @@ class ClientConfig(_BaseConfig):
     connection_attempt_delay: float = DEFAULT_CONNECTION_ATTEMPT_DELAY
     headers: Headers | tuple[tuple[str | bytes, str | bytes], ...] = ()
     keyfile: str | None = None
+    server_cert_hashes: list[bytes] | tuple[bytes, ...] | None = None
     verify_mode: ssl.VerifyMode = ssl.CERT_REQUIRED
     wt_available_protocols: list[str] | tuple[str, ...] | None = None
 
@@ -442,6 +457,9 @@ class ClientConfig(_BaseConfig):
             object.__setattr__(self, "headers", tuple(self.headers.items()))
         else:
             object.__setattr__(self, "headers", tuple(self.headers))
+
+        if self.server_cert_hashes is not None:
+            object.__setattr__(self, "server_cert_hashes", tuple(self.server_cert_hashes))
 
         if self.wt_available_protocols is not None:
             object.__setattr__(self, "wt_available_protocols", tuple(self.wt_available_protocols))
@@ -519,6 +537,21 @@ class ClientConfig(_BaseConfig):
                 message=f"cfg_keyfile validate invalid actual={self.keyfile}",
                 config_key="keyfile",
                 config_value=self.keyfile,
+            )
+
+        if self.server_cert_hashes is not None and (
+            not isinstance(self.server_cert_hashes, (list, tuple))
+            or not self.server_cert_hashes
+            or not all(
+                isinstance(cert_hash, bytes) and len(cert_hash) == _SHA256_DIGEST_SIZE
+                for cert_hash in self.server_cert_hashes
+            )
+            or self.ca_certs is not None
+        ):
+            raise ConfigurationError(
+                message=f"cfg_server_cert_hashes validate invalid actual={self.server_cert_hashes}",
+                config_key="server_cert_hashes",
+                config_value=self.server_cert_hashes,
             )
 
         if self.verify_mode not in _CLIENT_VERIFY_MODES:

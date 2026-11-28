@@ -34,6 +34,7 @@ async def test_e2e_symmetry() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL + "keying-material-export") as session:
+                await session.wait_ready()
                 label = "EXPORTER-WebTransport-Test"
                 context = b"\xde\xad\xbe\xef"
                 length = 32
@@ -80,6 +81,7 @@ async def test_context_and_label_isolation() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 base_label = "test-label-A"
                 base_context = b"context-alpha"
 
@@ -122,6 +124,7 @@ async def test_error_handling() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 await session.close()
 
                 try:

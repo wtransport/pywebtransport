@@ -20,11 +20,12 @@ from pywebtransport import (
     WebTransportServer,
     WebTransportSession,
 )
-from pywebtransport.utils import generate_self_signed_cert, init_tracing
+from pywebtransport.utils import generate_server_cert, init_tracing
 
-CERT_HOSTNAME: Final[str] = "localhost"
-CERT_PATH: Final[Path] = Path(f"{CERT_HOSTNAME}.crt")
-KEY_PATH: Final[Path] = Path(f"{CERT_HOSTNAME}.key")
+CERT_HOST: Final[str] = "localhost"
+CA_PATH: Final[Path] = Path(f"{CERT_HOST}_ca.crt")
+CERT_PATH: Final[Path] = Path(f"{CERT_HOST}.crt")
+KEY_PATH: Final[Path] = Path(f"{CERT_HOST}.key")
 
 SERVER_HOST: Final[str] = "::"
 SERVER_PORT: Final[int] = 4433
@@ -156,8 +157,8 @@ async def main() -> None:
     logger.info("Starting WebTransport E2E Test Server...")
 
     if not CERT_PATH.exists() or not KEY_PATH.exists():
-        logger.info("Generating self-signed certificate for %s...", CERT_HOSTNAME)
-        generate_self_signed_cert(hostname=CERT_HOSTNAME, output_dir=".")
+        logger.info("Generating server certificate for %s...", CERT_HOST)
+        generate_server_cert(host=CERT_HOST, ca_certs=str(CA_PATH), certfile=str(CERT_PATH), keyfile=str(KEY_PATH))
 
     config = ServerConfig(
         bind_host=SERVER_HOST,

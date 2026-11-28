@@ -7,34 +7,34 @@ from typing import Any
 from pywebtransport._controller import abi
 from pywebtransport._controller.events import (
     CommandFailed,
+    CompleteUserRequest,
     ConnectionEffects,
     ConnectionSpawned,
     Effect,
     EmitConnectionEvent,
     EmitSessionEvent,
     EmitStreamEvent,
-    NotifyRequestDone,
-    NotifyRequestFailed,
+    FailUserRequest,
     ProtocolEvent,
     ReactorShutdown,
     RuntimeEvent,
     UserAcceptSession,
     UserCloseConnection,
-    UserCloseConnectionGracefully,
     UserCloseSession,
     UserCreateSession,
-    UserCreateSessionOptimistic,
     UserCreateStream,
-    UserDiagnoseConnection,
-    UserDiagnoseSession,
-    UserDiagnoseStream,
-    UserExportKeyingMaterial,
+    UserDrainConnection,
+    UserGetConnectionDiagnostics,
+    UserGetKeyingMaterial,
+    UserGetMaxDatagramSize,
+    UserGetSessionDiagnostics,
+    UserGetStreamDiagnostics,
     UserReadDatagram,
     UserReadStream,
     UserRejectSession,
     UserResetStream,
     UserSendDatagram,
-    UserStopSending,
+    UserStopStream,
     UserWriteStream,
 )
 
@@ -45,6 +45,9 @@ def convert_effect(*, effect_tuple: tuple[int, Any]) -> Effect:
     opcode, payload = effect_tuple
 
     match opcode:
+        case abi.COMPLETE_USER_REQUEST:
+            request_id, result = payload
+            return CompleteUserRequest(request_id=request_id, result=result)
         case abi.EMIT_CONNECTION_EVENT:
             connection_handle, event_type, error_code, reason = payload
             return EmitConnectionEvent(
@@ -63,6 +66,7 @@ def convert_effect(*, effect_tuple: tuple[int, Any]) -> Effect:
                 max_data,
                 max_streams,
                 ready_at,
+                response_headers,
                 status_code,
                 error_code,
                 reason,
@@ -79,6 +83,7 @@ def convert_effect(*, effect_tuple: tuple[int, Any]) -> Effect:
                 max_data=max_data,
                 max_streams=max_streams,
                 ready_at=ready_at,
+                response_headers=response_headers,
                 status_code=status_code,
                 error_code=error_code,
                 reason=reason,
@@ -93,12 +98,9 @@ def convert_effect(*, effect_tuple: tuple[int, Any]) -> Effect:
                 is_peer_initiated=is_peer_initiated,
                 error_code=error_code,
             )
-        case abi.NOTIFY_REQUEST_DONE:
-            request_id, result = payload
-            return NotifyRequestDone(request_id=request_id, result=result)
-        case abi.NOTIFY_REQUEST_FAILED:
+        case abi.FAIL_USER_REQUEST:
             request_id, exception = payload
-            return NotifyRequestFailed(request_id=request_id, exception=exception)
+            return FailUserRequest(request_id=request_id, exception=exception)
         case _:
             raise ValueError(f"rt_event convert invalid actual={opcode}")
 
@@ -109,8 +111,6 @@ def convert_protocol_event(*, event: ProtocolEvent) -> tuple[int, tuple[Any, ...
             return abi.USER_ACCEPT_SESSION, (event.request_id, event.session_id, event.headers, event.wt_protocol)
         case UserCloseConnection():
             return abi.USER_CLOSE_CONNECTION, (event.request_id, event.error_code, event.reason)
-        case UserCloseConnectionGracefully():
-            return abi.USER_CLOSE_CONNECTION_GRACEFULLY, (event.request_id,)
         case UserCloseSession():
             return abi.USER_CLOSE_SESSION, (event.request_id, event.session_id, event.error_code, event.reason)
         case UserCreateSession():
@@ -121,30 +121,26 @@ def convert_protocol_event(*, event: ProtocolEvent) -> tuple[int, tuple[Any, ...
                 event.headers,
                 event.wt_available_protocols,
             )
-        case UserCreateSessionOptimistic():
-            return abi.USER_CREATE_SESSION_OPTIMISTIC, (
-                event.request_id,
-                event.authority,
-                event.path,
-                event.headers,
-                event.wt_available_protocols,
-            )
         case UserCreateStream():
             return abi.USER_CREATE_STREAM, (event.request_id, event.session_id, event.is_unidirectional)
-        case UserDiagnoseConnection():
-            return abi.USER_DIAGNOSE_CONNECTION, (event.request_id,)
-        case UserDiagnoseSession():
-            return abi.USER_DIAGNOSE_SESSION, (event.request_id, event.session_id)
-        case UserDiagnoseStream():
-            return abi.USER_DIAGNOSE_STREAM, (event.request_id, event.stream_id)
-        case UserExportKeyingMaterial():
-            return abi.USER_EXPORT_KEYING_MATERIAL, (
+        case UserDrainConnection():
+            return abi.USER_DRAIN_CONNECTION, (event.request_id,)
+        case UserGetConnectionDiagnostics():
+            return abi.USER_GET_CONNECTION_DIAGNOSTICS, (event.request_id,)
+        case UserGetKeyingMaterial():
+            return abi.USER_GET_KEYING_MATERIAL, (
                 event.request_id,
                 event.session_id,
                 event.label,
                 event.context,
                 event.length,
             )
+        case UserGetMaxDatagramSize():
+            return abi.USER_GET_MAX_DATAGRAM_SIZE, (event.request_id, event.session_id)
+        case UserGetSessionDiagnostics():
+            return abi.USER_GET_SESSION_DIAGNOSTICS, (event.request_id, event.session_id)
+        case UserGetStreamDiagnostics():
+            return abi.USER_GET_STREAM_DIAGNOSTICS, (event.request_id, event.stream_id)
         case UserReadDatagram():
             return abi.USER_READ_DATAGRAM, (event.request_id, event.session_id)
         case UserReadStream():
@@ -155,8 +151,8 @@ def convert_protocol_event(*, event: ProtocolEvent) -> tuple[int, tuple[Any, ...
             return abi.USER_RESET_STREAM, (event.request_id, event.stream_id, event.error_code)
         case UserSendDatagram():
             return abi.USER_SEND_DATAGRAM, (event.request_id, event.session_id, event.data)
-        case UserStopSending():
-            return abi.USER_STOP_SENDING, (event.request_id, event.stream_id, event.error_code)
+        case UserStopStream():
+            return abi.USER_STOP_STREAM, (event.request_id, event.stream_id, event.error_code)
         case UserWriteStream():
             return abi.USER_WRITE_STREAM, (event.request_id, event.stream_id, event.data, event.end_stream)
         case _:

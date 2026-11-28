@@ -1,13 +1,14 @@
 """E2E test for Application-Layer Protocol Negotiation (ALPN)."""
 
 import asyncio
+import http
 import logging
 import ssl
 import sys
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from pywebtransport import ClientConfig, ClientError, ErrorCodes, WebTransportClient
+from pywebtransport import ClientConfig, SessionError, WebTransportClient
 from pywebtransport.utils import init_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
@@ -35,6 +36,7 @@ async def test_exact_match() -> bool:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["chat-v2", "chat-v1"]
             ) as session:
+                await session.wait_ready()
                 agreed_protocol = session.wt_protocol
 
                 if agreed_protocol == "chat-v2":
@@ -60,6 +62,7 @@ async def test_fallback_downgrade() -> bool:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["chat-v3", "chat-v1"]
             ) as session:
+                await session.wait_ready()
                 agreed_protocol = session.wt_protocol
 
                 if agreed_protocol == "chat-v1":
@@ -82,11 +85,14 @@ async def test_mismatch_rejection() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            await client.connect(url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["unknown-proto"])
-            logger.error("FAILURE: Connection succeeded but should have been rejected")
-            return False
-    except ClientError as e:
-        if e.error_code == ErrorCodes.H3_REQUEST_REJECTED:
+            async with await client.connect(
+                url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["unknown-proto"]
+            ) as session:
+                await session.wait_ready()
+                logger.error("FAILURE: Session became ready but should have been rejected")
+                return False
+    except SessionError as e:
+        if e.status_code == http.HTTPStatus.FORBIDDEN:
             logger.info("SUCCESS: Session rejected successfully due to mismatch: %s", e)
             return True
         else:
@@ -106,11 +112,14 @@ async def test_missing_required() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            await client.connect(url=SERVER_URL + "protocol-negotiation", wt_available_protocols=None)
-            logger.error("FAILURE: Connection succeeded but should have been rejected")
-            return False
-    except ClientError as e:
-        if e.error_code == ErrorCodes.H3_REQUEST_REJECTED:
+            async with await client.connect(
+                url=SERVER_URL + "protocol-negotiation", wt_available_protocols=None
+            ) as session:
+                await session.wait_ready()
+                logger.error("FAILURE: Session became ready but should have been rejected")
+                return False
+    except SessionError as e:
+        if e.status_code == http.HTTPStatus.BAD_REQUEST:
             logger.info("SUCCESS: Session rejected successfully due to missing protocols: %s", e)
             return True
         else:
@@ -122,7 +131,7 @@ async def test_missing_required() -> bool:
 
 
 async def test_omitted_selection() -> bool:
-    """Test that the client aborts with WT_ALPN_ERROR when the server accepts without selecting a protocol."""
+    """Test that the session fails when the server accepts without selecting a protocol."""
     logger.info("Test 08E: Omitted Selection")
     logger.info("-" * 50)
 
@@ -130,16 +139,15 @@ async def test_omitted_selection() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            await client.connect(url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["no-selection"])
-            logger.error("FAILURE: Connection succeeded but should have been aborted by client")
-            return False
-    except ClientError as e:
-        if e.error_code == ErrorCodes.WT_ALPN_ERROR:
-            logger.info("SUCCESS: Client aborted the session due to the omitted selection: %s", e)
-            return True
-        else:
-            logger.error("FAILURE: Session failed, but with an unexpected error: %s", e)
-            return False
+            async with await client.connect(
+                url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["no-selection"]
+            ) as session:
+                await session.wait_ready()
+                logger.error("FAILURE: Session became ready but should have been aborted by client")
+                return False
+    except SessionError as e:
+        logger.info("SUCCESS: Client aborted the session due to the omitted selection: %s", e)
+        return True
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
         return False

@@ -12,13 +12,13 @@ from typing import TYPE_CHECKING, Any, Final
 from pywebtransport._controller import conversion
 from pywebtransport._controller.events import (
     CommandFailed,
+    CompleteUserRequest,
     ConnectionEffects,
     ConnectionSpawned,
     EmitConnectionEvent,
     EmitSessionEvent,
     EmitStreamEvent,
-    NotifyRequestDone,
-    NotifyRequestFailed,
+    FailUserRequest,
     ProtocolEvent,
     ReactorShutdown,
 )
@@ -174,6 +174,8 @@ class EndpointController:
                 effect = conversion.convert_effect(effect_tuple=effect_tuple)
 
                 match effect:
+                    case CompleteUserRequest():
+                        self._pending_manager.complete_request(request_id=effect.request_id, result=effect.result)
                     case EmitConnectionEvent():
                         connection = self._connections.get(handle)
                         if connection is not None:
@@ -208,6 +210,8 @@ class EndpointController:
                                 event_data["max_streams"] = effect.max_streams
                             if effect.ready_at is not None:
                                 event_data["ready_at"] = effect.ready_at
+                            if effect.response_headers is not None:
+                                event_data["response_headers"] = effect.response_headers
                             if effect.status_code is not None:
                                 event_data["status_code"] = effect.status_code
                             if effect.error_code is not None:
@@ -228,9 +232,7 @@ class EndpointController:
                             if effect.error_code is not None:
                                 event_data["error_code"] = effect.error_code
                             connection._handle_event(event_type=effect.event_type, data=event_data)
-                    case NotifyRequestDone():
-                        self._pending_manager.complete_request(request_id=effect.request_id, result=effect.result)
-                    case NotifyRequestFailed():
+                    case FailUserRequest():
                         self._pending_manager.fail_request(request_id=effect.request_id, exception=effect.exception)
             except Exception as e:
                 _logger.warning(

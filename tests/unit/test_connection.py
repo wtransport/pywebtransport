@@ -23,10 +23,9 @@ from pywebtransport._controller.controller import EndpointController
 from pywebtransport._controller.events import (
     ProtocolEvent,
     UserCloseConnection,
-    UserCloseConnectionGracefully,
     UserCreateSession,
-    UserCreateSessionOptimistic,
-    UserDiagnoseConnection,
+    UserDrainConnection,
+    UserGetConnectionDiagnostics,
 )
 from pywebtransport.connection import ConnectionDiagnostics
 from pywebtransport.events import EventEmitter
@@ -42,14 +41,12 @@ class TestConnectionDiagnostics:
             closed_at=None,
             connected_at=100.0,
             connection_handle=42,
-            handshake_completed=True,
             is_client=True,
             local_goaway_sent=False,
             peer_goaway_received=False,
             peer_initial_max_data=4 * 1024 * 1024,
             peer_initial_max_streams_bidi=10,
             peer_initial_max_streams_uni=10,
-            peer_max_datagram_frame_size=1350,
             peer_max_field_section_size=65536,
             peer_settings_received=True,
             state=ConnectionState.CONNECTED,
@@ -60,14 +57,12 @@ class TestConnectionDiagnostics:
         assert diagnostics.closed_at is None
         assert diagnostics.connected_at == 100.0
         assert diagnostics.connection_handle == 42
-        assert diagnostics.handshake_completed is True
         assert diagnostics.is_client is True
         assert diagnostics.local_goaway_sent is False
         assert diagnostics.peer_goaway_received is False
         assert diagnostics.peer_initial_max_data == 4 * 1024 * 1024
         assert diagnostics.peer_initial_max_streams_bidi == 10
         assert diagnostics.peer_initial_max_streams_uni == 10
-        assert diagnostics.peer_max_datagram_frame_size == 1350
         assert diagnostics.peer_max_field_section_size == 65536
         assert diagnostics.peer_settings_received is True
         assert diagnostics.state == ConnectionState.CONNECTED
@@ -221,7 +216,7 @@ class TestWebTransportConnection:
         kwargs = mock_controller.send_protocol_event.call_args[1]
 
         assert kwargs["handle"] == 42
-        assert isinstance(kwargs["event"], UserCloseConnectionGracefully)
+        assert isinstance(kwargs["event"], UserDrainConnection)
 
         mock_close.assert_awaited_once()
 
@@ -389,35 +384,6 @@ class TestWebTransportConnection:
 
         assert "wt_session resolve failed session_id=1" in str(exception_info.value.__cause__)
 
-    async def test_create_session_optimistic_success(
-        self, connection: WebTransportConnection, mock_controller: Any, mocker: MockerFixture
-    ) -> None:
-        async def fake_execute(dispatcher: Any, resolver: Any) -> Any:
-            dispatcher(100)
-            return resolver(1)
-
-        mock_controller.execute_request.side_effect = fake_execute
-        session_mock = mocker.create_autospec(spec=WebTransportSession, instance=True)
-        connection._session_handles[1] = session_mock
-
-        session = await connection.create_session_optimistic(
-            authority="localhost:443", path="/", headers={"a": "b"}, wt_available_protocols=["h3"]
-        )
-
-        assert session is session_mock
-        mock_controller.send_protocol_event.assert_called_once()
-        kwargs = mock_controller.send_protocol_event.call_args[1]
-
-        assert kwargs["handle"] == 42
-        assert kwargs["request_id"] == 100
-        event = kwargs["event"]
-        assert isinstance(event, UserCreateSessionOptimistic)
-        assert event.request_id == 100
-        assert event.authority == "localhost:443"
-        assert event.path == "/"
-        assert event.headers == {"a": "b"}
-        assert event.wt_available_protocols == ["h3"]
-
     async def test_create_session_server_error(self, connection: WebTransportConnection) -> None:
         connection._is_client = False
 
@@ -426,8 +392,21 @@ class TestWebTransportConnection:
         ):
             await connection.create_session(authority="localhost:443", path="/")
 
+    @pytest.mark.parametrize(
+        argnames="kwargs, expected_headers, expected_wt_available_protocols",
+        argvalues=[
+            ({"headers": {"a": "b"}, "wt_available_protocols": ["h3"]}, {"a": "b"}, ["h3"]),
+            ({}, {}, None),
+        ],
+    )
     async def test_create_session_success(
-        self, connection: WebTransportConnection, mock_controller: Any, mocker: MockerFixture
+        self,
+        connection: WebTransportConnection,
+        mock_controller: Any,
+        mocker: MockerFixture,
+        kwargs: dict[str, Any],
+        expected_headers: dict[str, str],
+        expected_wt_available_protocols: list[str] | None,
     ) -> None:
         async def fake_execute(dispatcher: Any, resolver: Any) -> Any:
             dispatcher(100)
@@ -437,20 +416,20 @@ class TestWebTransportConnection:
         session_mock = mocker.create_autospec(spec=WebTransportSession, instance=True)
         connection._session_handles[1] = session_mock
 
-        session = await connection.create_session(authority="localhost:443", path="/")
+        session = await connection.create_session(authority="localhost:443", path="/", **kwargs)
 
         assert session is session_mock
         mock_controller.send_protocol_event.assert_called_once()
-        kwargs = mock_controller.send_protocol_event.call_args[1]
+        call_kwargs = mock_controller.send_protocol_event.call_args[1]
 
-        assert kwargs["handle"] == 42
-        event = kwargs["event"]
+        assert call_kwargs["handle"] == 42
+        event = call_kwargs["event"]
         assert isinstance(event, UserCreateSession)
         assert event.request_id == 100
         assert event.authority == "localhost:443"
         assert event.path == "/"
-        assert event.headers == {}
-        assert event.wt_available_protocols is None
+        assert event.headers == expected_headers
+        assert event.wt_available_protocols == expected_wt_available_protocols
 
     async def test_create_session_timeout(self, connection: WebTransportConnection, mock_controller: Any) -> None:
         mock_controller.execute_request.side_effect = asyncio.TimeoutError
@@ -493,14 +472,12 @@ class TestWebTransportConnection:
             "closed_at": None,
             "connected_at": 1.0,
             "connection_handle": 42,
-            "handshake_completed": True,
             "is_client": True,
             "local_goaway_sent": False,
             "peer_goaway_received": False,
             "peer_initial_max_data": 4 * 1024 * 1024,
             "peer_initial_max_streams_bidi": 10,
             "peer_initial_max_streams_uni": 10,
-            "peer_max_datagram_frame_size": 1350,
             "peer_max_field_section_size": 65536,
             "peer_settings_received": True,
             "state": ConnectionState.CONNECTED,
@@ -521,7 +498,7 @@ class TestWebTransportConnection:
 
         assert kwargs["handle"] == 42
         event = kwargs["event"]
-        assert isinstance(event, UserDiagnoseConnection)
+        assert isinstance(event, UserGetConnectionDiagnostics)
         assert event.request_id == 1
 
     async def test_execute_request_success(
@@ -552,7 +529,7 @@ class TestWebTransportConnection:
         connection._handle_closed()
 
         assert connection.is_closed is True
-        session_handle._handle_closed.assert_called_once_with(error_code=None)
+        session_handle._handle_closed.assert_called_once_with(response_headers=None, status_code=None, error_code=None)
         stream_handle._handle_closed.assert_called_once_with()
         assert not connection._session_handles
         assert not connection._stream_handles
@@ -573,7 +550,7 @@ class TestWebTransportConnection:
         assert connection._incoming_sessions.get_nowait() is None
         assert len(connection._session_handles) == 0
         assert len(connection._stream_handles) == 0
-        session_handle._handle_closed.assert_called_once_with(error_code=None)
+        session_handle._handle_closed.assert_called_once_with(response_headers=None, status_code=None, error_code=None)
         stream_handle._handle_closed.assert_called_once_with()
         mock_controller.create_task.assert_called_once()
         cast(Any, connection.events.emit).assert_not_awaited()
@@ -611,23 +588,19 @@ class TestWebTransportConnection:
         with pytest.raises(expected_exception=ConnectionError, match="wt_connection receive failed"):
             connection._handle_event(event_type=EventType.CONNECTION_ESTABLISHED, data={})
 
-    @pytest.mark.parametrize(argnames="event_type", argvalues=[EventType.SESSION_PENDING, EventType.SESSION_READY])
     def test_handle_session_event_client_creation(
-        self, connection: WebTransportConnection, mock_session_class: Any, event_type: EventType
+        self, connection: WebTransportConnection, mock_session_class: Any
     ) -> None:
-        data = {"session_id": 1, "path": "/", "headers": {}, "wt_available_protocols": ["h3"], "wt_protocol": "h3"}
+        data = {"session_id": 1, "path": "/", "headers": {}, "wt_available_protocols": ["h3"]}
 
-        connection._handle_event(event_type=event_type, data=data)
+        connection._handle_event(event_type=EventType.SESSION_PENDING, data=data)
 
         session = mock_session_class.return_value
         mock_session_class.assert_called_once_with(
-            connection=connection, session_id=1, path="/", headers={}, wt_available_protocols=["h3"], wt_protocol="h3"
+            connection=connection, session_id=1, path="/", headers={}, wt_available_protocols=["h3"]
         )
-        session.events.emit_nowait.assert_called_once_with(event_type=event_type, data=data)
-        if event_type == EventType.SESSION_READY:
-            session._handle_ready.assert_called_once_with(wt_protocol="h3")
-        else:
-            session._handle_ready.assert_not_called()
+        session.events.emit_nowait.assert_called_once_with(event_type=EventType.SESSION_PENDING, data=data)
+        session._handle_ready.assert_not_called()
         assert connection._session_handles[1] is session
         assert data["session"] is session
         assert connection._incoming_sessions.empty()
@@ -639,7 +612,7 @@ class TestWebTransportConnection:
         existing_session = mocker.create_autospec(spec=WebTransportSession, instance=True)
         connection._session_handles[1] = existing_session
 
-        connection._handle_event(event_type=EventType.SESSION_READY, data=data)
+        connection._handle_event(event_type=EventType.SESSION_PENDING, data=data)
 
         assert connection._session_handles[1] is existing_session
         mock_session_class.assert_not_called()
@@ -650,35 +623,15 @@ class TestWebTransportConnection:
         spy_logger = mocker.patch(target="pywebtransport.connection._logger")
         data = {"session_id": 1}
 
-        connection._handle_event(event_type=EventType.SESSION_READY, data=data)
+        connection._handle_event(event_type=EventType.SESSION_PENDING, data=data)
 
         assert 1 not in connection._session_handles
         spy_logger.warning.assert_called_with("wt_session validate failed session_id=%d", 1)
 
     def test_handle_session_event_no_id(self, connection: WebTransportConnection) -> None:
-        connection._handle_event(event_type=EventType.SESSION_READY, data={})
+        connection._handle_event(event_type=EventType.SESSION_PENDING, data={})
 
         assert not connection._session_handles
-
-    @pytest.mark.parametrize(
-        argnames="is_client, event_type",
-        argvalues=[(False, EventType.SESSION_READY), (True, EventType.SESSION_REQUEST_RECEIVED)],
-    )
-    def test_handle_session_event_role_mismatch_ignored(
-        self,
-        connection: WebTransportConnection,
-        mock_session_class: Any,
-        is_client: bool,
-        event_type: EventType,
-    ) -> None:
-        connection._is_client = is_client
-        data = {"session_id": 1, "path": "/", "headers": {}}
-
-        connection._handle_event(event_type=event_type, data=data)
-
-        assert not connection._session_handles
-        assert connection._incoming_sessions.empty()
-        mock_session_class.assert_not_called()
 
     def test_handle_session_event_server_request(
         self, connection: WebTransportConnection, mock_session_class: Any
@@ -865,7 +818,7 @@ class TestWebTransportConnection:
         connection._handle_event(event_type=EventType.SESSION_CLOSED, data=closed_data)
 
         assert 1 not in connection._session_handles
-        session_handle._handle_closed.assert_called_once_with(error_code=7)
+        session_handle._handle_closed.assert_called_once_with(response_headers=None, status_code=None, error_code=7)
         mock_controller.create_task.assert_called_once()
         session_handle.events.emit.assert_not_awaited()
 
@@ -889,6 +842,25 @@ class TestWebTransportConnection:
         spy_logger.debug.assert_called_with(
             "wt_session resolve failed event=%s session_id=%d", EventType.SESSION_DATA_BLOCKED, 999
         )
+
+    def test_route_session_event_ready(self, connection: WebTransportConnection, mocker: MockerFixture) -> None:
+        session_handle = mocker.create_autospec(spec=WebTransportSession, instance=True)
+        session_handle.events = mocker.create_autospec(spec=EventEmitter, instance=True)
+        connection._session_handles[1] = session_handle
+        data: dict[str, Any] = {
+            "session_id": 1,
+            "wt_protocol": "h3",
+            "response_headers": [(b":status", b"200")],
+            "status_code": 200,
+        }
+
+        connection._handle_event(event_type=EventType.SESSION_READY, data=data)
+
+        assert data["session"] is session_handle
+        session_handle._handle_ready.assert_called_once_with(
+            response_headers=[(b":status", b"200")], wt_protocol="h3", status_code=200
+        )
+        session_handle.events.emit_nowait.assert_called_once_with(event_type=EventType.SESSION_READY, data=data)
 
     async def test_route_stream_event_closed(
         self, connection: WebTransportConnection, mock_controller: Any, mocker: MockerFixture

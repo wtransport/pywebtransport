@@ -1,25 +1,21 @@
 //! FFI bindings for the endpoint.
 
 use std::fmt::{self, Debug, Formatter};
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{Builder, JoinHandle};
+use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use quinn_proto::{ConnectionHandle as QuicConnectionHandle, Endpoint as QuicEndpoint};
-use tokio::net::UdpSocket as TokioUdpSocket;
-use tokio::runtime::Builder as TokioBuilder;
-use tracing::debug;
+use quinn_proto::ConnectionHandle as QuicConnectionHandle;
 
 use crate::common::config::{RustClientConfig, RustServerConfig};
+use crate::ffi::types;
 use crate::ffi::waker::PyWaker;
 use crate::protocol::events::ProtocolEvent;
 use crate::runtime::channel::{RuntimeChannels, RuntimeCommand, RuntimeCommandTx, RuntimeEventRx};
 use crate::runtime::reactor::Reactor;
-use crate::transport::config;
-use crate::transport::endpoint::TransportEndpoint;
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyEndpoint>()?;
@@ -45,88 +41,6 @@ impl PyEndpoint {
         is_client: bool,
         waker: &PyWaker,
     ) -> PyResult<Self> {
-        let (endpoint, std_sockets) = if is_client {
-            let config = RustClientConfig::try_from(config)?;
-            let client_config = config::build_client_config(&config)?;
-            let endpoint_config = Arc::new(config::build_endpoint_config(&config.base)?);
-            let quic_endpoint = QuicEndpoint::new(endpoint_config, None, false, None);
-
-            let transport_endpoint =
-                TransportEndpoint::new_client(quic_endpoint, config.base, client_config);
-
-            let mut sockets = Vec::new();
-
-            if let Ok(socket) = UdpSocket::bind("[::]:0") {
-                socket.set_nonblocking(true)?;
-                sockets.push(socket);
-            }
-
-            if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-                socket.set_nonblocking(true)?;
-                sockets.push(socket);
-            }
-
-            if sockets.is_empty() {
-                return Err(PyRuntimeError::new_err("sys_socket create failed"));
-            }
-
-            (transport_endpoint, sockets)
-        } else {
-            let config = RustServerConfig::try_from(config)?;
-            let bind_address = (config.bind_host.clone(), config.bind_port);
-            let server_config = config::build_server_config(&config)?;
-            let endpoint_config = Arc::new(config::build_endpoint_config(&config.base)?);
-            let quic_endpoint =
-                QuicEndpoint::new(endpoint_config, Some(Arc::new(server_config)), false, None);
-
-            let transport_endpoint =
-                TransportEndpoint::new_server(quic_endpoint, config.base.clone(), config);
-
-            let mut sockets = Vec::new();
-            let mut bound_v4 = false;
-            let mut bound_v6 = false;
-
-            match bind_address.to_socket_addrs() {
-                Ok(addresses) => {
-                    for address in addresses {
-                        if address.is_ipv4() && bound_v4 {
-                            continue;
-                        }
-                        if address.is_ipv6() && bound_v6 {
-                            continue;
-                        }
-
-                        if let Ok(socket) = UdpSocket::bind(address) {
-                            socket.set_nonblocking(true)?;
-                            sockets.push(socket);
-                            if address.is_ipv4() {
-                                bound_v4 = true;
-                            }
-                            if address.is_ipv6() {
-                                bound_v6 = true;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "hostname resolve failed err={e}"
-                    )));
-                }
-            }
-
-            if sockets.is_empty() {
-                return Err(PyRuntimeError::new_err("sys_socket create failed"));
-            }
-
-            (transport_endpoint, sockets)
-        };
-
-        let local_addresses: Vec<SocketAddr> = std_sockets
-            .iter()
-            .filter_map(|socket| socket.local_addr().ok())
-            .collect();
-
         let RuntimeChannels {
             command_rx,
             command_tx,
@@ -135,55 +49,16 @@ impl PyEndpoint {
         } = RuntimeChannels::new();
 
         let waker_callback = waker.clone_waker_callback();
-        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(0);
 
-        let reactor_thread = Builder::new()
-            .name("pywebtransport-reactor".into())
-            .spawn(
-                move || match TokioBuilder::new_current_thread().enable_all().build() {
-                    Ok(runtime) => {
-                        runtime.block_on(async move {
-                            let mut tokio_sockets = Vec::new();
+        let (reactor_thread, local_addresses) = if is_client {
+            let config = RustClientConfig::try_from(config)?;
 
-                            for socket in std_sockets {
-                                match TokioUdpSocket::from_std(socket) {
-                                    Ok(socket) => tokio_sockets.push(socket),
-                                    Err(e) => {
-                                        debug!("sys_socket convert failed err={e:?}");
-                                    }
-                                }
-                            }
+            py.detach(move || Reactor::start_client(command_rx, config, event_tx, waker_callback))?
+        } else {
+            let config = RustServerConfig::try_from(config)?;
 
-                            if tokio_sockets.is_empty() {
-                                debug!("sys_socket convert failed");
-                                tx.send(Err("sys_socket convert failed".into())).ok();
-                                return;
-                            }
-
-                            let reactor = Reactor::new(
-                                command_rx,
-                                endpoint,
-                                event_tx,
-                                tokio_sockets,
-                                waker_callback,
-                            );
-
-                            tx.send(Ok(())).ok();
-
-                            reactor.run().await;
-                        });
-                    }
-                    Err(e) => {
-                        debug!("rt create failed err={e:?}");
-                        tx.send(Err(format!("rt create failed err={e}"))).ok();
-                    }
-                },
-            )
-            .map_err(|e| PyRuntimeError::new_err(format!("sys_thread create failed err={e}")))?;
-
-        py.detach(move || rx.recv())
-            .unwrap_or_else(|e| Err(format!("rt resolve failed err={e}")))
-            .map_err(PyRuntimeError::new_err)?;
+            py.detach(move || Reactor::start_server(command_rx, config, event_tx, waker_callback))?
+        };
 
         Ok(Self {
             command_tx,
@@ -211,7 +86,7 @@ impl PyEndpoint {
         remote_address: &Bound<'_, PyAny>,
         server_name: String,
     ) -> PyResult<()> {
-        let remote_address = extract_socket_address(remote_address)?;
+        let remote_address = types::extract_socket_address(remote_address)?;
 
         self.command_tx
             .send(RuntimeCommand::CreateConnection {
@@ -246,11 +121,14 @@ impl PyEndpoint {
     }
 
     #[pyo3(name = "get_local_addresses", signature = ())]
-    fn local_addresses(&self) -> Vec<(String, u16)> {
-        self.local_addresses
-            .iter()
-            .map(|address| (address.ip().to_string(), address.port()))
-            .collect()
+    fn local_addresses<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let py_local_addresses = PyList::empty(py);
+
+        for address in &self.local_addresses {
+            py_local_addresses.append(types::socket_address_to_py(py, *address)?)?;
+        }
+
+        Ok(py_local_addresses)
     }
 
     #[pyo3(signature = ())]
@@ -270,25 +148,5 @@ impl Debug for PyEndpoint {
         f.debug_struct("PyEndpoint")
             .field("proxy_state", &"Active")
             .finish()
-    }
-}
-
-fn extract_socket_address(object: &Bound<'_, PyAny>) -> PyResult<SocketAddr> {
-    if let Ok((ip, port, flowinfo, scope_id)) = object.extract::<(String, u16, u32, u32)>() {
-        let ip: Ipv6Addr = ip
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("ipv6_address convert failed err={e}")))?;
-
-        Ok(SocketAddr::V6(SocketAddrV6::new(
-            ip, port, flowinfo, scope_id,
-        )))
-    } else if let Ok((ip, port)) = object.extract::<(String, u16)>() {
-        let ip = ip
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("ip_address convert failed err={e}")))?;
-
-        Ok(SocketAddr::new(ip, port))
-    } else {
-        Err(PyValueError::new_err("socket_address validate invalid"))
     }
 }

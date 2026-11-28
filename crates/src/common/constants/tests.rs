@@ -37,7 +37,6 @@ fn test_application_error_codes_match_specification(
 #[case(DEFAULT_INITIAL_MAX_STREAMS_UNI)]
 #[case(DEFAULT_MAX_CONNECTIONS)]
 #[case(DEFAULT_MAX_CONNECTION_EARLY_EVENTS)]
-#[case(DEFAULT_MAX_PENDING_CAPSULES)]
 #[case(DEFAULT_MAX_PENDING_DATAGRAMS)]
 #[case(DEFAULT_MAX_PENDING_STREAMS)]
 #[case(DEFAULT_MAX_SESSIONS)]
@@ -158,12 +157,6 @@ fn test_library_error_codes_match_specification(#[case] error_code: u64, #[case]
 }
 
 #[test]
-fn test_max_datagram_size_consistency() {
-    const { assert!(DEFAULT_MAX_DATAGRAM_SIZE <= QUIC_UDP_PAYLOAD_SIZE_LIMIT) };
-    assert_eq!(QUIC_UDP_PAYLOAD_SIZE_LIMIT, 65527);
-}
-
-#[test]
 fn test_max_protocol_streams_limit() {
     let calculation = 1u64 << 60;
     assert_eq!(WT_STREAMS_LIMIT, calculation);
@@ -236,10 +229,11 @@ fn test_quic_varint_limit() {
 #[rstest]
 #[case(DEFAULT_CONNECTION_RECEIVE_WINDOW)]
 #[case(DEFAULT_CONNECTION_SEND_WINDOW)]
+#[case(DEFAULT_DATAGRAM_SEND_BUFFER_SIZE)]
 #[case(DEFAULT_INITIAL_MAX_DATA)]
 #[case(DEFAULT_MAX_CAPSULE_SIZE)]
-#[case(DEFAULT_MAX_DATAGRAM_SIZE)]
 #[case(DEFAULT_MAX_FIELD_SECTION_SIZE)]
+#[case(DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE)]
 #[case(DEFAULT_MAX_UDP_PAYLOAD_SIZE)]
 #[case(DEFAULT_MAX_WRITE_BUFFER_SIZE)]
 #[case(DEFAULT_SESSION_RECEIVE_WINDOW)]
@@ -260,10 +254,10 @@ fn test_stream_direction_masks(#[case] mask: u64, #[case] expected: u64) {
 #[case(DEFAULT_CONNECTION_ATTEMPT_DELAY)]
 #[case(DEFAULT_CONNECT_TIMEOUT)]
 #[case(DEFAULT_EARLY_EVENT_TTL)]
+#[case(DEFAULT_INITIAL_RTT)]
 #[case(DEFAULT_KEEP_ALIVE_INTERVAL)]
 #[case(DEFAULT_MAX_IDLE_TIMEOUT)]
 #[case(DEFAULT_READ_TIMEOUT)]
-#[case(DEFAULT_RESOURCE_CLEANUP_INTERVAL)]
 #[case(DEFAULT_STREAM_CREATE_TIMEOUT)]
 fn test_time_configuration_defaults_are_positive(#[case] timeout_value: f64) {
     assert!(timeout_value > 0.0);
@@ -271,9 +265,8 @@ fn test_time_configuration_defaults_are_positive(#[case] timeout_value: f64) {
 }
 
 #[test]
-fn test_udp_transmit_batch_capacity_is_valid() {
-    const { assert!(UDP_TRANSMIT_BATCH_CAPACITY > 0) };
-    assert_eq!(UDP_TRANSMIT_BATCH_CAPACITY, 64);
+fn test_udp_ipv4_payload_size_limit() {
+    assert_eq!(UDP_IPV4_PAYLOAD_SIZE_LIMIT, 65507);
 }
 
 #[test]

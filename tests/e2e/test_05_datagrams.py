@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from typing import Final
 
 from pywebtransport import ClientConfig, ConnectionError, DatagramError, TimeoutError, WebTransportClient
+from pywebtransport.constants import QUIC_UDP_PAYLOAD_SIZE_LIMIT
 from pywebtransport.utils import init_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
@@ -34,6 +35,7 @@ async def test_basic_datagram() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Session ready for datagrams")
 
                 test_message = b"Hello, Datagram!"
@@ -72,6 +74,7 @@ async def test_multiple_datagrams() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Sending %d datagrams and awaiting echoes...", datagram_count)
 
                 for index in range(datagram_count):
@@ -108,7 +111,7 @@ async def test_multiple_datagrams() -> bool:
 
 
 async def test_datagram_sizes() -> bool:
-    """Test that sending an oversized datagram raises DatagramError."""
+    """Test sending datagrams at and beyond the maximum size."""
     logger.info("Test 05C: Datagram Size Limits")
     logger.info("-" * 50)
 
@@ -117,19 +120,16 @@ async def test_datagram_sizes() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
-                diagnostics = await session.connection.diagnose()
-                peer_max_datagram_frame_size = diagnostics.peer_max_datagram_frame_size
-                if peer_max_datagram_frame_size is None:
-                    logger.error(
-                        "FAILURE: Remote max datagram size is None (not negotiated), cannot test oversized datagram"
-                    )
-                    return False
+                await session.wait_ready()
+                max_datagram_size = await session.get_max_datagram_size()
+                logger.info("Max datagram size: %d", max_datagram_size)
 
-                logger.info("Max datagram size from diagnostics: remote=%d", peer_max_datagram_frame_size)
+                logger.info("Testing maximum-size datagram...")
+                await session.send_datagram(data=b"X" * max_datagram_size)
 
                 logger.info("Testing oversized datagram...")
                 try:
-                    oversized_data = b"X" * (peer_max_datagram_frame_size + 1)
+                    oversized_data = b"X" * QUIC_UDP_PAYLOAD_SIZE_LIMIT
                     await session.send_datagram(data=oversized_data)
                     logger.error("FAILURE: Sending oversized datagram should have raised an exception")
                     return False
@@ -157,6 +157,7 @@ async def test_datagram_burst() -> bool:
     try:
         async with WebTransportClient(config=config) as client:
             async with await client.connect(url=SERVER_URL) as session:
+                await session.wait_ready()
                 logger.info("Starting burst of %d datagrams...", burst_count)
                 start_time = time.time()
 

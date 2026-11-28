@@ -16,20 +16,21 @@ DEFAULT_CONNECTION_ATTEMPT_DELAY: float
 DEFAULT_CONNECTION_RECEIVE_WINDOW: int
 DEFAULT_CONNECTION_SEND_WINDOW: int
 DEFAULT_CONNECT_TIMEOUT: float
+DEFAULT_DATAGRAM_SEND_BUFFER_SIZE: int
 DEFAULT_EARLY_EVENT_TTL: float
 DEFAULT_INITIAL_MAX_DATA: int
 DEFAULT_INITIAL_MAX_STREAMS_BIDI: int
 DEFAULT_INITIAL_MAX_STREAMS_UNI: int
+DEFAULT_INITIAL_RTT: float
 DEFAULT_KEEP_ALIVE_INTERVAL: float
 DEFAULT_MAX_CAPSULE_SIZE: int
 DEFAULT_MAX_CONNECTIONS: int
 DEFAULT_MAX_CONNECTION_EARLY_EVENTS: int
-DEFAULT_MAX_DATAGRAM_SIZE: int
 DEFAULT_MAX_FIELD_SECTION_SIZE: int
 DEFAULT_MAX_IDLE_TIMEOUT: float
-DEFAULT_MAX_PENDING_CAPSULES: int
 DEFAULT_MAX_PENDING_DATAGRAMS: int
 DEFAULT_MAX_PENDING_STREAMS: int
+DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE: int
 DEFAULT_MAX_SESSIONS: int
 DEFAULT_MAX_SESSION_EARLY_EVENTS: int
 DEFAULT_MAX_STREAMS_BIDI: int
@@ -37,7 +38,6 @@ DEFAULT_MAX_STREAMS_UNI: int
 DEFAULT_MAX_UDP_PAYLOAD_SIZE: int
 DEFAULT_MAX_WRITE_BUFFER_SIZE: int
 DEFAULT_READ_TIMEOUT: float
-DEFAULT_RESOURCE_CLEANUP_INTERVAL: float
 DEFAULT_SESSION_RECEIVE_WINDOW: int
 DEFAULT_STREAM_CREATE_TIMEOUT: float
 DEFAULT_STREAM_RECEIVE_WINDOW: int
@@ -107,6 +107,7 @@ H3_MIN_UNI_STREAM_COUNT: int
 QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT: int
 QUIC_UDP_PAYLOAD_SIZE_LIMIT: int
 QUIC_VARINT_LIMIT: int
+UDP_IPV4_PAYLOAD_SIZE_LIMIT: int
 WT_SESSION_CONNECT_STREAM_COUNT: int
 WT_STREAMS_LIMIT: int
 
@@ -117,7 +118,7 @@ class Endpoint:
     def connect(
         self, *, request_id: int, remote_address: tuple[str, int] | tuple[str, int, int, int], server_name: str
     ) -> None: ...
-    def get_local_addresses(self) -> list[tuple[str, int]]: ...
+    def get_local_addresses(self) -> list[tuple[str, int] | tuple[str, int, int, int]]: ...
     def handle_protocol_event(self, *, handle: int, request_id: int, event: tuple[int, Any]) -> None: ...
     def poll_runtime_events(self) -> list[tuple[int, Any]]: ...
 
@@ -126,7 +127,7 @@ class Waker:
     def __new__(cls, *, fd: int) -> Self: ...
     def clear(self) -> None: ...
 
-def generate_self_signed_cert(
-    *, hostname: str, output_dir: str = ".", validity_days: int = 365
-) -> tuple[str, str, str]: ...
+def generate_server_cert(
+    *, host: str, ca_certs: str, certfile: str, keyfile: str, validity_days: int = 365
+) -> None: ...
 def init_tracing() -> None: ...

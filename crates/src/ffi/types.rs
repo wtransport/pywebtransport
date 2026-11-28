@@ -1,7 +1,10 @@
 //! FFI conversion logic for common types.
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyString, PyTuple};
 
 use crate::common::types::{
     ConnectionState, EventType, SessionState, StreamDirection, StreamReceiveState, StreamSendState,
@@ -119,5 +122,50 @@ impl<'py> IntoPyObject<'py> for StreamSendState {
         };
 
         Ok(PyString::intern(py, value))
+    }
+}
+
+pub(super) fn extract_socket_address(object: &Bound<'_, PyAny>) -> PyResult<SocketAddr> {
+    if let Ok((ip, port, flowinfo, scope_id)) = object.extract::<(String, u16, u32, u32)>() {
+        let ip: Ipv6Addr = ip.parse().map_err(|e| {
+            PyValueError::new_err(format!(
+                "socket_address convert invalid actual={ip} err={e}"
+            ))
+        })?;
+
+        Ok(SocketAddr::V6(SocketAddrV6::new(
+            ip,
+            port,
+            flowinfo.to_be(),
+            scope_id,
+        )))
+    } else if let Ok((ip, port)) = object.extract::<(String, u16)>() {
+        let ip: Ipv4Addr = ip.parse().map_err(|e| {
+            PyValueError::new_err(format!(
+                "socket_address convert invalid actual={ip} err={e}"
+            ))
+        })?;
+
+        Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+    } else {
+        Err(PyValueError::new_err(format!(
+            "socket_address convert invalid actual={object}"
+        )))
+    }
+}
+
+pub(super) fn socket_address_to_py(
+    py: Python<'_>,
+    address: SocketAddr,
+) -> PyResult<Bound<'_, PyTuple>> {
+    match address {
+        SocketAddr::V4(address) => (address.ip().to_string(), address.port()).into_pyobject(py),
+        SocketAddr::V6(address) => (
+            address.ip().to_string(),
+            address.port(),
+            u32::from_be(address.flowinfo()),
+            address.scope_id(),
+        )
+            .into_pyobject(py),
     }
 }

@@ -21,7 +21,7 @@ __all__: list[str] = [
     "StreamSendState",
 ]
 
-type Address = tuple[str, int]
+type Address = tuple[str, int] | tuple[str, int, int, int]
 type Buffer = bytes | bytearray | memoryview
 type ConnectionHandle = int
 type ErrorCode = int

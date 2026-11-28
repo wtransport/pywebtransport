@@ -14,4 +14,4 @@ Technical reference for the PyWebTransport public interface.
 | **[Session](session.md)**       | WebTransport session.    | `WebTransportSession`                                                       |
 | **[Stream](stream.md)**         | WebTransport stream.     | `WebTransportReceiveStream`, `WebTransportSendStream`, `WebTransportStream` |
 | **[Types](types.md)**           | Common types.            | `SessionId`, `StreamId`, `StreamReceiveState`, `StreamSendState`            |
-| **[Utils](utils.md)**           | General utilities.       | `generate_self_signed_cert`, `init_tracing`                                 |
+| **[Utils](utils.md)**           | General utilities.       | `generate_server_cert`, `init_tracing`                                      |

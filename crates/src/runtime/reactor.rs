@@ -1,160 +1,182 @@
 //! Runtime reactor.
 
-use std::cmp;
 use std::future;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::io::{self, Error, ErrorKind, IoSliceMut};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::slice;
+use std::sync::{Arc, mpsc};
+use std::task::Poll;
+use std::thread::{Builder, JoinHandle};
 use std::time::Instant;
 
 use bytes::BytesMut;
-use quinn_proto::Transmit as QuicTransmit;
-use tokio::net::UdpSocket;
+use quinn_proto::{EcnCodepoint as QuicEcnCodepoint, Transmit as QuicTransmit};
+use quinn_udp::{
+    EcnCodepoint as UdpEcnCodepoint, RecvMeta, Transmit as UdpTransmit, UdpSocketState,
+};
+use tokio::io::Interest;
+use tokio::net::UdpSocket as TokioUdpSocket;
+use tokio::runtime::Builder as TokioBuilder;
 use tokio::select;
-use tokio::sync::mpsc::{self, Receiver};
 use tokio::time::{self, Instant as TokioInstant};
 use tracing::debug;
 
+use crate::common::config::{RustClientConfig, RustServerConfig};
 use crate::runtime::channel::{RuntimeCommand, RuntimeCommandRx, RuntimeEvent, RuntimeEventTx};
-use crate::transport::endpoint::{TransportEndpoint, TransportEvent};
+use crate::transport::endpoint::TransportEndpoint;
 
 pub(crate) type WakerCallback = Arc<dyn Fn() + Send + Sync>;
 
-const UDP_CHANNEL_CAPACITY: usize = 8192;
+const UDP_DATAGRAM_WORKSPACE_SIZE: usize = 65536;
 const UDP_POLL_DATAGRAMS: usize = 64;
-const UDP_SLAB_CAPACITY: usize = 65536;
-const UDP_SLAB_THRESHOLD: usize = 2048;
 
 pub(crate) struct Reactor {
     command_rx: RuntimeCommandRx,
-    datagram_rx: Receiver<(SocketAddr, Option<SocketAddr>, BytesMut)>,
+    datagram_workspace: Box<[u8]>,
     endpoint: TransportEndpoint,
     event_tx: RuntimeEventTx,
-    events_emitted: bool,
     sockets: Vec<BoundSocket>,
     start_instant: Instant,
     waker: WakerCallback,
 }
 
 impl Reactor {
-    pub(crate) fn new(
+    fn new(
         command_rx: RuntimeCommandRx,
         endpoint: TransportEndpoint,
         event_tx: RuntimeEventTx,
-        sockets: Vec<UdpSocket>,
+        sockets: Vec<(UdpSocket, UdpSocketState)>,
         waker: WakerCallback,
-    ) -> Self {
-        let (datagram_tx, datagram_rx) = mpsc::channel(UDP_CHANNEL_CAPACITY);
+    ) -> io::Result<Self> {
         let mut bound_sockets = Vec::new();
 
-        for socket in sockets {
+        for (socket, state) in sockets {
+            let socket = TokioUdpSocket::from_std(socket)?;
             let is_ipv4 = socket.local_addr().is_ok_and(|address| address.is_ipv4());
-            let socket = Arc::new(socket);
+
             bound_sockets.push(BoundSocket {
                 is_ipv4,
-                socket: Arc::clone(&socket),
-            });
-
-            let datagram_tx = datagram_tx.clone();
-
-            tokio::spawn(async move {
-                let mut buffer = BytesMut::with_capacity(UDP_SLAB_CAPACITY);
-
-                loop {
-                    if buffer.capacity() < UDP_SLAB_THRESHOLD {
-                        buffer.reserve(UDP_SLAB_CAPACITY);
-                    }
-
-                    if let Ok((length, remote_address)) = socket.recv_buf_from(&mut buffer).await {
-                        let data = buffer.split_to(length);
-                        let local_address = socket.local_addr().ok();
-
-                        if datagram_tx
-                            .send((remote_address, local_address, data))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
+                socket,
+                state,
             });
         }
 
-        Self {
+        Ok(Self {
             command_rx,
-            datagram_rx,
+            datagram_workspace: vec![0u8; UDP_DATAGRAM_WORKSPACE_SIZE].into_boxed_slice(),
             endpoint,
             event_tx,
-            events_emitted: false,
             sockets: bound_sockets,
             start_instant: Instant::now(),
             waker,
-        }
+        })
     }
 
-    pub(crate) async fn run(mut self) {
-        loop {
-            let timeout = self.endpoint.poll_timeout();
-            let sleep_future = async {
-                if let Some(timeout) = timeout {
-                    time::sleep_until(TokioInstant::from_std(timeout)).await;
-                } else {
-                    future::pending::<()>().await;
-                }
-            };
+    pub(crate) fn start_client(
+        command_rx: RuntimeCommandRx,
+        config: RustClientConfig,
+        event_tx: RuntimeEventTx,
+        waker: WakerCallback,
+    ) -> io::Result<(JoinHandle<()>, Vec<SocketAddr>)> {
+        let addresses = [
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        ];
+        let sockets = Self::bind_sockets(&addresses)?;
+        let may_fragment = sockets.iter().any(|(_, state)| state.may_fragment());
+        let endpoint = TransportEndpoint::new_client(config, may_fragment)?;
 
-            select! {
-                command = self.command_rx.recv() => {
-                    let Some(command) = command else { break; };
+        Self::start(command_rx, endpoint, event_tx, sockets, waker)
+    }
 
-                    if !self.handle_command(command).await {
-                        break;
-                    }
-                }
-                datagram = self.datagram_rx.recv() => {
-                    let Some((remote_address, local_address, data)) = datagram else { break; };
+    pub(crate) fn start_server(
+        command_rx: RuntimeCommandRx,
+        config: RustServerConfig,
+        event_tx: RuntimeEventTx,
+        waker: WakerCallback,
+    ) -> io::Result<(JoinHandle<()>, Vec<SocketAddr>)> {
+        let bind_address = (config.bind_host.as_str(), config.bind_port);
+        let addresses: Vec<SocketAddr> = bind_address.to_socket_addrs()?.collect();
+        let sockets = Self::bind_sockets(&addresses)?;
+        let may_fragment = sockets.iter().any(|(_, state)| state.may_fragment());
+        let endpoint = TransportEndpoint::new_server(config, may_fragment)?;
 
-                    self.handle_datagram(remote_address, local_address, data).await;
+        Self::start(command_rx, endpoint, event_tx, sockets, waker)
+    }
 
-                    for _ in 1..UDP_POLL_DATAGRAMS {
-                        if let Ok((remote_address, local_address, data)) = self.datagram_rx.try_recv() {
-                            self.handle_datagram(remote_address, local_address, data).await;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                () = sleep_future => {
-                    self.handle_timeout();
-                }
+    fn bind_sockets(addresses: &[SocketAddr]) -> io::Result<Vec<(UdpSocket, UdpSocketState)>> {
+        let mut sockets = Vec::new();
+        let mut bound_v4 = false;
+        let mut bound_v6 = false;
+        let mut last_error = None;
+
+        for address in addresses {
+            if address.is_ipv4() && bound_v4 {
+                continue;
+            }
+            if address.is_ipv6() && bound_v6 {
+                continue;
             }
 
-            self.flush_transmits().await;
-
-            if self.events_emitted {
-                (self.waker)();
-                self.events_emitted = false;
+            match UdpSocket::bind(address) {
+                Ok(socket) => {
+                    socket.set_nonblocking(true)?;
+                    let state = UdpSocketState::new((&socket).into())?;
+                    sockets.push((socket, state));
+                    if address.is_ipv4() {
+                        bound_v4 = true;
+                    }
+                    if address.is_ipv6() {
+                        bound_v6 = true;
+                    }
+                }
+                Err(e) => {
+                    debug!("sys_socket create failed actual={address} err={e:?}");
+                    last_error = Some(e);
+                }
             }
         }
 
-        self.flush_transmits().await;
-
-        if self.events_emitted {
-            (self.waker)();
+        if sockets.is_empty() {
+            return Err(last_error.unwrap_or_else(|| Error::from(ErrorKind::InvalidInput)));
         }
 
-        self.notify_shutdown();
+        Ok(sockets)
     }
 
     async fn flush_transmits(&mut self) {
         let now_instant = Instant::now();
 
-        while let Some(transmit) = self.endpoint.poll_transmit(now_instant) {
+        loop {
+            let max_datagrams = self
+                .sockets
+                .iter()
+                .map(|bound_socket| bound_socket.state.max_gso_segments())
+                .min()
+                .unwrap_or(1);
+
+            let Some(transmit) = self.endpoint.poll_transmit(max_datagrams, now_instant) else {
+                break;
+            };
+
             self.send_transmit(&transmit).await;
         }
     }
 
-    async fn handle_command(&mut self, command: RuntimeCommand) -> bool {
+    fn flush_transport_events(&mut self) {
+        let mut has_events = false;
+
+        while let Some(event) = self.endpoint.poll_transport_event() {
+            self.event_tx.push(RuntimeEvent::TransportEvent(event));
+            has_events = true;
+        }
+
+        if has_events {
+            (self.waker)();
+        }
+    }
+
+    fn handle_command(&mut self, command: RuntimeCommand) -> bool {
         let (now, now_instant) = self.now_context();
 
         match command {
@@ -163,68 +185,25 @@ impl Reactor {
                 remote_address,
                 server_name,
             } => {
-                let transport_event =
-                    self.endpoint
-                        .connect(request_id, remote_address, &server_name, now_instant);
-
-                self.process_transport_event(transport_event).await;
+                self.endpoint
+                    .connect(request_id, remote_address, &server_name, now_instant);
             }
             RuntimeCommand::ProtocolEvent {
                 request_id,
                 handle,
                 event,
             } => {
-                let transport_event = self.endpoint.handle_protocol_event(
-                    handle,
-                    request_id,
-                    event,
-                    now,
-                    now_instant,
-                );
-
-                self.process_transport_event(transport_event).await;
+                self.endpoint
+                    .handle_protocol_event(handle, request_id, event, now, now_instant);
             }
             RuntimeCommand::ShutdownReactor => {
-                let results = self.endpoint.shutdown(now, now_instant);
-
-                for (handle, effects) in results {
-                    self.event_tx
-                        .push(RuntimeEvent::ConnectionEffects { handle, effects });
-                    self.events_emitted = true;
-                }
+                self.endpoint.shutdown(now, now_instant);
 
                 return false;
             }
         }
 
         true
-    }
-
-    async fn handle_datagram(
-        &mut self,
-        remote_address: SocketAddr,
-        local_address: Option<SocketAddr>,
-        data: BytesMut,
-    ) {
-        let (now, now_instant) = self.now_context();
-
-        let transport_event =
-            self.endpoint
-                .handle_datagram(remote_address, local_address, data, now, now_instant);
-
-        self.process_transport_event(transport_event).await;
-    }
-
-    fn handle_timeout(&mut self) {
-        let (now, now_instant) = self.now_context();
-
-        let results = self.endpoint.handle_timeout(now, now_instant);
-
-        for (handle, effects) in results {
-            self.event_tx
-                .push(RuntimeEvent::ConnectionEffects { handle, effects });
-            self.events_emitted = true;
-        }
     }
 
     fn notify_shutdown(&self) {
@@ -240,87 +219,211 @@ impl Reactor {
         (now, now_instant)
     }
 
-    async fn process_transport_event(&mut self, event: TransportEvent) {
-        match event {
-            TransportEvent::CommandFailed {
-                request_id,
-                error_code,
-                reason,
-            } => {
-                self.event_tx.push(RuntimeEvent::CommandFailed {
-                    request_id,
-                    error_code,
-                    reason,
+    async fn receive_datagrams(&mut self) {
+        let mut datagrams = Vec::new();
+
+        for bound_socket in &self.sockets {
+            let mut count = 0;
+
+            while count < UDP_POLL_DATAGRAMS {
+                let mut metadata = RecvMeta::default();
+
+                let result = bound_socket.socket.try_io(Interest::READABLE, || {
+                    bound_socket.state.recv(
+                        (&bound_socket.socket).into(),
+                        &mut [IoSliceMut::new(&mut self.datagram_workspace)],
+                        slice::from_mut(&mut metadata),
+                    )
                 });
-                self.events_emitted = true;
-            }
-            TransportEvent::ConnectionEffects { handle, effects } => {
-                if !effects.is_empty() {
-                    self.event_tx
-                        .push(RuntimeEvent::ConnectionEffects { handle, effects });
-                    self.events_emitted = true;
+
+                if result.is_err() {
+                    break;
+                }
+
+                let received = self
+                    .datagram_workspace
+                    .get(..metadata.len)
+                    .unwrap_or_default();
+
+                let mut data = BytesMut::from(received);
+                let ecn = metadata
+                    .ecn
+                    .and_then(|ecn| QuicEcnCodepoint::from_bits(ecn as u8));
+
+                loop {
+                    let datagram = data.split_to(metadata.stride.min(data.len()));
+
+                    datagrams.push((metadata.addr, metadata.dst_ip, ecn, datagram));
+                    count += 1;
+
+                    if data.is_empty() {
+                        break;
+                    }
                 }
             }
-            TransportEvent::ConnectionSpawned {
-                handle,
+        }
+
+        for (remote_address, local_ip, ecn, data) in datagrams {
+            let (now, now_instant) = self.now_context();
+
+            let transmit = self.endpoint.handle_datagram(
                 remote_address,
-                effects,
-            } => {
-                self.event_tx.push(RuntimeEvent::ConnectionSpawned {
-                    handle,
-                    remote_address,
-                    effects,
-                });
-                self.events_emitted = true;
-            }
-            TransportEvent::Consumed => {}
-            TransportEvent::Transmit(transmit) => {
+                local_ip,
+                ecn,
+                data,
+                now,
+                now_instant,
+            );
+
+            if let Some(transmit) = transmit {
                 self.send_transmit(&transmit).await;
             }
         }
     }
 
+    async fn run(mut self) {
+        loop {
+            let timeout = self.endpoint.poll_timeout();
+            let sleep_future = async {
+                if let Some(timeout) = timeout {
+                    time::sleep_until(TokioInstant::from_std(timeout)).await;
+                } else {
+                    future::pending::<()>().await;
+                }
+            };
+            let readable_future = future::poll_fn(|context| {
+                let mut readable = Poll::Pending;
+
+                for bound_socket in &self.sockets {
+                    if bound_socket.socket.poll_recv_ready(context).is_ready() {
+                        readable = Poll::Ready(());
+                    }
+                }
+
+                readable
+            });
+
+            select! {
+                command = self.command_rx.recv() => {
+                    let Some(command) = command else { break; };
+
+                    if !self.handle_command(command) {
+                        break;
+                    }
+                }
+                () = readable_future => {
+                    self.receive_datagrams().await;
+                }
+                () = sleep_future => {
+                    let (now, now_instant) = self.now_context();
+
+                    self.endpoint.handle_timeout(now, now_instant);
+                }
+            }
+
+            self.flush_transmits().await;
+            self.flush_transport_events();
+        }
+
+        self.flush_transmits().await;
+        self.flush_transport_events();
+
+        self.notify_shutdown();
+    }
+
     async fn send_transmit(&self, transmit: &QuicTransmit) {
         let address = transmit.destination;
-        let size = transmit.size;
-        let segment_size = transmit.segment_size.unwrap_or(size);
         let workspace = self.endpoint.transmit_workspace();
 
-        if let Some(data) = workspace.get(..size) {
+        if let Some(contents) = workspace.get(..transmit.size) {
             let is_ipv4 = address.is_ipv4();
             let target_socket = self
                 .sockets
                 .iter()
                 .find(|bound_socket| bound_socket.is_ipv4 == is_ipv4)
-                .map(|bound_socket| &bound_socket.socket)
-                .or_else(|| {
-                    self.sockets
-                        .first()
-                        .map(|bound_socket| &bound_socket.socket)
-                });
+                .or_else(|| self.sockets.first());
 
-            if let Some(socket) = target_socket {
-                let mut offset = 0;
-                while offset < size {
-                    let chunk_length = cmp::min(segment_size, size - offset);
-                    let Some(chunk) = data.get(offset..offset + chunk_length) else {
-                        break;
-                    };
+            if let Some(bound_socket) = target_socket {
+                let udp_transmit = UdpTransmit {
+                    destination: address,
+                    ecn: transmit
+                        .ecn
+                        .and_then(|ecn| UdpEcnCodepoint::from_bits(ecn as u8)),
+                    contents,
+                    segment_size: transmit.segment_size,
+                    src_ip: transmit.src_ip,
+                };
 
-                    if let Err(e) = socket.send_to(chunk, address).await {
-                        debug!("sys_socket send failed err={e:?}");
-                    }
+                let result = bound_socket
+                    .socket
+                    .async_io(Interest::WRITABLE, || {
+                        bound_socket
+                            .state
+                            .try_send((&bound_socket.socket).into(), &udp_transmit)
+                    })
+                    .await;
 
-                    offset += chunk_length;
+                if let Err(e) = result {
+                    debug!("sys_socket send failed err={e:?}");
                 }
             }
         }
+    }
+
+    fn start(
+        command_rx: RuntimeCommandRx,
+        endpoint: TransportEndpoint,
+        event_tx: RuntimeEventTx,
+        sockets: Vec<(UdpSocket, UdpSocketState)>,
+        waker: WakerCallback,
+    ) -> io::Result<(JoinHandle<()>, Vec<SocketAddr>)> {
+        let local_addresses = sockets
+            .iter()
+            .map(|(socket, _)| socket.local_addr())
+            .collect::<io::Result<Vec<_>>>()?;
+
+        let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(0);
+
+        let reactor_thread =
+            Builder::new()
+                .name("pywebtransport-reactor".into())
+                .spawn(move || {
+                    let runtime = match TokioBuilder::new_current_thread().enable_all().build() {
+                        Ok(runtime) => runtime,
+                        Err(e) => {
+                            debug!("rt create failed err={e:?}");
+                            tx.send(Err(e)).ok();
+                            return;
+                        }
+                    };
+
+                    runtime.block_on(async move {
+                        let reactor =
+                            match Self::new(command_rx, endpoint, event_tx, sockets, waker) {
+                                Ok(reactor) => reactor,
+                                Err(e) => {
+                                    debug!("rt_reactor create failed err={e:?}");
+                                    tx.send(Err(e)).ok();
+                                    return;
+                                }
+                            };
+
+                        tx.send(Ok(())).ok();
+
+                        reactor.run().await;
+                    });
+                })?;
+
+        rx.recv().map_err(Error::other)??;
+
+        Ok((reactor_thread, local_addresses))
     }
 }
 
 struct BoundSocket {
     is_ipv4: bool,
-    socket: Arc<UdpSocket>,
+    socket: TokioUdpSocket,
+    state: UdpSocketState,
 }
 
 #[cfg(test)]

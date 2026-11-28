@@ -10,14 +10,19 @@ use super::*;
 use crate::common::constants::ERR_WT_APPLICATION_ERROR_FIRST;
 use crate::common::types::ErrorCode;
 
-fn get_reserved_http_code() -> u64 {
-    let mut candidate = ERR_WT_APPLICATION_ERROR_FIRST;
-    loop {
-        if candidate >= 0x21 && (candidate - 0x21).is_multiple_of(0x1F) {
-            return candidate;
-        }
-        candidate += 1;
-    }
+#[rstest]
+#[case(ERR_WT_APPLICATION_ERROR_FIRST - 1, None)]
+#[case(ERR_WT_APPLICATION_ERROR_FIRST, Some(0))]
+#[case(ERR_WT_APPLICATION_ERROR_FIRST + 1, Some(1))]
+#[case(ERR_WT_APPLICATION_ERROR_FIRST + 30, None)]
+#[case(ERR_WT_APPLICATION_ERROR_FIRST + 31, Some(30))]
+fn test_application_error_code_mapping_logic(
+    #[case] error_code: ErrorCode,
+    #[case] expected: Option<u32>,
+) {
+    let result = application_error_code(error_code);
+
+    assert_eq!(result, expected);
 }
 
 #[test]
@@ -114,27 +119,13 @@ fn test_find_header_exact_match() {
 }
 
 #[rstest]
-#[case(ERR_WT_APPLICATION_ERROR_FIRST - 1, None)]
-#[case(ERR_WT_APPLICATION_ERROR_FIRST, Some(0))]
-#[case(ERR_WT_APPLICATION_ERROR_FIRST + 1, Some(1))]
-#[case(ERR_WT_APPLICATION_ERROR_FIRST + 31, Some(30))]
-fn test_http_code_to_webtransport_code_mapping_logic(
-    #[case] http_code: ErrorCode,
-    #[case] expected: Option<u32>,
-) {
-    let result = http_code_to_webtransport_code(http_code);
+#[case(0, ERR_WT_APPLICATION_ERROR_FIRST)]
+#[case(1, ERR_WT_APPLICATION_ERROR_FIRST + 1)]
+#[case(30, ERR_WT_APPLICATION_ERROR_FIRST + 31)]
+fn test_h3_error_code_mapping_valid(#[case] error_code: u32, #[case] expected: ErrorCode) {
+    let result = h3_error_code(error_code);
 
     assert_eq!(result, expected);
-}
-
-#[test]
-fn test_http_code_to_webtransport_code_mapping_reserved_code() {
-    let reserved = get_reserved_http_code();
-
-    if reserved > ERR_WT_APPLICATION_ERROR_FIRST {
-        let result = http_code_to_webtransport_code(reserved);
-        assert_eq!(result, None);
-    }
 }
 
 #[rstest]
@@ -186,6 +177,18 @@ fn test_is_unidirectional_stream_logic(#[case] stream_id: u64, #[case] expected:
 }
 
 #[rstest]
+#[case(b"example.com", true)]
+#[case(b"example.com:44a", false)]
+#[case(b"user name@example.com", false)]
+#[case(b"user:info@example.com", true)]
+#[case(b"user@example.com:44a", false)]
+fn test_is_valid_authority_syntax(#[case] authority: &[u8], #[case] expected: bool) {
+    let result = is_valid_authority(authority);
+
+    assert_eq!(result, expected);
+}
+
+#[rstest]
 #[case(b"", b"value", false)]
 #[case(b":", b"value", false)]
 #[case(b":path", b"/", true)]
@@ -207,6 +210,35 @@ fn test_is_valid_header_syntax(#[case] key: &[u8], #[case] value: &[u8], #[case]
 }
 
 #[rstest]
+#[case(b"", false)]
+#[case(b"*", false)]
+#[case(b"/", true)]
+#[case(b"//x", true)]
+#[case(b"/a#b", false)]
+#[case(b"/a%4", false)]
+#[case(b"/a%41", true)]
+#[case(b"/a%zz", false)]
+#[case(b"/a:b@c?d=1&e/f?g", true)]
+#[case(b"/caf\xc3\xa9", false)]
+fn test_is_valid_path_syntax(#[case] path: &[u8], #[case] expected: bool) {
+    let result = is_valid_path(path);
+
+    assert_eq!(result, expected);
+}
+
+#[rstest]
+#[case(b"", false)]
+#[case(b"1http", false)]
+#[case(b"HTTPS", true)]
+#[case(b"a1+b-c.d", true)]
+#[case(b"ht tp", false)]
+fn test_is_valid_scheme_syntax(#[case] scheme: &[u8], #[case] expected: bool) {
+    let result = is_valid_scheme(scheme);
+
+    assert_eq!(result, expected);
+}
+
+#[rstest]
 #[case(0, true)]
 #[case(1, false)]
 #[case(2, false)]
@@ -214,6 +246,16 @@ fn test_is_valid_header_syntax(#[case] key: &[u8], #[case] value: &[u8], #[case]
 #[case(4, true)]
 fn test_is_valid_session_id_logic(#[case] session_id: u64, #[case] expected: bool) {
     let result = is_valid_session_id(session_id);
+
+    assert_eq!(result, expected);
+}
+
+#[rstest]
+#[case(b"", false)]
+#[case(b"!#$%&'*+-.^_`|~0Aa", true)]
+#[case(b"GE T", false)]
+fn test_is_valid_token_syntax(#[case] token: &[u8], #[case] expected: bool) {
+    let result = is_valid_token(token);
 
     assert_eq!(result, expected);
 }
@@ -249,6 +291,32 @@ fn test_is_valid_user_headers_classification(
     let headers = vec![(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value))];
 
     let result = is_valid_user_headers(&headers, is_request);
+
+    assert_eq!(result, expected);
+}
+
+#[rstest]
+#[case(b"", Some((b"".as_slice(), None)))]
+#[case(b"[::1", None)]
+#[case(b"[::1]:4433", Some((b"[::1]".as_slice(), Some(b"4433".as_slice()))))]
+#[case(b"[::1]x", None)]
+#[case(b"[V1.x]", Some((b"[V1.x]".as_slice(), None)))]
+#[case(b"[fe80::1%25eth0]", None)]
+#[case(b"[v.x]", None)]
+#[case(b"[v1.%41]", None)]
+#[case(b"[v1.]", None)]
+#[case(b"[v1.x/y]", None)]
+#[case(b"[v1.x:y]", Some((b"[v1.x:y]".as_slice(), None)))]
+#[case(b"[v1]", None)]
+#[case(b"example.com", Some((b"example.com".as_slice(), None)))]
+#[case(b"example.com:", Some((b"example.com".as_slice(), Some(b"".as_slice()))))]
+#[case(b"example.com:44a", None)]
+#[case(b"user@example.com", None)]
+fn test_parse_host_port_syntax(
+    #[case] host_port: &[u8],
+    #[case] expected: Option<(&[u8], Option<&[u8]>)>,
+) {
+    let result = parse_host_port(host_port);
 
     assert_eq!(result, expected);
 }
@@ -407,19 +475,6 @@ fn test_read_varint_valid_decoding(#[case] input: &[u8], #[case] expected: u64) 
 #[case(u64::MAX, 8)]
 fn test_varint_length_calculation(#[case] value: u64, #[case] expected: usize) {
     let result = varint_length(value);
-
-    assert_eq!(result, expected);
-}
-
-#[rstest]
-#[case(0, ERR_WT_APPLICATION_ERROR_FIRST)]
-#[case(1, ERR_WT_APPLICATION_ERROR_FIRST + 1)]
-#[case(30, ERR_WT_APPLICATION_ERROR_FIRST + 31)]
-fn test_webtransport_code_to_http_code_mapping_valid(
-    #[case] application_error_code: u32,
-    #[case] expected: ErrorCode,
-) {
-    let result = webtransport_code_to_http_code(application_error_code);
 
     assert_eq!(result, expected);
 }

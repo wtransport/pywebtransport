@@ -46,6 +46,7 @@ class TestResources:
                             async with semaphore:
                                 session = await client.connect(url=url)
                                 sessions.append(session)
+                                await session.wait_ready()
 
                         tasks = [asyncio.create_task(coro=connect_one()) for _ in range(CONNECTION_COUNT)]
                         await asyncio.gather(*tasks)

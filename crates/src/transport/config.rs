@@ -11,8 +11,8 @@ use quinn_proto::crypto::rustls::{
 };
 use quinn_proto::{
     ClientConfig as QuicClientConfig, EndpointConfig as QuicEndpointConfig,
-    IdleTimeout as QuicIdleTimeout, ServerConfig as QuicServerConfig,
-    TransportConfig as QuicTransportConfig, VarInt as QuicVarInt,
+    IdleTimeout as QuicIdleTimeout, MtuDiscoveryConfig as QuicMtuDiscoveryConfig,
+    ServerConfig as QuicServerConfig, TransportConfig as QuicTransportConfig, VarInt as QuicVarInt,
 };
 use rustls::crypto::ring;
 use rustls::server::WebPkiClientVerifier;
@@ -23,9 +23,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 
 use crate::common::config::{RustBaseConfig, RustClientConfig, RustServerConfig};
 use crate::common::constants::ALPN_PROTOCOLS;
-use crate::tls::certificate::{self, NoCertificateVerification};
-
-const DATAGRAM_QUEUE_CAPACITY: u64 = 64;
+use crate::tls::certificate::{self, NoCertificateVerification, ServerCertHashVerification};
 
 static NATIVE_ROOT_CERTS: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut store = RootCertStore::empty();
@@ -46,26 +44,35 @@ static NATIVE_ROOT_CERTS: LazyLock<RootCertStore> = LazyLock::new(|| {
 });
 
 pub(crate) fn build_client_config(config: &RustClientConfig) -> io::Result<QuicClientConfig> {
-    let root_store = if let Some(ca_path) = &config.ca_certs {
-        let mut store = RootCertStore::empty();
-        let certs = certificate::load_certs(ca_path)?;
+    let provider = Arc::new(ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
 
-        for cert in certs {
-            store
+    let builder = if !config.verify_server_certificate {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+    } else if let Some(server_cert_hashes) = &config.server_cert_hashes {
+        let verifier = ServerCertHashVerification::new(server_cert_hashes.clone(), &provider)?;
+
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+    } else if let Some(ca_path) = &config.ca_certs {
+        let mut root_store = RootCertStore::empty();
+        let ca_certs = certificate::load_certs(ca_path)?;
+
+        for cert in ca_certs {
+            root_store
                 .add(cert)
                 .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         }
 
-        store
+        builder.with_root_certificates(root_store)
     } else {
-        NATIVE_ROOT_CERTS.clone()
+        builder.with_root_certificates(NATIVE_ROOT_CERTS.clone())
     };
-
-    let provider = Arc::new(ring::default_provider());
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&TLS13])
-        .map_err(|e| Error::new(ErrorKind::Unsupported, e))?
-        .with_root_certificates(root_store);
 
     let mut crypto = if let (Some(cert_path), Some(key_path)) = (&config.certfile, &config.keyfile)
     {
@@ -83,12 +90,6 @@ pub(crate) fn build_client_config(config: &RustClientConfig) -> io::Result<QuicC
         .iter()
         .map(|protocol| protocol.as_bytes().to_vec())
         .collect();
-
-    if !config.verify_server_certificate {
-        crypto
-            .dangerous()
-            .set_certificate_verifier(Arc::new(NoCertificateVerification));
-    }
 
     let crypto = QuicCryptoClientConfig::try_from(crypto)
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
@@ -187,20 +188,11 @@ fn build_transport_config(base_config: &RustBaseConfig) -> io::Result<QuicTransp
         }
     }
 
-    if base_config.max_datagram_size > 0 {
-        let buffer_size = usize::try_from(
-            base_config
-                .max_datagram_size
-                .saturating_mul(DATAGRAM_QUEUE_CAPACITY),
-        )
-        .unwrap_or(usize::MAX);
+    config.datagram_send_buffer_size(
+        usize::try_from(base_config.datagram_send_buffer_size).unwrap_or(usize::MAX),
+    );
 
-        config.datagram_receive_buffer_size(Some(buffer_size));
-        config.datagram_send_buffer_size(buffer_size);
-    } else {
-        config.datagram_receive_buffer_size(None);
-        config.datagram_send_buffer_size(0);
-    }
+    config.initial_rtt(base_config.initial_rtt);
 
     config.keep_alive_interval(base_config.keep_alive_interval);
 
@@ -215,6 +207,12 @@ fn build_transport_config(base_config: &RustBaseConfig) -> io::Result<QuicTransp
     let max_idle_timeout = QuicIdleTimeout::try_from(base_config.max_idle_timeout)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
     config.max_idle_timeout(Some(max_idle_timeout));
+
+    let max_send_udp_payload_size = u16::try_from(base_config.max_send_udp_payload_size)
+        .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+    let mut mtu_discovery_config = QuicMtuDiscoveryConfig::default();
+    mtu_discovery_config.upper_bound(max_send_udp_payload_size);
+    config.mtu_discovery_config(Some(mtu_discovery_config));
 
     let connection_receive_window = QuicVarInt::try_from(base_config.connection_receive_window)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;

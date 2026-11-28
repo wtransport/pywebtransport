@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Self
 
 from pywebtransport.constants import ErrorCodes
-from pywebtransport.types import ConnectionHandle, ErrorCode, SessionId, StreamId
+from pywebtransport.types import ConnectionHandle, ErrorCode, Headers, SessionId, StreamId
 
 __all__: list[str] = [
     "ClientError",
@@ -118,13 +118,21 @@ class SessionError(WebTransportError):
     """Manage session-related errors."""
 
     def __init__(
-        self, message: str, *, session_id: SessionId | None = None, error_code: ErrorCode | None = None
+        self,
+        message: str,
+        *,
+        session_id: SessionId | None = None,
+        response_headers: Headers | None = None,
+        status_code: int | None = None,
+        error_code: ErrorCode | None = None,
     ) -> None:
         """Initialize the instance."""
         super().__init__(
             message=message, error_code=error_code if error_code is not None else ErrorCodes.LIB_SESSION_STATE_ERROR
         )
         self.session_id = session_id
+        self.response_headers = response_headers
+        self.status_code = status_code
 
 
 class StreamError(WebTransportError):

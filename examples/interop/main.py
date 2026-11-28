@@ -31,11 +31,12 @@ from pywebtransport import (
 )
 from pywebtransport import __version__ as LIB_VERSION
 from pywebtransport.types import EventType
-from pywebtransport.utils import generate_self_signed_cert
+from pywebtransport.utils import generate_server_cert
 
-CERT_HOSTNAME: Final[str] = "localhost"
-CERT_PATH: Final[Path] = Path(f"{CERT_HOSTNAME}.crt")
-KEY_PATH: Final[Path] = Path(f"{CERT_HOSTNAME}.key")
+CERT_HOST: Final[str] = "localhost"
+CA_PATH: Final[Path] = Path(f"{CERT_HOST}_ca.crt")
+CERT_PATH: Final[Path] = Path(f"{CERT_HOST}.crt")
+KEY_PATH: Final[Path] = Path(f"{CERT_HOST}.key")
 
 SERVER_HOST: Final[str] = "::"
 SERVER_PORT: Final[int] = 4433
@@ -392,7 +393,7 @@ async def serve_session(*, session: WebTransportSession) -> None:
 async def main() -> None:
     """Configure and start the server."""
     if not CERT_PATH.exists() or not KEY_PATH.exists():
-        generate_self_signed_cert(hostname=CERT_HOSTNAME, output_dir=".")
+        generate_server_cert(host=CERT_HOST, ca_certs=str(CA_PATH), certfile=str(CERT_PATH), keyfile=str(KEY_PATH))
 
     config = ServerConfig(
         bind_host=SERVER_HOST,

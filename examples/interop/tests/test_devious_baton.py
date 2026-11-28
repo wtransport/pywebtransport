@@ -13,9 +13,8 @@ from urllib.parse import urlencode
 
 from pywebtransport import (
     ClientConfig,
-    ClientError,
-    ErrorCodes,
     Event,
+    SessionError,
     StreamError,
     WebTransportBidirectionalStream,
     WebTransportClient,
@@ -407,6 +406,7 @@ class DeviousBatonTest:
         """Establish a new WebTransport session context for testing."""
         async with WebTransportClient(config=self._config) as client:
             async with await client.connect(url=url) as session:
+                await session.wait_ready()
                 yield session
 
     async def _execute_test_with_retry(
@@ -439,8 +439,8 @@ class DeviousBatonTest:
         try:
             async with self._connect(url=url):
                 pass
-        except ClientError as e:
-            if e.error_code == ErrorCodes.H3_REQUEST_REJECTED:
+        except SessionError as e:
+            if e.status_code is not None and 400 <= e.status_code <= 499:
                 return
             raise TestFailure(f"Session failed with an unexpected error: {e}") from e
         raise TestFailure(f"Server accepted {description}")

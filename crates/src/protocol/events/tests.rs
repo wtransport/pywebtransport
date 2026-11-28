@@ -59,13 +59,13 @@ fn fixture_stream_id() -> StreamId {
 }
 
 #[rstest]
-fn test_effect_create_h3_connect_stream_success(fixture_request_id: RequestId) {
-    let effect = Effect::CreateH3ConnectStream {
+fn test_effect_create_h3_request_stream_success(fixture_request_id: RequestId) {
+    let effect = Effect::CreateH3RequestStream {
         request_id: fixture_request_id,
     };
 
     let debug_output = format!("{effect:?}");
-    assert!(debug_output.contains("CreateH3ConnectStream"));
+    assert!(debug_output.contains("CreateH3RequestStream"));
     assert!(debug_output.contains(&fixture_request_id.to_string()));
 }
 
@@ -83,6 +83,7 @@ fn test_effect_emit_session_event_optional_fields_none_success(fixture_session_i
         max_data: None,
         max_streams: None,
         ready_at: None,
+        response_headers: None,
         status_code: None,
         error_code: None,
         reason: None,
@@ -120,7 +121,7 @@ fn test_effect_emit_session_event_optional_fields_some_success(
         session_id: fixture_session_id,
         event_type: EventType::SessionReady,
         path: Some("/test".to_owned()),
-        headers: Some(fixture_headers),
+        headers: Some(fixture_headers.clone()),
         wt_available_protocols: Some(vec!["h3".to_owned()]),
         wt_protocol: Some("h3".to_owned()),
         data: Some(fixture_data),
@@ -128,6 +129,7 @@ fn test_effect_emit_session_event_optional_fields_some_success(
         max_data: Some(4 * 1024 * 1024),
         max_streams: Some(10),
         ready_at: Some(1.5),
+        response_headers: Some(fixture_headers),
         status_code: Some(403),
         error_code: Some(fixture_error_code),
         reason: Some(Cow::Borrowed("OK")),
@@ -181,11 +183,28 @@ fn test_effect_emit_stream_event_full_fields_success(
 }
 
 #[rstest]
-fn test_effect_export_tls_keying_material_success(
+fn test_effect_fail_user_request_structure_success(
     fixture_request_id: RequestId,
-    fixture_data: Bytes,
+    fixture_error_source: ErrorSource,
+    fixture_error_code: ErrorCode,
 ) {
-    let effect = Effect::ExportTlsKeyingMaterial {
+    let effect = Effect::FailUserRequest {
+        request_id: fixture_request_id,
+        source: fixture_error_source,
+        error_code: Some(fixture_error_code),
+        reason: Cow::Borrowed("failed"),
+    };
+
+    assert!(matches!(effect, Effect::FailUserRequest { .. }));
+
+    if let Effect::FailUserRequest { source, .. } = effect {
+        assert_eq!(source, fixture_error_source);
+    }
+}
+
+#[rstest]
+fn test_effect_get_tls_keying_material_success(fixture_request_id: RequestId, fixture_data: Bytes) {
+    let effect = Effect::GetTlsKeyingMaterial {
         request_id: fixture_request_id,
         label: "EXPORTER-test".to_owned(),
         context: fixture_data,
@@ -193,28 +212,8 @@ fn test_effect_export_tls_keying_material_success(
     };
 
     let debug_output = format!("{effect:?}");
-    assert!(debug_output.contains("ExportTlsKeyingMaterial"));
+    assert!(debug_output.contains("GetTlsKeyingMaterial"));
     assert!(debug_output.contains("EXPORTER-test"));
-}
-
-#[rstest]
-fn test_effect_notify_request_failed_structure_success(
-    fixture_request_id: RequestId,
-    fixture_error_source: ErrorSource,
-    fixture_error_code: ErrorCode,
-) {
-    let effect = Effect::NotifyRequestFailed {
-        request_id: fixture_request_id,
-        source: fixture_error_source,
-        error_code: Some(fixture_error_code),
-        reason: Cow::Borrowed("failed"),
-    };
-
-    assert!(matches!(effect, Effect::NotifyRequestFailed { .. }));
-
-    if let Effect::NotifyRequestFailed { source, .. } = effect {
-        assert_eq!(source, fixture_error_source);
-    }
 }
 
 #[rstest]
@@ -255,15 +254,26 @@ fn test_effect_send_h3_headers_lifecycle_success(
 }
 
 #[rstest]
-fn test_effect_send_quic_datagram_structure_success(fixture_header: Bytes, fixture_data: Bytes) {
+fn test_effect_send_quic_datagram_structure_success(
+    fixture_request_id: RequestId,
+    fixture_header: Bytes,
+    fixture_data: Bytes,
+) {
     let effect = Effect::SendQuicDatagram {
+        request_id: fixture_request_id,
         header: fixture_header.clone(),
         payload: fixture_data.clone(),
     };
 
     assert!(matches!(effect, Effect::SendQuicDatagram { .. }));
 
-    if let Effect::SendQuicDatagram { header, payload } = effect {
+    if let Effect::SendQuicDatagram {
+        request_id,
+        header,
+        payload,
+    } = effect
+    {
+        assert_eq!(request_id, fixture_request_id);
         assert_eq!(header, fixture_header);
         assert_eq!(payload, fixture_data);
     }
@@ -312,12 +322,12 @@ fn test_protocol_event_h3_settings_received_instantiation_success() {
 }
 
 #[rstest]
-fn test_protocol_event_internal_bind_quic_stream_debug_formatting_success(
+fn test_protocol_event_h3_webtransport_stream_created_debug_formatting_success(
     fixture_request_id: RequestId,
     fixture_stream_id: StreamId,
     fixture_session_id: SessionId,
 ) {
-    let event = ProtocolEvent::InternalBindQuicStream {
+    let event = ProtocolEvent::H3WebTransportStreamCreated {
         request_id: fixture_request_id,
         stream_id: fixture_stream_id,
         session_id: fixture_session_id,
@@ -326,26 +336,21 @@ fn test_protocol_event_internal_bind_quic_stream_debug_formatting_success(
 
     let debug_output = format!("{event:?}");
 
-    assert!(debug_output.contains("InternalBindQuicStream"));
+    assert!(debug_output.contains("H3WebTransportStreamCreated"));
     assert!(debug_output.contains("is_unidirectional: true"));
 }
 
 #[rstest]
-fn test_protocol_event_transport_connection_terminated_properties_success(
-    fixture_error_code: ErrorCode,
-) {
+fn test_protocol_event_quic_connection_closed_properties_success(fixture_error_code: ErrorCode) {
     let reason: Cow<'static, str> = Cow::Owned("connection timeout".to_owned());
-    let event = ProtocolEvent::TransportConnectionTerminated {
+    let event = ProtocolEvent::QuicConnectionClosed {
         error_code: fixture_error_code,
         reason: reason.clone(),
     };
 
-    assert!(matches!(
-        event,
-        ProtocolEvent::TransportConnectionTerminated { .. }
-    ));
+    assert!(matches!(event, ProtocolEvent::QuicConnectionClosed { .. }));
 
-    if let ProtocolEvent::TransportConnectionTerminated {
+    if let ProtocolEvent::QuicConnectionClosed {
         error_code,
         reason: event_reason,
     } = event
@@ -356,17 +361,17 @@ fn test_protocol_event_transport_connection_terminated_properties_success(
 }
 
 #[rstest]
-fn test_protocol_event_transport_stop_sending_received_success(
+fn test_protocol_event_quic_stop_sending_received_success(
     fixture_stream_id: StreamId,
     fixture_error_code: ErrorCode,
 ) {
-    let event = ProtocolEvent::TransportStopSendingReceived {
+    let event = ProtocolEvent::QuicStopSendingReceived {
         stream_id: fixture_stream_id,
         error_code: fixture_error_code,
     };
 
     let debug_output = format!("{event:?}");
-    assert!(debug_output.contains("TransportStopSendingReceived"));
+    assert!(debug_output.contains("QuicStopSendingReceived"));
     assert!(debug_output.contains(&fixture_stream_id.to_string()));
 }
 
@@ -390,25 +395,6 @@ fn test_protocol_event_user_accept_session_success(
 }
 
 #[rstest]
-fn test_protocol_event_user_create_session_optimistic_success(
-    fixture_request_id: RequestId,
-    fixture_headers: Headers,
-) {
-    let event = ProtocolEvent::UserCreateSessionOptimistic {
-        request_id: fixture_request_id,
-        authority: "localhost".to_owned(),
-        path: "/path".to_owned(),
-        headers: fixture_headers,
-        wt_available_protocols: Some(vec!["p1".to_owned()]),
-    };
-
-    let debug_output = format!("{event:?}");
-    assert!(debug_output.contains("UserCreateSessionOptimistic"));
-    assert!(debug_output.contains("localhost"));
-    assert!(debug_output.contains("p1"));
-}
-
-#[rstest]
 fn test_protocol_event_user_create_session_success(
     fixture_request_id: RequestId,
     fixture_headers: Headers,
@@ -428,12 +414,12 @@ fn test_protocol_event_user_create_session_success(
 }
 
 #[rstest]
-fn test_protocol_event_user_export_keying_material_success(
+fn test_protocol_event_user_get_keying_material_success(
     fixture_request_id: RequestId,
     fixture_session_id: SessionId,
     fixture_data: Bytes,
 ) {
-    let event = ProtocolEvent::UserExportKeyingMaterial {
+    let event = ProtocolEvent::UserGetKeyingMaterial {
         request_id: fixture_request_id,
         session_id: fixture_session_id,
         label: "EXPORTER-test".to_owned(),
@@ -442,7 +428,7 @@ fn test_protocol_event_user_export_keying_material_success(
     };
 
     let debug_output = format!("{event:?}");
-    assert!(debug_output.contains("UserExportKeyingMaterial"));
+    assert!(debug_output.contains("UserGetKeyingMaterial"));
     assert!(debug_output.contains("EXPORTER-test"));
 }
 
@@ -466,29 +452,29 @@ fn test_protocol_event_user_reject_session_success(
 }
 
 #[rstest]
-fn test_protocol_event_user_stop_sending_success(
+fn test_protocol_event_user_stop_stream_success(
     fixture_request_id: RequestId,
     fixture_stream_id: StreamId,
     fixture_error_code: ErrorCode,
 ) {
-    let event = ProtocolEvent::UserStopSending {
+    let event = ProtocolEvent::UserStopStream {
         request_id: fixture_request_id,
         stream_id: fixture_stream_id,
         error_code: fixture_error_code,
     };
 
     let debug_output = format!("{event:?}");
-    assert!(debug_output.contains("UserStopSending"));
+    assert!(debug_output.contains("UserStopStream"));
     assert!(debug_output.contains(&fixture_request_id.to_string()));
 }
 
 #[rstest]
-fn test_request_result_read_data_content_success(fixture_data: Bytes) {
-    let result = RequestResult::ReadData(fixture_data.clone());
+fn test_request_result_stream_data_content_success(fixture_data: Bytes) {
+    let result = RequestResult::StreamData(fixture_data.clone());
 
-    assert!(matches!(result, RequestResult::ReadData(_)));
+    assert!(matches!(result, RequestResult::StreamData(_)));
 
-    if let RequestResult::ReadData(data) = result {
+    if let RequestResult::StreamData(data) = result {
         assert_eq!(data, fixture_data);
     }
 }
@@ -500,14 +486,12 @@ fn test_request_result_read_data_content_success(fixture_data: Bytes) {
     closed_at: None,
     connected_at: None,
     connection_handle: 42,
-    handshake_completed: true,
     is_client: true,
     local_goaway_sent: false,
     peer_goaway_received: false,
     peer_initial_max_data: 0,
     peer_initial_max_streams_bidi: 0,
     peer_initial_max_streams_uni: 0,
-    peer_max_datagram_frame_size: None,
     peer_max_field_section_size: None,
     peer_settings_received: true,
     state: ConnectionState::Connected,
@@ -516,7 +500,6 @@ fn test_request_result_read_data_content_success(fixture_data: Bytes) {
 #[case::datagram(RequestResult::Datagram(Bytes::from_static(b"datagram")))]
 #[case::keying_material(RequestResult::KeyingMaterial(Bytes::from_static(b"key")))]
 #[case::none(RequestResult::None)]
-#[case::read_data(RequestResult::ReadData(Bytes::from_static(b"data")))]
 #[case::session_diagnostics(RequestResult::SessionDiagnostics(Box::new(SessionDiagnostics {
     close_code: None,
     close_reason: None,
@@ -542,12 +525,15 @@ fn test_request_result_read_data_content_success(fixture_data: Bytes) {
     peer_streams_uni_closed: 0,
     peer_streams_uni_opened: 0,
     ready_at: None,
+    response_headers: None,
     session_id: 1,
     state: SessionState::Connected,
+    status_code: None,
     wt_available_protocols: None,
     wt_protocol: None,
 })))]
 #[case::session_id(RequestResult::SessionId(1))]
+#[case::stream_data(RequestResult::StreamData(Bytes::from_static(b"data")))]
 #[case::stream_diagnostics(RequestResult::StreamDiagnostics(Box::new(StreamDiagnostics {
     created_at: 0.0,
     direction: StreamDirection::Bidirectional,

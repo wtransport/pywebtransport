@@ -17,12 +17,12 @@ pub(crate) struct EngineParameters {
     pub(crate) max_capsule_size: u64,
     pub(crate) max_connection_early_events: u64,
     pub(crate) max_field_section_size: u64,
-    pub(crate) max_pending_capsules: u64,
     pub(crate) max_pending_datagrams: u64,
     pub(crate) max_pending_streams: u64,
     pub(crate) max_session_early_events: u64,
     pub(crate) max_sessions: u64,
     pub(crate) max_write_buffer_size: u64,
+    pub(crate) pending_datagram_ttl: Option<f64>,
     pub(crate) session_receive_window: u64,
 }
 
@@ -49,12 +49,12 @@ impl WebTransportEngine {
                 initial_max_streams_bidi: parameters.initial_max_streams_bidi,
                 initial_max_streams_uni: parameters.initial_max_streams_uni,
                 max_connection_early_events: parameters.max_connection_early_events,
-                max_pending_capsules: parameters.max_pending_capsules,
                 max_pending_datagrams: parameters.max_pending_datagrams,
                 max_pending_streams: parameters.max_pending_streams,
                 max_session_early_events: parameters.max_session_early_events,
                 max_sessions: parameters.max_sessions,
                 max_write_buffer_size: parameters.max_write_buffer_size,
+                pending_datagram_ttl: parameters.pending_datagram_ttl,
                 session_receive_window: parameters.session_receive_window,
             },
         );
@@ -93,39 +93,51 @@ impl WebTransportEngine {
                     &capsule_value,
                     now,
                 ));
-                if self.connection.is_session_closed(stream_id) {
-                    new_effects.extend(self.h3.stop_request_stream(stream_id));
-                }
-            }
-            ProtocolEvent::H3ConnectStreamClosed {
-                stream_id,
-                error_code,
-            } => {
-                new_effects.extend(
-                    self.connection
-                        .receive_connect_stream_close(stream_id, error_code, now),
-                );
-            }
-            ProtocolEvent::H3ConnectStreamRejected { stream_id } => {
-                new_effects.extend(
-                    self.connection
-                        .receive_connect_stream_rejection(stream_id, now),
-                );
-                new_effects.extend(H3::abort_request_stream(stream_id));
             }
             ProtocolEvent::H3DatagramReceived { session_id, data } => {
-                new_effects.extend(self.connection.receive_datagram(session_id, data, now));
+                new_effects.extend(self.connection.receive_datagram(session_id, data, now, now));
             }
             ProtocolEvent::H3GoawayReceived => {
                 new_effects.extend(self.connection.receive_goaway());
             }
             ProtocolEvent::H3HeadersReceived { stream_id, headers } => {
                 new_effects.extend(self.connection.receive_headers(stream_id, headers, now));
-                if self.connection.is_connect_stream(stream_id) {
-                    new_effects.extend(self.h3.resume_request_stream(stream_id));
-                } else {
-                    self.h3.cleanup_stream(stream_id);
-                }
+            }
+            ProtocolEvent::H3RequestStreamBlocked { request_id } => {
+                new_effects.extend(self.connection.handle_request_stream_blocked(request_id));
+            }
+            ProtocolEvent::H3RequestStreamClosed {
+                stream_id,
+                error_code,
+            } => {
+                new_effects.extend(
+                    self.connection
+                        .handle_request_stream_closed(stream_id, error_code, now),
+                );
+            }
+            ProtocolEvent::H3RequestStreamCreated {
+                request_id,
+                stream_id,
+            } => {
+                new_effects.extend(
+                    self.connection
+                        .handle_request_stream_created(stream_id, request_id, now),
+                );
+            }
+            ProtocolEvent::H3RequestStreamRejected { stream_id } => {
+                new_effects.extend(
+                    self.connection
+                        .handle_request_stream_rejected(stream_id, now),
+                );
+            }
+            ProtocolEvent::H3ResetStreamReceived {
+                stream_id,
+                error_code,
+            } => {
+                new_effects.extend(
+                    self.connection
+                        .receive_reset_stream(stream_id, error_code, now),
+                );
             }
             ProtocolEvent::H3SettingsReceived { settings } => {
                 new_effects.extend(self.connection.receive_settings(&settings, now));
@@ -133,51 +145,33 @@ impl WebTransportEngine {
                     replay_pending_user_events = true;
                 }
             }
-            ProtocolEvent::H3WebTransportStreamOpened {
-                session_id,
+            ProtocolEvent::H3StopSendingReceived {
                 stream_id,
+                error_code,
             } => {
                 new_effects.extend(
                     self.connection
-                        .handle_stream_opened(session_id, stream_id, now),
+                        .receive_stop_sending(stream_id, error_code, now),
                 );
             }
-            ProtocolEvent::InternalBindH3ConnectStream {
+            ProtocolEvent::H3WebTransportStreamBlocked {
                 request_id,
-                stream_id,
+                session_id,
+                is_unidirectional,
             } => {
-                new_effects.extend(self.connection.bind_session(stream_id, request_id));
-
-                let (events, effects) = self.h3.bind_connect_stream(stream_id);
-
-                for event in events {
-                    new_effects.extend(self.handle_event(event, now));
-                }
-                new_effects.extend(effects);
-            }
-            ProtocolEvent::InternalBindH3LocalStreams {
-                control_stream_id,
-                encoder_stream_id,
-                decoder_stream_id,
-            } => {
-                new_effects.extend(self.h3.bind_local_streams(
-                    control_stream_id,
-                    encoder_stream_id,
-                    decoder_stream_id,
+                new_effects.extend(self.connection.handle_stream_blocked(
+                    session_id,
+                    request_id,
+                    is_unidirectional,
                 ));
             }
-            ProtocolEvent::InternalBindQuicStream {
+            ProtocolEvent::H3WebTransportStreamCreated {
                 request_id,
                 stream_id,
                 session_id,
                 is_unidirectional,
             } => {
-                new_effects.extend(H3::encode_stream_header(
-                    stream_id,
-                    session_id,
-                    is_unidirectional,
-                ));
-                new_effects.extend(self.connection.bind_stream(
+                new_effects.extend(self.connection.handle_stream_created(
                     session_id,
                     stream_id,
                     request_id,
@@ -185,11 +179,11 @@ impl WebTransportEngine {
                     now,
                 ));
             }
-            ProtocolEvent::InternalCleanupEarlyEvents => {
-                new_effects.extend(self.connection.prune_early_events(now));
-            }
-            ProtocolEvent::InternalCleanupResources => {
-                self.connection.prune_resources();
+            ProtocolEvent::H3WebTransportStreamReceived {
+                session_id,
+                stream_id,
+            } => {
+                new_effects.extend(self.connection.receive_stream(session_id, stream_id, now));
             }
             ProtocolEvent::InternalCloseConnection => {
                 new_effects.extend(self.connection.close(None, ERR_H3_NO_ERROR, None, now));
@@ -198,107 +192,74 @@ impl WebTransportEngine {
                     "wt_connection close",
                 ));
             }
-            ProtocolEvent::InternalCompleteQuicData { stream_id } => {
-                new_effects.extend(self.connection.complete_stream_write(stream_id));
+            ProtocolEvent::InternalPruneEarlyEvents => {
+                new_effects.extend(self.connection.prune_early_events(now));
             }
-            ProtocolEvent::InternalDeferH3ConnectStream { request_id } => {
-                new_effects.extend(self.connection.defer_session(request_id));
-            }
-            ProtocolEvent::InternalDeferQuicStream {
-                request_id,
-                session_id,
-                is_unidirectional,
-            } => {
-                new_effects.extend(self.connection.defer_stream(
-                    session_id,
-                    request_id,
-                    is_unidirectional,
-                ));
-            }
-            ProtocolEvent::InternalFailH3LocalStreams => {
-                new_effects.extend(H3::fail_local_streams());
-            }
-            ProtocolEvent::TransportConnectionTerminated { error_code, reason } => {
-                new_effects.extend(self.connection.handle_terminated(
-                    error_code,
-                    reason.clone(),
-                    now,
-                ));
+            ProtocolEvent::QuicConnectionClosed { error_code, reason } => {
+                new_effects.extend(self.connection.handle_closed(error_code, reason, now));
                 new_effects.extend(self.fail_pending_user_events(
                     Some(ERR_LIB_CONNECTION_STATE_ERROR),
                     "wt_connection abort",
                 ));
             }
-            ProtocolEvent::TransportHandshakeCompleted => {
-                new_effects.extend(self.connection.handle_handshake_completed(now));
+            ProtocolEvent::QuicConnectionEstablished => {
+                new_effects.extend(H3::handle_connection_established());
+                new_effects.extend(self.connection.handle_established(now));
 
                 if self.connection.is_client() && self.connection.is_connected() {
                     replay_pending_user_events = true;
                 }
             }
-            ProtocolEvent::TransportMaxStreamsReceived { is_unidirectional } => {
+            ProtocolEvent::QuicMaxStreamsReceived { is_unidirectional } => {
                 new_effects.extend(self.connection.receive_max_streams(is_unidirectional));
             }
-            ProtocolEvent::TransportQuicParametersReceived {
-                peer_max_datagram_frame_size,
-            } => {
-                new_effects.extend(
-                    self.connection
-                        .receive_transport_parameters(peer_max_datagram_frame_size),
-                );
-            }
-            ProtocolEvent::TransportResetStreamReceived {
+            ProtocolEvent::QuicResetStreamReceived {
                 stream_id,
                 error_code,
             } if self.connection.has_stream(stream_id) => {
                 new_effects.extend(
                     self.connection
-                        .receive_stream_reset(stream_id, error_code, now),
+                        .receive_reset_stream(stream_id, error_code, now),
                 );
             }
-            ProtocolEvent::TransportResetStreamReceived {
+            ProtocolEvent::QuicStopSendingReceived {
                 stream_id,
                 error_code,
-            } if self.connection.is_connect_stream(stream_id) => {
-                self.h3.cleanup_stream(stream_id);
-                new_effects.extend(
-                    self.connection
-                        .receive_stream_reset(stream_id, error_code, now),
-                );
-                if !self.connection.is_connect_stream(stream_id) {
-                    new_effects.extend(H3::abort_request_stream(stream_id));
-                }
-            }
-            ProtocolEvent::TransportStopSendingReceived {
-                stream_id,
-                error_code,
-            } if self.connection.has_stream(stream_id)
-                || self.connection.is_connect_stream(stream_id) =>
-            {
+            } if self.connection.has_stream(stream_id) => {
                 new_effects.extend(
                     self.connection
                         .receive_stop_sending(stream_id, error_code, now),
                 );
             }
-            ProtocolEvent::TransportStreamDataAcknowledged { stream_id } => {
+            ProtocolEvent::QuicStreamDataAcknowledged { stream_id }
+                if self.connection.has_stream(stream_id) =>
+            {
                 new_effects.extend(self.connection.handle_stream_data_acknowledged(stream_id));
             }
-            ProtocolEvent::TransportStreamDataReceived {
+            ProtocolEvent::QuicStreamDataReceived {
                 stream_id,
                 data,
-                end_stream,
+                stream_ended,
             } if self.connection.has_stream(stream_id) => {
-                new_effects.extend(
-                    self.connection
-                        .receive_stream_data(stream_id, data, end_stream, now),
-                );
+                new_effects.extend(self.connection.receive_stream_data(
+                    stream_id,
+                    data,
+                    stream_ended,
+                    now,
+                ));
             }
-            ProtocolEvent::TransportDatagramReceived { .. }
-            | ProtocolEvent::TransportResetStreamReceived { .. }
-            | ProtocolEvent::TransportStopSendingReceived { .. }
-            | ProtocolEvent::TransportStreamDataReceived { .. }
-            | ProtocolEvent::TransportStreamOpened { .. } => {
-                let (events, effects) = self.h3.handle_transport_event(&event, &self.connection);
+            ProtocolEvent::QuicStreamDataSent { stream_id } => {
+                new_effects.extend(self.connection.handle_stream_data_sent(stream_id));
+            }
+            ProtocolEvent::QuicDatagramReceived { .. }
+            | ProtocolEvent::QuicResetStreamReceived { .. }
+            | ProtocolEvent::QuicStopSendingReceived { .. }
+            | ProtocolEvent::QuicStreamBlocked { .. }
+            | ProtocolEvent::QuicStreamCreated { .. }
+            | ProtocolEvent::QuicStreamDataAcknowledged { .. }
+            | ProtocolEvent::QuicStreamDataReceived { .. }
+            | ProtocolEvent::QuicStreamReceived { .. } => {
+                let (events, effects) = self.h3.handle_quic_event(&event);
 
                 for event in events {
                     new_effects.extend(self.handle_event(event, now));
@@ -335,9 +296,6 @@ impl WebTransportEngine {
                     "wt_connection close",
                 ));
             }
-            ProtocolEvent::UserCloseConnectionGracefully { request_id } => {
-                new_effects.extend(self.connection.close_gracefully(request_id));
-            }
             ProtocolEvent::UserCloseSession {
                 request_id,
                 session_id,
@@ -372,38 +330,6 @@ impl WebTransportEngine {
                             authority,
                             created_at: now,
                             headers,
-                            optimistic: false,
-                            path,
-                            wt_available_protocols,
-                        },
-                    ));
-                }
-            }
-            ProtocolEvent::UserCreateSessionOptimistic {
-                request_id,
-                authority,
-                path,
-                headers,
-                wt_available_protocols,
-            } => {
-                if self.connection.is_client() && self.connection.is_pre_connected() {
-                    self.pending_user_events.push_back(
-                        ProtocolEvent::UserCreateSessionOptimistic {
-                            request_id,
-                            authority,
-                            path,
-                            headers,
-                            wt_available_protocols,
-                        },
-                    );
-                } else {
-                    new_effects.extend(self.connection.create_session(
-                        request_id,
-                        SessionRequest {
-                            authority,
-                            created_at: now,
-                            headers,
-                            optimistic: true,
                             path,
                             wt_available_protocols,
                         },
@@ -430,22 +356,13 @@ impl WebTransportEngine {
                     ));
                 }
             }
-            ProtocolEvent::UserDiagnoseConnection { request_id } => {
-                new_effects.extend(self.connection.diagnose(request_id));
+            ProtocolEvent::UserDrainConnection { request_id } => {
+                new_effects.extend(self.connection.drain(request_id, now));
             }
-            ProtocolEvent::UserDiagnoseSession {
-                request_id,
-                session_id,
-            } => {
-                new_effects.extend(self.connection.diagnose_session(session_id, request_id));
+            ProtocolEvent::UserGetConnectionDiagnostics { request_id } => {
+                new_effects.extend(self.connection.get_diagnostics(request_id));
             }
-            ProtocolEvent::UserDiagnoseStream {
-                request_id,
-                stream_id,
-            } => {
-                new_effects.extend(self.connection.diagnose_stream(stream_id, request_id));
-            }
-            ProtocolEvent::UserExportKeyingMaterial {
+            ProtocolEvent::UserGetKeyingMaterial {
                 request_id,
                 session_id,
                 label,
@@ -454,14 +371,41 @@ impl WebTransportEngine {
             } => {
                 new_effects.extend(
                     self.connection
-                        .export_keying_material(session_id, request_id, &label, &context, length),
+                        .get_keying_material(session_id, request_id, &label, &context, length),
+                );
+            }
+            ProtocolEvent::UserGetMaxDatagramSize {
+                request_id,
+                session_id,
+            } => {
+                new_effects.extend(
+                    self.connection
+                        .get_max_datagram_size(session_id, request_id),
+                );
+            }
+            ProtocolEvent::UserGetSessionDiagnostics {
+                request_id,
+                session_id,
+            } => {
+                new_effects.extend(
+                    self.connection
+                        .get_session_diagnostics(session_id, request_id),
+                );
+            }
+            ProtocolEvent::UserGetStreamDiagnostics {
+                request_id,
+                stream_id,
+            } => {
+                new_effects.extend(
+                    self.connection
+                        .get_stream_diagnostics(stream_id, request_id),
                 );
             }
             ProtocolEvent::UserReadDatagram {
                 request_id,
                 session_id,
             } => {
-                new_effects.extend(self.connection.read_datagram(session_id, request_id));
+                new_effects.extend(self.connection.read_datagram(session_id, request_id, now));
             }
             ProtocolEvent::UserReadStream {
                 request_id,
@@ -501,7 +445,7 @@ impl WebTransportEngine {
             } => {
                 new_effects.extend(self.connection.send_datagram(session_id, request_id, data));
             }
-            ProtocolEvent::UserStopSending {
+            ProtocolEvent::UserStopStream {
                 request_id,
                 stream_id,
                 error_code,
@@ -528,28 +472,62 @@ impl WebTransportEngine {
 
         for effect in new_effects {
             match effect {
+                Effect::CloseH3RequestStream { stream_id } => {
+                    effects.extend(H3::close_request_stream(stream_id));
+                }
+                Effect::CreateH3RequestStream { request_id } => {
+                    effects.extend(H3::create_request_stream(request_id));
+                }
+                Effect::CreateH3WebTransportStream {
+                    request_id,
+                    session_id,
+                    is_unidirectional,
+                } => effects.extend(H3::create_webtransport_stream(
+                    session_id,
+                    request_id,
+                    is_unidirectional,
+                )),
+                Effect::GetH3MaxDatagramSize {
+                    request_id,
+                    session_id,
+                } => {
+                    effects.extend(H3::get_max_datagram_size(session_id, request_id));
+                }
+                Effect::ReceiveH3Capsule { stream_id } => {
+                    effects.extend(self.h3.receive_capsule(stream_id));
+                }
+                Effect::ResetH3RequestStream {
+                    stream_id,
+                    error_code,
+                } => effects.extend(self.h3.reset_request_stream(stream_id, error_code)),
                 Effect::SendH3Capsule {
                     stream_id,
                     capsule_type,
                     capsule_value,
                     end_stream,
-                } => effects.extend(H3::encode_capsule(
+                } => effects.extend(H3::send_capsule(
                     stream_id,
                     capsule_type,
                     capsule_value,
                     end_stream,
                 )),
-                Effect::SendH3Datagram { session_id, data } => {
-                    effects.extend(H3::encode_datagram(session_id, data));
+                Effect::SendH3Datagram {
+                    request_id,
+                    session_id,
+                    data,
+                } => {
+                    effects.extend(H3::send_datagram(session_id, request_id, data));
                 }
-                Effect::SendH3Goaway { identifier } => {
-                    effects.extend(self.h3.encode_goaway(identifier));
-                }
+                Effect::SendH3Goaway => effects.extend(self.h3.send_goaway()),
                 Effect::SendH3Headers {
                     stream_id,
                     headers,
                     end_stream,
-                } => effects.extend(self.h3.encode_headers(stream_id, &headers, end_stream)),
+                } => effects.extend(self.h3.send_headers(stream_id, &headers, end_stream)),
+                Effect::StopH3RequestStream {
+                    stream_id,
+                    error_code,
+                } => effects.extend(self.h3.stop_request_stream(stream_id, error_code)),
                 effect => effects.push(effect),
             }
         }
@@ -573,13 +551,12 @@ impl WebTransportEngine {
         while let Some(event) = self.pending_user_events.pop_front() {
             let request_id = match event {
                 ProtocolEvent::UserCreateSession { request_id, .. }
-                | ProtocolEvent::UserCreateSessionOptimistic { request_id, .. }
                 | ProtocolEvent::UserCreateStream { request_id, .. } => Some(request_id),
                 _ => None,
             };
 
             if let Some(request_id) = request_id {
-                effects.push(Effect::NotifyRequestFailed {
+                effects.push(Effect::FailUserRequest {
                     request_id,
                     source: ErrorSource::Connection,
                     error_code,

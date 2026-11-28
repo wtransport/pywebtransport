@@ -104,6 +104,7 @@ class BasicEndpointsTest:
         """Establish a new WebTransport session context for testing."""
         async with WebTransportClient(config=self._config) as client:
             async with await client.connect(url=url) as session:
+                await session.wait_ready()
                 yield session
 
     async def _execute_test_with_retry(

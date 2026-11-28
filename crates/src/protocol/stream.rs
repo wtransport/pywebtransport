@@ -34,7 +34,7 @@ pub(super) struct Stream {
     is_peer_initiated: bool,
     max_write_buffer_size: u64,
     pending_read_requests: VecDeque<(RequestId, u64)>,
-    pending_write_request: Option<RequestId>,
+    pending_write_request_id: Option<RequestId>,
     receive_error_code: Option<ErrorCode>,
     receive_state: Option<StreamReceiveState>,
     send_error_code: Option<ErrorCode>,
@@ -60,7 +60,7 @@ impl Stream {
             is_peer_initiated,
             max_write_buffer_size: parameters.max_write_buffer_size,
             pending_read_requests: VecDeque::new(),
-            pending_write_request: None,
+            pending_write_request_id: None,
             receive_error_code: None,
             receive_state: (direction != StreamDirection::SendOnly)
                 .then_some(StreamReceiveState::Receive),
@@ -75,14 +75,77 @@ impl Stream {
 
     pub(super) fn abort(&mut self, error_code: ErrorCode) -> Vec<Effect> {
         debug!("wt_stream abort stream_id={} err={error_code}", self.id);
-        let mut effects = self.send_reset(Some(error_code), error_code);
-        effects.extend(self.send_stop(Some(error_code), error_code));
+        let mut effects = self.send_reset(error_code);
+        effects.extend(self.send_stop(error_code));
 
         effects
     }
 
-    pub(super) fn complete_write(&mut self, available_credit: u64) -> (Vec<Effect>, u64) {
-        let Some(request_id) = self.pending_write_request.take() else {
+    pub(super) fn flush_writes(&mut self, available_credit: u64) -> (Vec<Effect>, u64) {
+        if self.pending_write_request_id.is_some()
+            || self.send_state != Some(StreamSendState::Ready)
+        {
+            return (Vec::new(), 0);
+        }
+
+        let Some((mut data, request_id, write_end_stream)) = self.write_buffer.pop_front() else {
+            return (Vec::new(), 0);
+        };
+
+        let data_length = data.len() as u64;
+
+        if data_length > 0 && available_credit == 0 {
+            self.write_buffer
+                .push_front((data, request_id, write_end_stream));
+            return (Vec::new(), 0);
+        }
+
+        let is_request_complete = data_length <= available_credit;
+
+        if !is_request_complete {
+            let available_credit = usize::try_from(available_credit).unwrap_or(usize::MAX);
+            let remaining_data = data.split_off(available_credit);
+            self.write_buffer
+                .push_front((remaining_data, request_id, write_end_stream));
+        }
+
+        let sent = data.len() as u64;
+        let end_stream = is_request_complete && write_end_stream;
+
+        self.write_buffer_size -= sent;
+        self.pending_write_request_id = Some(request_id);
+
+        if end_stream {
+            self.send_state = Some(StreamSendState::DataSent);
+        }
+
+        (
+            vec![Effect::SendQuicStreamData {
+                stream_id: self.id,
+                data,
+                end_stream,
+            }],
+            sent,
+        )
+    }
+
+    pub(super) fn get_diagnostics(&self, request_id: RequestId) -> Vec<Effect> {
+        let diagnostics = self.diagnostics_snapshot();
+
+        vec![Effect::CompleteUserRequest {
+            request_id,
+            result: RequestResult::StreamDiagnostics(Box::new(diagnostics)),
+        }]
+    }
+
+    pub(super) fn handle_data_acknowledged(&mut self) {
+        if self.send_state == Some(StreamSendState::DataSent) {
+            self.send_state = Some(StreamSendState::DataReceived);
+        }
+    }
+
+    pub(super) fn handle_data_sent(&mut self, available_credit: u64) -> (Vec<Effect>, u64) {
+        let Some(request_id) = self.pending_write_request_id.take() else {
             return (Vec::new(), 0);
         };
 
@@ -94,7 +157,7 @@ impl Stream {
             .is_none_or(|&(_, write_request_id, _)| write_request_id != request_id);
 
         if is_request_complete {
-            effects.push(Effect::NotifyRequestDone {
+            effects.push(Effect::CompleteUserRequest {
                 request_id,
                 result: RequestResult::None,
             });
@@ -106,85 +169,25 @@ impl Stream {
         (effects, sent)
     }
 
-    pub(super) fn diagnose(&self, request_id: RequestId) -> Vec<Effect> {
-        let diagnostics = self.diagnostics_snapshot();
-
-        vec![Effect::NotifyRequestDone {
-            request_id,
-            result: RequestResult::StreamDiagnostics(Box::new(diagnostics)),
-        }]
-    }
-
-    pub(super) fn flush_writes(&mut self, available_credit: u64) -> (Vec<Effect>, u64) {
-        if self.pending_write_request.is_some() || self.send_state != Some(StreamSendState::Ready) {
-            return (Vec::new(), 0);
-        }
-
-        let Some((mut data, request_id, end_stream)) = self.write_buffer.pop_front() else {
-            return (Vec::new(), 0);
-        };
-
-        let data_length = data.len() as u64;
-
-        if data_length > 0 && available_credit == 0 {
-            self.write_buffer.push_front((data, request_id, end_stream));
-            return (Vec::new(), 0);
-        }
-
-        let is_request_complete = data_length <= available_credit;
-
-        if !is_request_complete {
-            let available_credit = usize::try_from(available_credit).unwrap_or(usize::MAX);
-            let remaining_data = data.split_off(available_credit);
-            self.write_buffer
-                .push_front((remaining_data, request_id, end_stream));
-        }
-
-        let sent = data.len() as u64;
-        let is_finished = is_request_complete && end_stream;
-
-        self.write_buffer_size -= sent;
-        self.pending_write_request = Some(request_id);
-
-        if is_finished {
-            self.send_state = Some(StreamSendState::DataSent);
-        }
-
-        (
-            vec![Effect::SendQuicData {
-                stream_id: self.id,
-                data,
-                end_stream: is_finished,
-            }],
-            sent,
-        )
-    }
-
-    pub(super) fn handle_data_acknowledged(&mut self) {
-        if self.send_state == Some(StreamSendState::DataSent) {
-            self.send_state = Some(StreamSendState::DataReceived);
-        }
-    }
-
     pub(super) fn is_blocked(&self) -> bool {
-        self.pending_write_request.is_none() && !self.write_buffer.is_empty()
+        self.pending_write_request_id.is_none() && !self.write_buffer.is_empty()
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        let is_receive_terminated = self.receive_state.is_none_or(|receive_state| {
+        let is_receive_terminal = self.receive_state.is_none_or(|receive_state| {
             matches!(
                 receive_state,
                 StreamReceiveState::DataRead | StreamReceiveState::ResetRead
             )
         });
-        let is_send_terminated = self.send_state.is_none_or(|send_state| {
+        let is_send_terminal = self.send_state.is_none_or(|send_state| {
             matches!(
                 send_state,
                 StreamSendState::DataReceived | StreamSendState::ResetSent
             )
         });
 
-        is_receive_terminated && is_send_terminated
+        is_receive_terminal && is_send_terminal
     }
 
     pub(super) fn read(&mut self, request_id: RequestId, max_size: u64) -> Vec<Effect> {
@@ -193,7 +196,7 @@ impl Stream {
                 "wt_stream validate invalid actual={:?} stream_id={}",
                 self.direction, self.id
             );
-            return vec![Effect::NotifyRequestFailed {
+            return vec![Effect::FailUserRequest {
                 request_id,
                 source: ErrorSource::Stream,
                 error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -206,7 +209,7 @@ impl Stream {
                 self.pending_read_requests.push_back((request_id, max_size));
 
                 if self.pending_read_requests.len() == 1 {
-                    return vec![Effect::ReceiveQuicData {
+                    return vec![Effect::ReceiveQuicStreamData {
                         stream_id: self.id,
                         max_size,
                     }];
@@ -221,9 +224,9 @@ impl Stream {
                     self.receive_state = Some(StreamReceiveState::DataRead);
                 }
 
-                vec![Effect::NotifyRequestDone {
+                vec![Effect::CompleteUserRequest {
                     request_id,
-                    result: RequestResult::ReadData(Bytes::new()),
+                    result: RequestResult::StreamData(Bytes::new()),
                 }]
             }
             StreamReceiveState::ResetRead => {
@@ -231,7 +234,7 @@ impl Stream {
                     "wt_stream validate failed actual={receive_state:?} stream_id={}",
                     self.id
                 );
-                vec![Effect::NotifyRequestFailed {
+                vec![Effect::FailUserRequest {
                     request_id,
                     source: ErrorSource::Stream,
                     error_code: self.receive_error_code,
@@ -241,7 +244,7 @@ impl Stream {
         }
     }
 
-    pub(super) fn receive_data(&mut self, data: Bytes, end_stream: bool) -> Vec<Effect> {
+    pub(super) fn receive_data(&mut self, data: Bytes, stream_ended: bool) -> Vec<Effect> {
         if self.receive_state != Some(StreamReceiveState::Receive) {
             return Vec::new();
         }
@@ -251,30 +254,30 @@ impl Stream {
         if let Some((request_id, _)) = self.pending_read_requests.pop_front() {
             let is_data_delivered = !data.is_empty();
 
-            effects.push(Effect::NotifyRequestDone {
+            effects.push(Effect::CompleteUserRequest {
                 request_id,
-                result: RequestResult::ReadData(data),
+                result: RequestResult::StreamData(data),
             });
 
-            if end_stream && !is_data_delivered {
+            if stream_ended && !is_data_delivered {
                 self.receive_state = Some(StreamReceiveState::DataRead);
             }
         }
 
-        if end_stream {
+        if stream_ended {
             if self.receive_state == Some(StreamReceiveState::Receive) {
                 self.receive_state = Some(StreamReceiveState::DataReceived);
             }
 
             while let Some((request_id, _)) = self.pending_read_requests.pop_front() {
                 self.receive_state = Some(StreamReceiveState::DataRead);
-                effects.push(Effect::NotifyRequestDone {
+                effects.push(Effect::CompleteUserRequest {
                     request_id,
-                    result: RequestResult::ReadData(Bytes::new()),
+                    result: RequestResult::StreamData(Bytes::new()),
                 });
             }
         } else if let Some(&(_, max_size)) = self.pending_read_requests.front() {
-            effects.push(Effect::ReceiveQuicData {
+            effects.push(Effect::ReceiveQuicStreamData {
                 stream_id: self.id,
                 max_size,
             });
@@ -292,8 +295,7 @@ impl Stream {
         }
 
         debug!("wt_stream abort stream_id={} err={error_code}", self.id);
-        let application_error_code =
-            utils::http_code_to_webtransport_code(error_code).map(u64::from);
+        let application_error_code = utils::application_error_code(error_code).map(u64::from);
         self.receive_error_code = application_error_code;
         self.receive_state = Some(StreamReceiveState::ResetRead);
 
@@ -307,7 +309,7 @@ impl Stream {
         }];
 
         while let Some((request_id, _)) = self.pending_read_requests.pop_front() {
-            effects.push(Effect::NotifyRequestFailed {
+            effects.push(Effect::FailUserRequest {
                 request_id,
                 source: ErrorSource::Stream,
                 error_code: application_error_code,
@@ -327,8 +329,7 @@ impl Stream {
         }
 
         debug!("wt_stream abort stream_id={} err={error_code}", self.id);
-        let application_error_code =
-            utils::http_code_to_webtransport_code(error_code).map(u64::from);
+        let application_error_code = utils::application_error_code(error_code).map(u64::from);
 
         let mut effects = vec![Effect::EmitStreamEvent {
             stream_id: self.id,
@@ -338,7 +339,7 @@ impl Stream {
             is_peer_initiated: None,
             error_code: application_error_code,
         }];
-        effects.extend(self.send_reset(application_error_code, error_code));
+        effects.extend(self.send_reset(error_code));
 
         effects
     }
@@ -349,7 +350,7 @@ impl Stream {
                 "wt_stream validate invalid actual={:?} stream_id={}",
                 self.direction, self.id
             );
-            return vec![Effect::NotifyRequestFailed {
+            return vec![Effect::FailUserRequest {
                 request_id,
                 source: ErrorSource::Stream,
                 error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -367,14 +368,14 @@ impl Stream {
                 "wt_stream abort request_id={request_id} stream_id={} err={error_code}",
                 self.id
             );
-            let http_error_code = u32::try_from(error_code)
-                .map(utils::webtransport_code_to_http_code)
+            let h3_error_code = u32::try_from(error_code)
+                .map(utils::h3_error_code)
                 .unwrap_or(ERR_WT_APPLICATION_ERROR_FIRST);
 
-            effects.extend(self.send_reset(Some(error_code), http_error_code));
+            effects.extend(self.send_reset(h3_error_code));
         }
 
-        effects.push(Effect::NotifyRequestDone {
+        effects.push(Effect::CompleteUserRequest {
             request_id,
             result: RequestResult::None,
         });
@@ -388,7 +389,7 @@ impl Stream {
                 "wt_stream validate invalid actual={:?} stream_id={}",
                 self.direction, self.id
             );
-            return vec![Effect::NotifyRequestFailed {
+            return vec![Effect::FailUserRequest {
                 request_id,
                 source: ErrorSource::Stream,
                 error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -406,14 +407,14 @@ impl Stream {
                 "wt_stream abort request_id={request_id} stream_id={} err={error_code}",
                 self.id
             );
-            let http_error_code = u32::try_from(error_code)
-                .map(utils::webtransport_code_to_http_code)
+            let h3_error_code = u32::try_from(error_code)
+                .map(utils::h3_error_code)
                 .unwrap_or(ERR_WT_APPLICATION_ERROR_FIRST);
 
-            effects.extend(self.send_stop(Some(error_code), http_error_code));
+            effects.extend(self.send_stop(h3_error_code));
         }
 
-        effects.push(Effect::NotifyRequestDone {
+        effects.push(Effect::CompleteUserRequest {
             request_id,
             result: RequestResult::None,
         });
@@ -434,7 +435,7 @@ impl Stream {
                 self.direction, self.id
             );
             return (
-                vec![Effect::NotifyRequestFailed {
+                vec![Effect::FailUserRequest {
                     request_id,
                     source: ErrorSource::Stream,
                     error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -444,15 +445,15 @@ impl Stream {
             );
         };
 
-        let is_finish_pending = self
+        let is_end_stream_pending = self
             .write_buffer
             .back()
-            .is_some_and(|&(_, _, end_stream)| end_stream);
+            .is_some_and(|&(_, _, write_end_stream)| write_end_stream);
 
-        if send_state != StreamSendState::Ready || is_finish_pending {
+        if send_state != StreamSendState::Ready || is_end_stream_pending {
             if data.is_empty() && end_stream {
                 return (
-                    vec![Effect::NotifyRequestDone {
+                    vec![Effect::CompleteUserRequest {
                         request_id,
                         result: RequestResult::None,
                     }],
@@ -465,7 +466,7 @@ impl Stream {
                 self.id
             );
             return (
-                vec![Effect::NotifyRequestFailed {
+                vec![Effect::FailUserRequest {
                     request_id,
                     source: ErrorSource::Stream,
                     error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -485,7 +486,7 @@ impl Stream {
                 self.id
             );
             return (
-                vec![Effect::NotifyRequestFailed {
+                vec![Effect::FailUserRequest {
                     request_id,
                     source: ErrorSource::Stream,
                     error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
@@ -515,11 +516,7 @@ impl Stream {
         }
     }
 
-    fn send_reset(
-        &mut self,
-        error_code: Option<ErrorCode>,
-        http_error_code: ErrorCode,
-    ) -> Vec<Effect> {
+    fn send_reset(&mut self, error_code: ErrorCode) -> Vec<Effect> {
         if matches!(
             self.send_state,
             None | Some(StreamSendState::DataReceived | StreamSendState::ResetSent)
@@ -527,34 +524,36 @@ impl Stream {
             return Vec::new();
         }
 
-        self.send_error_code = error_code;
+        let application_error_code = utils::application_error_code(error_code).map(u64::from);
+
+        self.send_error_code = application_error_code;
         self.send_state = Some(StreamSendState::ResetSent);
         self.write_buffer_size = 0;
 
         let mut effects = vec![Effect::ResetQuicStream {
             stream_id: self.id,
-            error_code: http_error_code,
+            error_code,
         }];
 
-        if let Some(request_id) = self.pending_write_request.take()
+        if let Some(request_id) = self.pending_write_request_id.take()
             && self
                 .write_buffer
                 .front()
                 .is_none_or(|&(_, write_request_id, _)| write_request_id != request_id)
         {
-            effects.push(Effect::NotifyRequestFailed {
+            effects.push(Effect::FailUserRequest {
                 request_id,
                 source: ErrorSource::Stream,
-                error_code,
+                error_code: application_error_code,
                 reason: "wt_stream abort".into(),
             });
         }
 
         while let Some((_, request_id, _)) = self.write_buffer.pop_front() {
-            effects.push(Effect::NotifyRequestFailed {
+            effects.push(Effect::FailUserRequest {
                 request_id,
                 source: ErrorSource::Stream,
-                error_code,
+                error_code: application_error_code,
                 reason: "wt_stream abort".into(),
             });
         }
@@ -562,32 +561,30 @@ impl Stream {
         effects
     }
 
-    fn send_stop(
-        &mut self,
-        error_code: Option<ErrorCode>,
-        http_error_code: ErrorCode,
-    ) -> Vec<Effect> {
+    fn send_stop(&mut self, error_code: ErrorCode) -> Vec<Effect> {
         let mut effects = Vec::new();
 
         match self.receive_state {
             Some(StreamReceiveState::Receive) => {
                 effects.push(Effect::StopQuicStream {
                     stream_id: self.id,
-                    error_code: http_error_code,
+                    error_code,
                 });
             }
             Some(StreamReceiveState::DataReceived) => {}
             _ => return effects,
         }
 
-        self.receive_error_code = error_code;
+        let application_error_code = utils::application_error_code(error_code).map(u64::from);
+
+        self.receive_error_code = application_error_code;
         self.receive_state = Some(StreamReceiveState::ResetRead);
 
         while let Some((request_id, _)) = self.pending_read_requests.pop_front() {
-            effects.push(Effect::NotifyRequestFailed {
+            effects.push(Effect::FailUserRequest {
                 request_id,
                 source: ErrorSource::Stream,
-                error_code,
+                error_code: application_error_code,
                 reason: "wt_stream abort".into(),
             });
         }

@@ -1,18 +1,20 @@
 """Unit tests for the pywebtransport.utils module."""
 
-from pywebtransport.utils import generate_self_signed_cert, init_tracing
+from pathlib import Path
+
+from pywebtransport.utils import generate_server_cert, init_tracing
 
 
-def test_generate_self_signed_cert() -> None:
+def test_generate_server_cert(tmp_path: Path) -> None:
+    ca_certs = tmp_path / "ca.pem"
+    certfile = tmp_path / "cert.pem"
+    keyfile = tmp_path / "key.pem"
 
-    ca_path, cert_path, key_path = generate_self_signed_cert(hostname="localhost")
+    generate_server_cert(host="localhost", ca_certs=str(ca_certs), certfile=str(certfile), keyfile=str(keyfile))
 
-    assert isinstance(ca_path, str)
-    assert isinstance(cert_path, str)
-    assert isinstance(key_path, str)
-    assert ca_path.endswith("_ca.crt")
-    assert cert_path.endswith(".crt")
-    assert key_path.endswith(".key")
+    assert ca_certs.is_file()
+    assert certfile.is_file()
+    assert keyfile.is_file()
 
 
 def test_init_tracing() -> None:
