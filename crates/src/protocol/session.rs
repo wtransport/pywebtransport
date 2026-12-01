@@ -960,10 +960,12 @@ impl Session {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Vec::new();
         };
+        let stream_effects = stream.handle_data_acknowledged();
 
-        stream.handle_data_acknowledged();
+        let mut effects = self.buffer_pending_stream_events(stream_id, stream_effects);
+        effects.extend(self.handle_stream_closed(stream_id));
 
-        self.handle_stream_closed(stream_id)
+        effects
     }
 
     pub(super) fn handle_stream_data_sent(&mut self, stream_id: StreamId) -> Vec<Effect> {
@@ -1702,6 +1704,7 @@ impl Session {
             return Vec::new();
         };
         let stream_effects = stream.receive_stop_sending(error_code);
+        self.blocked_stream_ids.remove(&stream_id);
 
         let mut effects = self.buffer_pending_stream_events(stream_id, stream_effects);
         effects.extend(self.handle_stream_closed(stream_id));
@@ -2063,6 +2066,7 @@ impl Session {
         };
 
         let mut effects = stream.reset(request_id, error_code);
+        self.blocked_stream_ids.remove(&stream_id);
         effects.extend(self.handle_stream_closed(stream_id));
 
         effects
@@ -2368,29 +2372,16 @@ impl Session {
     fn flush_blocked_writes(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
 
-        if self.flow_control_negotiated && self.data_sent >= self.peer_max_data {
-            return effects;
-        }
-
-        while let Some(stream_id) = self.queued_blocked_stream_ids.pop_front() {
+        while self.data_sent < self.peer_max_data
+            && let Some(stream_id) = self.queued_blocked_stream_ids.pop_front()
+        {
             self.blocked_stream_ids.remove(&stream_id);
-
-            let session_credit = if self.flow_control_negotiated {
-                self.peer_max_data.saturating_sub(self.data_sent)
-            } else {
-                u64::MAX
-            };
-
-            if session_credit == 0 {
-                self.queued_blocked_stream_ids.push_front(stream_id);
-                self.blocked_stream_ids.insert(stream_id);
-                break;
-            }
 
             let Some(stream) = self.streams.get_mut(&stream_id) else {
                 continue;
             };
 
+            let session_credit = self.peer_max_data - self.data_sent;
             let (stream_effects, sent) = stream.flush_writes(session_credit);
 
             effects.extend(stream_effects);
@@ -2410,7 +2401,6 @@ impl Session {
         }
 
         self.streams.remove(&stream_id);
-        self.blocked_stream_ids.remove(&stream_id);
 
         let mut effects = self.buffer_pending_stream_events(
             stream_id,

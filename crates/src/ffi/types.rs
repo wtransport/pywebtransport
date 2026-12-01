@@ -47,6 +47,7 @@ impl<'py> IntoPyObject<'py> for EventType {
             Self::SessionReady => "session_ready",
             Self::SessionRequestReceived => "session_request_received",
             Self::SessionStreamsBlocked => "session_streams_blocked",
+            Self::StreamAllDataCommitted => "stream_all_data_committed",
             Self::StreamClosed => "stream_closed",
             Self::StreamOpened => "stream_opened",
             Self::StreamResetReceived => "stream_reset_received",

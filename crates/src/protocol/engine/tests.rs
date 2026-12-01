@@ -1132,11 +1132,18 @@ fn test_handle_quic_stream_data_acknowledged_closes_stream(
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::EmitStreamEvent {
-            stream_id: 3,
-            event_type: EventType::StreamClosed,
-            ..
-        }]
+        [
+            Effect::EmitStreamEvent {
+                stream_id: 3,
+                event_type: EventType::StreamAllDataCommitted,
+                ..
+            },
+            Effect::EmitStreamEvent {
+                stream_id: 3,
+                event_type: EventType::StreamClosed,
+                ..
+            }
+        ]
     ));
 }
 

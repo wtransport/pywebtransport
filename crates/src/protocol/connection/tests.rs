@@ -116,6 +116,41 @@ fn fixture_server_connection() -> Connection {
 }
 
 #[rstest]
+#[case(false, true)]
+#[case(true, false)]
+fn test_accept_session_after_goaway_drains_session(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+    #[case] local_goaway_sent: bool,
+    #[case] peer_goaway_received: bool,
+) {
+    fixture_server_connection.state = ConnectionState::Connected;
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+    fixture_server_connection.local_goaway_sent = local_goaway_sent;
+    fixture_server_connection.peer_goaway_received = peer_goaway_received;
+
+    let effects = fixture_server_connection.accept_session(0, 100, vec![], None, 2.0);
+
+    assert!(fixture_server_connection.accepted_session_ids.contains(&0));
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            ..,
+            Effect::SendH3Capsule {
+                stream_id: 0,
+                capsule_type: WT_CAPSULE_TYPE_DRAIN_SESSION,
+                ..
+            },
+            Effect::EmitSessionEvent {
+                session_id: 0,
+                event_type: EventType::SessionDraining,
+                ..
+            }
+        ]
+    ));
+}
+
+#[rstest]
 fn test_accept_session_delegates(
     mut fixture_server_connection: Connection,
     fixture_headers: Headers,
@@ -577,6 +612,47 @@ fn test_client_receive_headers_accepts_session(
                 ..
             }
         ] if *emitted_response_headers == response_headers && *emitted_status_code == status_code
+    ));
+}
+
+#[rstest]
+#[case(false, true)]
+#[case(true, false)]
+fn test_client_receive_headers_after_goaway_drains_session(
+    mut fixture_client_connection: Connection,
+    #[case] local_goaway_sent: bool,
+    #[case] peer_goaway_received: bool,
+) {
+    fixture_client_connection.state = ConnectionState::Connected;
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
+    fixture_client_connection.handle_request_stream_created(0, 100, 1.0);
+    fixture_client_connection.local_goaway_sent = local_goaway_sent;
+    fixture_client_connection.peer_goaway_received = peer_goaway_received;
+    let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"200"))];
+
+    let effects = fixture_client_connection.receive_headers(0, response_headers, 2.0);
+
+    assert!(fixture_client_connection.accepted_session_ids.contains(&0));
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::ReceiveH3Capsule { stream_id: 0 },
+            Effect::EmitSessionEvent {
+                session_id: 0,
+                event_type: EventType::SessionReady,
+                ..
+            },
+            Effect::SendH3Capsule {
+                stream_id: 0,
+                capsule_type: WT_CAPSULE_TYPE_DRAIN_SESSION,
+                ..
+            },
+            Effect::EmitSessionEvent {
+                session_id: 0,
+                event_type: EventType::SessionDraining,
+                ..
+            }
+        ]
     ));
 }
 
@@ -1717,11 +1793,18 @@ fn test_handle_stream_data_acknowledged_removes_closed_stream(
     assert!(!fixture_server_connection.has_stream(3));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::EmitStreamEvent {
-            stream_id: 3,
-            event_type: EventType::StreamClosed,
-            ..
-        }]
+        [
+            Effect::EmitStreamEvent {
+                stream_id: 3,
+                event_type: EventType::StreamAllDataCommitted,
+                ..
+            },
+            Effect::EmitStreamEvent {
+                stream_id: 3,
+                event_type: EventType::StreamClosed,
+                ..
+            }
+        ]
     ));
 }
 

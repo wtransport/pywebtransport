@@ -138,10 +138,21 @@ impl Stream {
         }]
     }
 
-    pub(super) fn handle_data_acknowledged(&mut self) {
-        if self.send_state == Some(StreamSendState::DataSent) {
-            self.send_state = Some(StreamSendState::DataReceived);
+    pub(super) fn handle_data_acknowledged(&mut self) -> Vec<Effect> {
+        if self.send_state != Some(StreamSendState::DataSent) {
+            return Vec::new();
         }
+
+        self.send_state = Some(StreamSendState::DataReceived);
+
+        vec![Effect::EmitStreamEvent {
+            stream_id: self.id,
+            event_type: EventType::StreamAllDataCommitted,
+            session_id: None,
+            direction: None,
+            is_peer_initiated: None,
+            error_code: None,
+        }]
     }
 
     pub(super) fn handle_data_sent(&mut self, available_credit: u64) -> (Vec<Effect>, u64) {

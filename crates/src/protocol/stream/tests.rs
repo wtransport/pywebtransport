@@ -196,8 +196,9 @@ fn test_get_diagnostics_snapshot_generation_success(mut fixture_stream: Stream) 
 fn test_handle_data_acknowledged_before_end_stream_no_op_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"data"), false, 100);
 
-    fixture_stream.handle_data_acknowledged();
+    let effects = fixture_stream.handle_data_acknowledged();
 
+    assert!(effects.is_empty());
     assert_eq!(fixture_stream.send_state, Some(StreamSendState::Ready));
 }
 
@@ -205,8 +206,19 @@ fn test_handle_data_acknowledged_before_end_stream_no_op_success(mut fixture_str
 fn test_handle_data_acknowledged_completes_sending_part_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"data"), true, 100);
 
-    fixture_stream.handle_data_acknowledged();
+    let effects = fixture_stream.handle_data_acknowledged();
 
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::EmitStreamEvent {
+            stream_id: 0,
+            event_type: EventType::StreamAllDataCommitted,
+            session_id: None,
+            direction: None,
+            is_peer_initiated: None,
+            error_code: None,
+        }]
+    ));
     assert_eq!(
         fixture_stream.send_state,
         Some(StreamSendState::DataReceived)

@@ -133,7 +133,7 @@ impl Connection {
         now: f64,
     ) -> Vec<Effect> {
         if let Some(session) = self.sessions.get_mut(&session_id) {
-            let effects = session.accept(
+            let mut effects = session.accept(
                 request_id,
                 headers,
                 wt_protocol,
@@ -142,6 +142,9 @@ impl Connection {
             );
             if session.is_accepted() {
                 self.accepted_session_ids.insert(session_id);
+                if self.local_goaway_sent || self.peer_goaway_received {
+                    effects.extend(session.drain());
+                }
             }
             return effects;
         }
@@ -1113,6 +1116,9 @@ impl Connection {
 
                 if session.is_accepted() {
                     self.accepted_session_ids.insert(stream_id);
+                    if self.local_goaway_sent || self.peer_goaway_received {
+                        effects.extend(session.drain());
+                    }
                 }
                 self.handle_session_closed(stream_id);
             }

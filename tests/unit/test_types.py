@@ -42,6 +42,7 @@ class TestEnumerations:
             (EventType.SESSION_READY, "session_ready"),
             (EventType.SESSION_REQUEST_RECEIVED, "session_request_received"),
             (EventType.SESSION_STREAMS_BLOCKED, "session_streams_blocked"),
+            (EventType.STREAM_ALL_DATA_COMMITTED, "stream_all_data_committed"),
             (EventType.STREAM_CLOSED, "stream_closed"),
             (EventType.STREAM_OPENED, "stream_opened"),
             (EventType.STREAM_RESET_RECEIVED, "stream_reset_received"),

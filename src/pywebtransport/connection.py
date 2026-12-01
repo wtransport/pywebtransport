@@ -322,6 +322,7 @@ class WebTransportConnection:
             elif event_type == EventType.STREAM_OPENED:
                 self._handle_stream_event(event_type=event_type, data=data)
             elif event_type in (
+                EventType.STREAM_ALL_DATA_COMMITTED,
                 EventType.STREAM_CLOSED,
                 EventType.STREAM_RESET_RECEIVED,
                 EventType.STREAM_STOP_SENDING_RECEIVED,

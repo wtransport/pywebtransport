@@ -10,7 +10,7 @@ pub(crate) mod transport;
 
 mod ffi;
 
-#[pymodule]
-fn _pywebtransport(_py: Python, module: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_pywebtransport")]
+fn pywebtransport(_py: Python, module: &Bound<'_, PyModule>) -> PyResult<()> {
     ffi::register(module)
 }

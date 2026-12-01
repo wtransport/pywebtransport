@@ -56,6 +56,7 @@ class EventType(StrEnum):
     SESSION_READY = "session_ready"
     SESSION_REQUEST_RECEIVED = "session_request_received"
     SESSION_STREAMS_BLOCKED = "session_streams_blocked"
+    STREAM_ALL_DATA_COMMITTED = "stream_all_data_committed"
     STREAM_CLOSED = "stream_closed"
     STREAM_OPENED = "stream_opened"
     STREAM_RESET_RECEIVED = "stream_reset_received"

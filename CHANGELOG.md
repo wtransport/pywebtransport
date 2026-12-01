@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _(No planned changes for the next release yet.)_
 
+## [0.23.1] - 2026-12-01
+
+This release adds the stream event reporting that all data sent on a stream has been acknowledged, drains sessions established after `GOAWAY`, and limits `WT_DATA_BLOCKED` to sessions with a stream waiting for credit. It additionally raises the Rust version required to build from source to 1.100.1.
+
+### Added
+
+- **All Data Committed Event**: Introduced `EventType.STREAM_ALL_DATA_COMMITTED`, emitted on the stream once the peer has acknowledged all data and the FIN sent on its send side (Overview-14, Sec. 4.3).
+
+### Changed
+
+- **Rust Toolchain**: Raised the minimum Rust version for source builds (`rust-version`) to 1.100.1, matching the pinned toolchain.
+
+### Fixed
+
+- **Session Draining**: Drained server sessions accepted, and client sessions receiving a 2xx response, after `GOAWAY` has been sent or received, which previously never entered draining or reported `SESSION_DRAINING` (Draft-17, Sec. 4.7).
+- **WT_DATA_BLOCKED Signaling**: Sent `WT_DATA_BLOCKED` only while a stream is waiting for session credit, no longer for streams reset by the application or by a received `STOP_SENDING`, or already closed (Draft-17, Sec. 5.6.5).
+
 ## [0.23.0] - 2026-11-28
 
 This release unifies session establishment on a single path answered at CONNECT stream creation, exposes the CONNECT response to the application, and completes CONNECT stream termination, capsule processing, and request target validation. It additionally moves UDP I/O to `quinn-udp` with path MTU discovery, adds server certificate hash verification, and replaces `generate_self_signed_cert()` with `generate_server_cert()`.
@@ -1256,7 +1273,8 @@ This is a major release focused on enhancing runtime safety and modernizing the 
 - cryptography (>=45.0.4,<46.0.0) for SSL/TLS operations
 - typing-extensions (>=4.14.0,<5.0.0) for Python <3.10 support
 
-[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.23.1...HEAD
+[0.23.1]: https://github.com/wtransport/pywebtransport/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/wtransport/pywebtransport/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/wtransport/pywebtransport/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/wtransport/pywebtransport/compare/v0.21.1...v0.22.0

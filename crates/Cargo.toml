@@ -1,9 +1,9 @@
 [package]
 name = "pywebtransport-engine"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.97.1"
+rust-version = "1.100.1"
 publish = false
 build = "build.rs"
 
@@ -75,6 +75,7 @@ variant_size_differences = "warn"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+assert_is_empty = "allow"
 default_trait_access = "allow"
 implicit_hasher = "allow"
 inline_always = "allow"
@@ -120,7 +121,6 @@ print_stderr = "warn"
 print_stdout = "warn"
 rc_buffer = "warn"
 rc_mutex = "warn"
-rest_pat_in_fully_bound_structs = "warn"
 str_to_string = "warn"
 string_add = "warn"
 string_slice = "warn"
@@ -128,6 +128,7 @@ tests_outside_test_module = "warn"
 todo = "warn"
 try_err = "warn"
 unimplemented = "warn"
+unnecessary_rest_pattern = "warn"
 unnecessary_safety_comment = "warn"
 unnecessary_safety_doc = "warn"
 unnecessary_self_imports = "warn"

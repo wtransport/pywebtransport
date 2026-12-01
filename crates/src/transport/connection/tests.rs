@@ -823,7 +823,6 @@ fn test_process_effects_get_quic_max_datagram_size_header_exceeded_fails() {
             source: ErrorSource::Datagram,
             error_code: None,
             reason,
-            ..
         }] if reason == "quic_datagram resolve exceeded"
     ));
 }
@@ -850,7 +849,6 @@ fn test_process_effects_get_quic_max_datagram_size_unsupported_fails() {
             source: ErrorSource::Datagram,
             error_code: None,
             reason,
-            ..
         }] if reason == "quic_datagram resolve failed"
     ));
 }
@@ -1137,7 +1135,6 @@ fn test_process_effects_send_quic_datagram_buffer_full_fails() {
                 source: ErrorSource::Datagram,
                 error_code: None,
                 reason,
-                ..
             }
         ] if reason == "quic_datagram send exhausted"
     ));
@@ -1192,7 +1189,6 @@ fn test_process_effects_send_quic_datagram_oversized_fails() {
             source: ErrorSource::Datagram,
             error_code: None,
             reason,
-            ..
         }] if reason == "quic_datagram send exceeded"
     ));
 }
@@ -1217,7 +1213,6 @@ fn test_process_effects_send_quic_datagram_unconnected_fails() {
             source: ErrorSource::Datagram,
             error_code: None,
             reason,
-            ..
         }] if reason == "quic_datagram send failed"
     ));
 }

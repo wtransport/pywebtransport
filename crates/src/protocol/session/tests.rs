@@ -583,6 +583,29 @@ fn test_accept_session_signals_streams_blocked(
 }
 
 #[rstest]
+fn test_accept_session_skips_data_blocked_after_stream_reset(mut fixture_server_session: Session) {
+    fixture_server_session.handle_stream_created(1, 500, false, 1.0);
+    fixture_server_session.data_sent = 4 * 1024 * 1024;
+    fixture_server_session.write_stream(1, 501, Bytes::from_static(b"blocked"), false);
+    fixture_server_session.reset_stream(1, 502, 0);
+
+    let effects = fixture_server_session.accept(503, vec![], None, None, 1.0);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::SendH3Headers { .. },
+            Effect::ReceiveH3Capsule { stream_id: 100 },
+            Effect::EmitSessionEvent {
+                event_type: EventType::SessionReady,
+                ..
+            },
+            Effect::CompleteUserRequest { .. }
+        ]
+    ));
+}
+
+#[rstest]
 fn test_accept_session_with_invalid_wt_protocol_failure(mut fixture_server_session: Session) {
     let effects =
         fixture_server_session.accept(500, vec![], Some("bad\nproto".to_owned()), None, 1.0);
@@ -1297,9 +1320,38 @@ fn test_flush_blocked_stream_requests_without_flow_control(mut fixture_client_se
 }
 
 #[rstest]
-fn test_flush_blocked_writes_credit_depleted_mid_loop_requeues_and_stops(
+fn test_flush_blocked_writes_credit_depleted_mid_loop_skips_reset_stream(
     mut fixture_server_session: Session,
 ) {
+    fixture_server_session.state = SessionState::Connected;
+    fixture_server_session.handle_stream_created(1, 500, false, 1.0);
+    fixture_server_session.handle_stream_created(5, 501, false, 1.0);
+    fixture_server_session.data_sent = 4 * 1024 * 1024;
+    fixture_server_session.write_stream(1, 502, Bytes::from(vec![0u8; 10]), false);
+    fixture_server_session.write_stream(5, 503, Bytes::from(vec![0u8; 10]), false);
+    fixture_server_session.reset_stream(5, 504, 0);
+
+    fixture_server_session.peer_max_data = (4 * 1024 * 1024) + 10;
+
+    let effects = fixture_server_session.flush_blocked_writes();
+
+    assert!(fixture_server_session.blocked_stream_ids.is_empty());
+    assert_eq!(
+        fixture_server_session.queued_blocked_stream_ids.front(),
+        Some(&5)
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SendQuicStreamData {
+            stream_id: 1,
+            end_stream: false,
+            ..
+        }]
+    ));
+}
+
+#[rstest]
+fn test_flush_blocked_writes_credit_depleted_mid_loop_stops(mut fixture_server_session: Session) {
     fixture_server_session.state = SessionState::Connected;
     fixture_server_session.handle_stream_created(1, 500, false, 1.0);
     fixture_server_session.handle_stream_created(5, 501, false, 1.0);
@@ -1315,6 +1367,10 @@ fn test_flush_blocked_writes_credit_depleted_mid_loop_requeues_and_stops(
 
     assert!(!fixture_server_session.blocked_stream_ids.contains(&1));
     assert!(fixture_server_session.blocked_stream_ids.contains(&5));
+    assert_eq!(
+        fixture_server_session.queued_blocked_stream_ids.front(),
+        Some(&5)
+    );
     assert!(matches!(
         effects.as_slice(),
         [
@@ -1379,22 +1435,6 @@ fn test_flush_blocked_writes_partial_flush_awaits_completion(mut fixture_server_
 }
 
 #[rstest]
-fn test_flush_blocked_writes_session_credit_exhausted_no_op(mut fixture_server_session: Session) {
-    fixture_server_session.state = SessionState::Connected;
-    fixture_server_session.peer_max_data = 100;
-    fixture_server_session.data_sent = 100;
-    fixture_server_session.blocked_stream_ids.insert(4);
-    fixture_server_session
-        .queued_blocked_stream_ids
-        .push_back(4);
-
-    let effects = fixture_server_session.flush_blocked_writes();
-
-    assert!(effects.is_empty());
-    assert!(fixture_server_session.blocked_stream_ids.contains(&4));
-}
-
-#[rstest]
 fn test_flush_blocked_writes_skips_removed_stream(mut fixture_server_session: Session) {
     fixture_server_session.state = SessionState::Connected;
     fixture_server_session
@@ -1409,26 +1449,19 @@ fn test_flush_blocked_writes_skips_removed_stream(mut fixture_server_session: Se
 }
 
 #[rstest]
-fn test_flush_blocked_writes_without_flow_control(mut fixture_server_session: Session) {
+fn test_flush_blocked_writes_skips_reset_stream(mut fixture_server_session: Session) {
     fixture_server_session.state = SessionState::Connected;
     fixture_server_session.handle_stream_created(1, 500, false, 1.0);
     fixture_server_session.data_sent = 4 * 1024 * 1024;
-    fixture_server_session.write_stream(1, 500, Bytes::from_static(b"pending"), false);
-    assert!(fixture_server_session.blocked_stream_ids.contains(&1));
-
-    fixture_server_session.flow_control_negotiated = false;
+    fixture_server_session.write_stream(1, 501, Bytes::from_static(b"pending"), false);
+    fixture_server_session.reset_stream(1, 502, 0);
+    fixture_server_session.peer_max_data = (4 * 1024 * 1024) + 1000;
 
     let effects = fixture_server_session.flush_blocked_writes();
 
-    assert!(fixture_server_session.blocked_stream_ids.is_empty());
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::SendQuicStreamData {
-            stream_id: 1,
-            data,
-            end_stream: false,
-        }] if data.as_ref() == b"pending"
-    ));
+    assert!(effects.is_empty());
+    assert!(fixture_server_session.has_stream(1));
+    assert!(fixture_server_session.queued_blocked_stream_ids.is_empty());
 }
 
 #[rstest]
@@ -1542,7 +1575,6 @@ fn test_get_max_datagram_size_wrong_state(
             source: ErrorSource::Session,
             error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
             reason,
-            ..
         }] if reason == "wt_session validate failed"
     ));
 }
@@ -1858,6 +1890,35 @@ fn test_handle_stream_created_unidirectional_success(mut fixture_server_session:
 }
 
 #[rstest]
+fn test_handle_stream_data_acknowledged_buffers_pending_stream_events(
+    mut fixture_server_session: Session,
+) {
+    fixture_server_session.receive_stream(4, 1.0);
+    fixture_server_session.write_stream(4, 500, Bytes::new(), true);
+    fixture_server_session.handle_stream_data_sent(4);
+
+    let effects = fixture_server_session.handle_stream_data_acknowledged(4);
+
+    assert!(effects.is_empty());
+    assert!(matches!(
+        fixture_server_session.pending_streams.front(),
+        Some((4, buffered_effects)) if matches!(
+            buffered_effects.as_slice(),
+            [
+                Effect::EmitStreamEvent {
+                    event_type: EventType::StreamOpened,
+                    ..
+                },
+                Effect::EmitStreamEvent {
+                    event_type: EventType::StreamAllDataCommitted,
+                    ..
+                }
+            ]
+        )
+    ));
+}
+
+#[rstest]
 fn test_handle_stream_data_acknowledged_closes_stream(mut fixture_server_session: Session) {
     fixture_server_session.state = SessionState::Connected;
     fixture_server_session.local_max_streams_bidi = 10;
@@ -1876,6 +1937,11 @@ fn test_handle_stream_data_acknowledged_closes_stream(mut fixture_server_session
     assert!(matches!(
         effects.as_slice(),
         [
+            Effect::EmitStreamEvent {
+                stream_id: 4,
+                event_type: EventType::StreamAllDataCommitted,
+                ..
+            },
             Effect::EmitStreamEvent {
                 stream_id: 4,
                 event_type: EventType::StreamClosed,
@@ -1898,8 +1964,15 @@ fn test_handle_stream_data_acknowledged_keeps_open_stream(mut fixture_server_ses
 
     let effects = fixture_server_session.handle_stream_data_acknowledged(1);
 
-    assert!(effects.is_empty());
     assert!(fixture_server_session.has_stream(1));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::EmitStreamEvent {
+            stream_id: 1,
+            event_type: EventType::StreamAllDataCommitted,
+            ..
+        }]
+    ));
 }
 
 #[rstest]
@@ -3714,6 +3787,20 @@ fn test_receive_stop_sending_buffers_pending_stream_events(mut fixture_server_se
 }
 
 #[rstest]
+fn test_receive_stop_sending_clears_blocked_stream(mut fixture_server_session: Session) {
+    fixture_server_session.state = SessionState::Connected;
+    fixture_server_session.handle_stream_created(1, 500, false, 1.0);
+    fixture_server_session.data_sent = 4 * 1024 * 1024;
+    fixture_server_session.write_stream(1, 501, Bytes::from_static(b"blocked"), false);
+    assert!(fixture_server_session.blocked_stream_ids.contains(&1));
+
+    fixture_server_session.receive_stop_sending(1, 0, 1.0);
+
+    assert!(fixture_server_session.has_stream(1));
+    assert!(fixture_server_session.blocked_stream_ids.is_empty());
+}
+
+#[rstest]
 fn test_receive_stop_sending_connect_stream_aborts_session(mut fixture_server_session: Session) {
     fixture_server_session.state = SessionState::Connected;
 
@@ -4659,6 +4746,20 @@ fn test_replenish_streams_credit_wrong_state_returns_none(mut fixture_server_ses
     let effect = fixture_server_session.replenish_streams_credit(false, true);
 
     assert!(effect.is_none());
+}
+
+#[rstest]
+fn test_reset_stream_clears_blocked_stream(mut fixture_server_session: Session) {
+    fixture_server_session.state = SessionState::Connected;
+    fixture_server_session.handle_stream_created(1, 500, false, 1.0);
+    fixture_server_session.data_sent = 4 * 1024 * 1024;
+    fixture_server_session.write_stream(1, 501, Bytes::from_static(b"blocked"), false);
+    assert!(fixture_server_session.blocked_stream_ids.contains(&1));
+
+    fixture_server_session.reset_stream(1, 502, 0);
+
+    assert!(fixture_server_session.has_stream(1));
+    assert!(fixture_server_session.blocked_stream_ids.is_empty());
 }
 
 #[rstest]

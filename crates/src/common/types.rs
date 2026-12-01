@@ -40,6 +40,7 @@ pub(crate) enum EventType {
     SessionReady,
     SessionRequestReceived,
     SessionStreamsBlocked,
+    StreamAllDataCommitted,
     StreamClosed,
     StreamOpened,
     StreamResetReceived,

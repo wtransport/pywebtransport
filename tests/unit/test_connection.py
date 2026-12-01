@@ -862,6 +862,22 @@ class TestWebTransportConnection:
         )
         session_handle.events.emit_nowait.assert_called_once_with(event_type=EventType.SESSION_READY, data=data)
 
+    def test_route_stream_event_all_data_committed(
+        self, connection: WebTransportConnection, mocker: MockerFixture
+    ) -> None:
+        stream_handle = mocker.create_autospec(spec=WebTransportStream, instance=True)
+        stream_handle.events = mocker.create_autospec(spec=EventEmitter, instance=True)
+        connection._stream_handles[10] = stream_handle
+        data: dict[str, Any] = {"stream_id": 10}
+
+        connection._handle_event(event_type=EventType.STREAM_ALL_DATA_COMMITTED, data=data)
+
+        assert data["stream"] is stream_handle
+        stream_handle.events.emit_nowait.assert_called_once_with(
+            event_type=EventType.STREAM_ALL_DATA_COMMITTED, data=data
+        )
+        stream_handle._handle_closed.assert_not_called()
+
     async def test_route_stream_event_closed(
         self, connection: WebTransportConnection, mock_controller: Any, mocker: MockerFixture
     ) -> None:
