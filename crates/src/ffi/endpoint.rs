@@ -68,30 +68,48 @@ impl PyEndpoint {
         })
     }
 
+    #[pyo3(signature = (*, command_id))]
+    fn cancel_create_connection_command(&self, command_id: u64) -> PyResult<()> {
+        self.command_tx
+            .send(RuntimeCommand::CancelCreateConnectionCommand { command_id })
+            .map_err(|e| PyRuntimeError::new_err(format!("rt_event send failed err={e}")))?;
+
+        Ok(())
+    }
+
     #[pyo3(signature = ())]
-    fn close(&self) {
+    fn close(&self, py: Python<'_>) {
         self.command_tx.send(RuntimeCommand::ShutdownReactor).ok();
 
-        if let Ok(mut reactor_thread) = self.reactor_thread.lock()
-            && let Some(handle) = reactor_thread.take()
-        {
-            handle.join().ok();
+        let reactor_thread = self
+            .reactor_thread
+            .lock()
+            .ok()
+            .and_then(|mut reactor_thread| reactor_thread.take());
+
+        if let Some(handle) = reactor_thread {
+            py.detach(|| handle.join()).ok();
         }
     }
 
-    #[pyo3(signature = (*, request_id, remote_address, server_name))]
-    fn connect(
+    #[pyo3(signature = (*, command_id, authority, remote_addresses, server_name))]
+    fn create_connection(
         &self,
-        request_id: u64,
-        remote_address: &Bound<'_, PyAny>,
+        command_id: u64,
+        authority: String,
+        remote_addresses: &Bound<'_, PyAny>,
         server_name: String,
     ) -> PyResult<()> {
-        let remote_address = types::extract_socket_address(remote_address)?;
+        let remote_addresses = remote_addresses
+            .try_iter()?
+            .map(|remote_address| types::extract_socket_address(&remote_address?))
+            .collect::<PyResult<Vec<_>>>()?;
 
         self.command_tx
             .send(RuntimeCommand::CreateConnection {
-                request_id,
-                remote_address,
+                authority,
+                command_id,
+                remote_addresses,
                 server_name,
             })
             .map_err(|e| PyRuntimeError::new_err(format!("rt_event send failed err={e}")))?;
@@ -99,11 +117,11 @@ impl PyEndpoint {
         Ok(())
     }
 
-    #[pyo3(signature = (*, handle, request_id, event))]
+    #[pyo3(signature = (*, handle, command_id, event))]
     fn handle_protocol_event(
         &self,
         handle: usize,
-        request_id: u64,
+        command_id: u64,
         event: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let event: ProtocolEvent = event.extract()?;
@@ -111,9 +129,9 @@ impl PyEndpoint {
 
         self.command_tx
             .send(RuntimeCommand::ProtocolEvent {
-                request_id,
-                handle,
+                command_id,
                 event,
+                handle,
             })
             .map_err(|e| PyRuntimeError::new_err(format!("rt_event send failed err={e}")))?;
 

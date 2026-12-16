@@ -1,3 +1,0 @@
-# Events API
-
-::: pywebtransport.events

@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+__all__: list[str] = [
+    "StreamDiagnostics",
+    "WebTransportBidirectionalStream",
+    "WebTransportReceiveStream",
+    "WebTransportSendStream",
+    "WebTransportStream",
+]
+
 import asyncio
 import weakref
 from collections.abc import AsyncIterator, Awaitable
@@ -31,14 +39,6 @@ from pywebtransport.types import (
 
 if TYPE_CHECKING:
     from pywebtransport.session import WebTransportSession
-
-__all__: list[str] = [
-    "StreamDiagnostics",
-    "WebTransportBidirectionalStream",
-    "WebTransportReceiveStream",
-    "WebTransportSendStream",
-    "WebTransportStream",
-]
 
 _READ_CHUNK_SIZE: Final[int] = 65536
 _WRITE_CHUNK_SIZE: Final[int] = 65536
@@ -104,9 +104,9 @@ class WebTransportStream:
         connection = self.session.connection
 
         try:
-            diagnostic_data: dict[str, Any] = await connection._execute_request(
-                event_factory=lambda request_id: UserGetStreamDiagnostics(
-                    request_id=request_id, stream_id=self.stream_id
+            diagnostic_data: dict[str, Any] = await connection._execute_command(
+                event_factory=lambda command_id: UserGetStreamDiagnostics(
+                    command_id=command_id, stream_id=self.stream_id
                 )
             )
         except (ConnectionError, StreamError, asyncio.CancelledError):
@@ -120,100 +120,6 @@ class WebTransportStream:
 
     def _handle_closed(self) -> None:
         self._is_closed = True
-
-
-class WebTransportBidirectionalStream(WebTransportStream):
-    """Manage the sending and receiving parts of a WebTransport stream."""
-
-    __slots__ = ("_receiver", "_sender")
-
-    def __init__(self, *, stream_id: StreamId, session: WebTransportSession, is_peer_initiated: bool) -> None:
-        """Initialize the instance."""
-        super().__init__(stream_id=stream_id, session=session, is_peer_initiated=is_peer_initiated)
-
-        self._receiver = WebTransportReceiveStream(
-            stream_id=stream_id, session=session, is_peer_initiated=is_peer_initiated
-        )
-        self._sender = WebTransportSendStream(stream_id=stream_id, session=session, is_peer_initiated=is_peer_initiated)
-
-    async def __aenter__(self) -> Self:
-        """Enter the asynchronous context."""
-        return self
-
-    async def __aexit__(
-        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        """Exit the asynchronous context."""
-        exit_error_code: ErrorCode | None = None
-
-        if isinstance(exc_value, asyncio.CancelledError):
-            exit_error_code = ErrorCodes.APP_CANCELLED
-        elif isinstance(exc_value, BaseException):
-            exit_error_code = getattr(exc_value, "error_code", ErrorCodes.APP_GENERIC_ERROR)
-
-        await self.close(error_code=exit_error_code)
-
-    @property
-    def direction(self) -> StreamDirection:
-        """Return the stream direction."""
-        return StreamDirection.BIDIRECTIONAL
-
-    async def close(self, *, error_code: ErrorCode | None = None) -> None:
-        """Terminate the sending and receiving parts of the stream."""
-        if error_code is None:
-            await self._receiver.close()
-        else:
-            await self._receiver.close(error_code=error_code)
-        await self._sender.close(error_code=error_code)
-
-    async def read(self, *, max_size: int = -1) -> bytes:
-        """Read data from the stream."""
-        return await self._receiver.read(max_size=max_size)
-
-    async def read_all(self) -> bytes:
-        """Read all data from the stream until EOF."""
-        return await self._receiver.read_all()
-
-    async def readexactly(self, *, size: int) -> bytes:
-        """Read the exact size from the stream."""
-        return await self._receiver.readexactly(size=size)
-
-    async def readline(self, *, max_size: int = -1) -> bytes:
-        """Read a line from the stream."""
-        return await self._receiver.readline(max_size=max_size)
-
-    async def readuntil(self, *, separator: bytes, max_size: int = -1) -> bytes:
-        """Read data from the stream until a separator is found."""
-        return await self._receiver.readuntil(separator=separator, max_size=max_size)
-
-    async def reset(self, *, error_code: ErrorCode = ErrorCodes.APP_NO_ERROR) -> None:
-        """Abandon stream transmission."""
-        await self._sender.reset(error_code=error_code)
-
-    async def stop_receiving(self, *, error_code: ErrorCode = ErrorCodes.APP_NO_ERROR) -> None:
-        """Signal the peer to stop sending data."""
-        await self._receiver.stop_receiving(error_code=error_code)
-
-    async def write(self, *, data: Buffer, end_stream: bool = False) -> None:
-        """Write data to the stream."""
-        await self._sender.write(data=data, end_stream=end_stream)
-
-    async def write_all(self, *, data: Buffer, end_stream: bool = False) -> None:
-        """Write data to the stream in chunks."""
-        await self._sender.write_all(data=data, end_stream=end_stream)
-
-    def _handle_closed(self) -> None:
-        super()._handle_closed()
-        self._receiver._handle_closed()
-        self._sender._handle_closed()
-
-    def __aiter__(self) -> AsyncIterator[bytes]:
-        """Iterate over the stream chunks."""
-        return self
-
-    async def __anext__(self) -> bytes:
-        """Get the next chunk of data."""
-        return await self._receiver.__anext__()
 
 
 class WebTransportReceiveStream(WebTransportStream):
@@ -286,9 +192,9 @@ class WebTransportReceiveStream(WebTransportStream):
 
                 if max_size == 0:
                     try:
-                        await connection._execute_request(
-                            event_factory=lambda request_id: UserReadStream(
-                                request_id=request_id, stream_id=self.stream_id, max_size=size
+                        await connection._execute_command(
+                            event_factory=lambda command_id: UserReadStream(
+                                command_id=command_id, max_size=size, stream_id=self.stream_id
                             )
                         )
                     except (ConnectionError, StreamError, asyncio.CancelledError):
@@ -301,17 +207,17 @@ class WebTransportReceiveStream(WebTransportStream):
                         ) from e
                     return b""
 
-                async def receive(*, request: Awaitable[bytes]) -> bytes | Exception:
+                async def receive(*, command: Awaitable[bytes]) -> bytes | Exception:
                     try:
-                        return await request
+                        return await command
                     except Exception as e:
                         return e
 
                 read_task = asyncio.create_task(
                     coro=receive(
-                        request=connection._execute_request(
-                            event_factory=lambda request_id: UserReadStream(
-                                request_id=request_id, stream_id=self.stream_id, max_size=size
+                        command=connection._execute_command(
+                            event_factory=lambda command_id: UserReadStream(
+                                command_id=command_id, max_size=size, stream_id=self.stream_id
                             )
                         )
                     )
@@ -430,9 +336,9 @@ class WebTransportReceiveStream(WebTransportStream):
         connection = self.session.connection
 
         try:
-            await connection._execute_request(
-                event_factory=lambda request_id: UserStopStream(
-                    request_id=request_id, stream_id=self.stream_id, error_code=error_code
+            await connection._execute_command(
+                event_factory=lambda command_id: UserStopStream(
+                    command_id=command_id, error_code=error_code, stream_id=self.stream_id
                 )
             )
         except (ConnectionError, StreamError, asyncio.CancelledError):
@@ -500,9 +406,9 @@ class WebTransportSendStream(WebTransportStream):
         connection = self.session.connection
 
         try:
-            await connection._execute_request(
-                event_factory=lambda request_id: UserResetStream(
-                    request_id=request_id, stream_id=self.stream_id, error_code=error_code
+            await connection._execute_command(
+                event_factory=lambda command_id: UserResetStream(
+                    command_id=command_id, error_code=error_code, stream_id=self.stream_id
                 )
             )
         except (ConnectionError, StreamError, asyncio.CancelledError):
@@ -527,9 +433,9 @@ class WebTransportSendStream(WebTransportStream):
         connection = self.session.connection
 
         try:
-            await connection._execute_request(
-                event_factory=lambda request_id: UserWriteStream(
-                    request_id=request_id, stream_id=self.stream_id, data=data, end_stream=end_stream
+            await connection._execute_command(
+                event_factory=lambda command_id: UserWriteStream(
+                    command_id=command_id, data=data, end_stream=end_stream, stream_id=self.stream_id
                 )
             )
         except (ConnectionError, StreamError, asyncio.CancelledError):
@@ -560,6 +466,25 @@ class WebTransportSendStream(WebTransportStream):
             offset += len(chunk)
             is_last_chunk = offset >= data_length
             await self.write(data=chunk, end_stream=end_stream if is_last_chunk else False)
+
+
+class WebTransportBidirectionalStream(WebTransportSendStream, WebTransportReceiveStream):
+    """Manage the sending and receiving parts of a WebTransport stream."""
+
+    __slots__ = ()
+
+    @property
+    def direction(self) -> StreamDirection:
+        """Return the stream direction."""
+        return StreamDirection.BIDIRECTIONAL
+
+    async def close(self, *, error_code: ErrorCode | None = None) -> None:
+        """Terminate the sending and receiving parts of the stream."""
+        if error_code is None:
+            await self.stop_receiving()
+        else:
+            await self.stop_receiving(error_code=error_code)
+        await super().close(error_code=error_code)
 
 
 def _ensure_buffer(*, data: Buffer) -> Buffer:

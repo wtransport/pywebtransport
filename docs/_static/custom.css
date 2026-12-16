@@ -1,0 +1,12 @@
+a:visited {
+  color: #000;
+}
+
+span.highlighted {
+  background-color: #eee;
+}
+
+span.pre {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}

@@ -1,6 +1,5 @@
 # Documentation
 docs/_build/
-site/
 
 # Environment
 .env

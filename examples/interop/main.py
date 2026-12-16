@@ -18,10 +18,10 @@ from urllib.parse import parse_qs, urlparse
 from pywebtransport import (
     ConnectionError,
     DatagramError,
-    Event,
     ServerConfig,
     SessionError,
     StreamError,
+    StreamResetReceived,
     TimeoutError,
     WebTransportBidirectionalStream,
     WebTransportConnection,
@@ -30,13 +30,12 @@ from pywebtransport import (
     WebTransportSession,
 )
 from pywebtransport import __version__ as LIB_VERSION
-from pywebtransport.types import EventType
-from pywebtransport.utils import generate_server_cert
+from pywebtransport.utils import generate_certificate
 
-CERT_HOST: Final[str] = "localhost"
-CA_PATH: Final[Path] = Path(f"{CERT_HOST}_ca.crt")
-CERT_PATH: Final[Path] = Path(f"{CERT_HOST}.crt")
-KEY_PATH: Final[Path] = Path(f"{CERT_HOST}.key")
+CERTIFICATE_HOST: Final[str] = "localhost"
+CA_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}_ca.crt")
+CERTIFICATE_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}.crt")
+KEY_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}.key")
 
 SERVER_HOST: Final[str] = "::"
 SERVER_PORT: Final[int] = 4433
@@ -63,16 +62,19 @@ class BatonState:
     active_batons: int
 
 
-def attach_baton_handler(*, stream: WebTransportBidirectionalStream) -> None:
+def attach_baton_handler(*, stream: WebTransportBidirectionalStream, task_group: asyncio.TaskGroup) -> None:
     """Reset the sending part when the peer resets the stream, per Devious Baton Section 4.6."""
 
-    async def on_reset(event: Event) -> None:
+    async def reset_stream() -> None:
         try:
             await stream.reset(error_code=ERR_WHATEVER)
         except (ConnectionError, StreamError) as e:
             logger.debug("Stream %d reset failed: %s", stream.stream_id, e)
 
-    stream.events.on(event_type=EventType.STREAM_RESET_RECEIVED, handler=on_reset)
+    def on_reset(event: StreamResetReceived) -> None:
+        task_group.create_task(coro=reset_stream())
+
+    stream.events.on(event_type=StreamResetReceived, handler=on_reset)
 
 
 def create_baton_message(*, baton: int) -> bytes:
@@ -140,9 +142,9 @@ async def echo_stream(*, stream: WebTransportBidirectionalStream) -> None:
 def encode_json_value(value: Any) -> Any:
     """Convert a value json cannot serialize into a serializable one."""
     match value:
-        case bytes() | bytearray() | memoryview():
+        case bytearray() | bytes() | memoryview():
             return base64.b64encode(s=value).decode(encoding="ascii")
-        case deque() | set() | frozenset():
+        case deque() | frozenset() | set():
             return list(value)
         case uuid.UUID():
             return str(value)
@@ -226,10 +228,11 @@ async def process_baton_datagrams(*, session: WebTransportSession) -> None:
 async def process_baton_message(
     *,
     session: WebTransportSession,
-    stream: WebTransportBidirectionalStream | WebTransportReceiveStream,
+    stream: WebTransportReceiveStream,
     state: BatonState,
     source: Literal["bidi_peer", "bidi_self", "uni"],
     expected_baton: int | None,
+    task_group: asyncio.TaskGroup,
 ) -> None:
     """Process an incoming Baton message, per Devious Baton Section 4.2."""
     try:
@@ -280,7 +283,7 @@ async def process_baton_message(
                 except (StreamError, TimeoutError):
                     await session.close(error_code=ERR_DA_YAMN, reason="insufficient stream credit")
                     return
-                attach_baton_handler(stream=bidirectional_stream)
+                attach_baton_handler(stream=bidirectional_stream, task_group=task_group)
                 async with asyncio.timeout(delay=BATON_TIMEOUT):
                     await bidirectional_stream.write_all(data=message, end_stream=True)
                 await process_baton_message(
@@ -289,6 +292,7 @@ async def process_baton_message(
                     state=state,
                     source="bidi_self",
                     expected_baton=(next_baton + 1) % 256,
+                    task_group=task_group,
                 )
     except asyncio.IncompleteReadError:
         await session.close(error_code=ERR_BRUH, reason="malformed baton")
@@ -307,10 +311,15 @@ async def process_bidirectional_baton_messages(
     """Process the Baton message of each incoming bidirectional stream until the session is closed."""
     async with asyncio.TaskGroup() as task_group:
         async for stream in session.incoming_bidirectional_streams():
-            attach_baton_handler(stream=stream)
+            attach_baton_handler(stream=stream, task_group=task_group)
             task_group.create_task(
                 coro=process_baton_message(
-                    session=session, stream=stream, state=state, source="bidi_peer", expected_baton=expected_baton
+                    session=session,
+                    stream=stream,
+                    state=state,
+                    source="bidi_peer",
+                    expected_baton=expected_baton,
+                    task_group=task_group,
                 )
             )
 
@@ -321,12 +330,17 @@ async def process_unidirectional_baton_messages(*, session: WebTransportSession,
         async for stream in session.incoming_unidirectional_streams():
             task_group.create_task(
                 coro=process_baton_message(
-                    session=session, stream=stream, state=state, source="uni", expected_baton=None
+                    session=session,
+                    stream=stream,
+                    state=state,
+                    source="uni",
+                    expected_baton=None,
+                    task_group=task_group,
                 )
             )
 
 
-async def read_varint(*, stream: WebTransportBidirectionalStream | WebTransportReceiveStream) -> tuple[int, bytes]:
+async def read_varint(*, stream: WebTransportReceiveStream) -> tuple[int, bytes]:
     """Read a QUIC variable-length integer, returning its value and encoded bytes."""
     first = await stream.readexactly(size=1)
     length = 1 << (first[0] >> 6)
@@ -392,13 +406,15 @@ async def serve_session(*, session: WebTransportSession) -> None:
 
 async def main() -> None:
     """Configure and start the server."""
-    if not CERT_PATH.exists() or not KEY_PATH.exists():
-        generate_server_cert(host=CERT_HOST, ca_certs=str(CA_PATH), certfile=str(CERT_PATH), keyfile=str(KEY_PATH))
+    if not CERTIFICATE_PATH.exists() or not KEY_PATH.exists():
+        generate_certificate(
+            host=CERTIFICATE_HOST, cafile=str(CA_PATH), certfile=str(CERTIFICATE_PATH), keyfile=str(KEY_PATH)
+        )
 
     config = ServerConfig(
         bind_host=SERVER_HOST,
         bind_port=SERVER_PORT,
-        certfile=str(CERT_PATH),
+        certfile=str(CERTIFICATE_PATH),
         keyfile=str(KEY_PATH),
     )
 

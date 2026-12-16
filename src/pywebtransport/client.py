@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__: list[str] = ["WebTransportClient"]
+
 import asyncio
 import ipaddress
 import logging
@@ -11,7 +13,7 @@ import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Final, Self, cast
+from typing import Final, Self, cast
 
 from pywebtransport._controller.controller import EndpointController
 from pywebtransport.config import ClientConfig
@@ -21,9 +23,14 @@ from pywebtransport.session import WebTransportSession
 from pywebtransport.types import Address, ConnectionHandle, Headers
 from pywebtransport.version import __version__
 
-__all__: list[str] = ["WebTransportClient"]
-
 _HTTPS_DEFAULT_PORT: Final[int] = 443
+_NAT64_PREFIX_LENGTHS: Final[tuple[int, ...]] = (32, 40, 48, 56, 64, 96)
+_NAT64_WELL_KNOWN_IPV4_ADDRESSES: Final[tuple[ipaddress.IPv4Address, ...]] = (
+    ipaddress.IPv4Address(address="192.0.0.170"),
+    ipaddress.IPv4Address(address="192.0.0.171"),
+)
+_NAT64_WELL_KNOWN_IPV4_ONLY_NAME: Final[bytes] = b"ipv4only.arpa."
+_NAT64_WELL_KNOWN_PREFIX: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network(address="64:ff9b::/96")
 _URL_SYNTAX: Final[re.Pattern[str]] = re.compile(
     pattern=(
         r"(?P<scheme>[^:/?#]+)://"
@@ -47,12 +54,12 @@ class WebTransportClient:
         """Initialize the instance."""
         self._config = config if config is not None else ClientConfig()
 
-        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
-        self._controller_lock = asyncio.Lock()
+        self._controller = EndpointController(
+            connection_factory=self._create_connection, config=self._config, is_client=True
+        )
 
         self._close_task: asyncio.Task[None] | None = None
-        self._controller: EndpointController | None = None
 
         _logger.info("app_client create")
 
@@ -79,9 +86,7 @@ class WebTransportClient:
     @property
     def local_addresses(self) -> list[Address]:
         """Return the local addresses."""
-        if self._controller is not None:
-            return self._controller.get_local_addresses()
-        return []
+        return self._controller.get_local_addresses()
 
     async def close(self) -> None:
         """Terminate the client."""
@@ -104,7 +109,7 @@ class WebTransportClient:
         timeout: float | None = None,
     ) -> WebTransportSession:
         """Establish a session."""
-        if self._closed:
+        if self._close_task is not None:
             raise ClientError(message="app_client validate failed")
 
         target = _parse_webtransport_url(url=url)
@@ -129,26 +134,16 @@ class WebTransportClient:
                     wt_available_protocols if wt_available_protocols is not None else effective_wt_available_protocols
                 )
 
-                if self._controller is None:
-                    async with self._controller_lock:
-                        if self._controller is None:
-                            controller = EndpointController(
-                                connection_factory=self._create_connection, config=self._config, is_client=True
-                            )
-                            await controller.start()
-                            self._controller = controller
+                await self._controller.start()
 
                 resolved_addresses = await _resolve_host(host=target.host, port=target.port)
 
-                connection = await self._race_addresses(
-                    addresses=resolved_addresses, host=target.host, connection_config=self._config
+                connection = await self._controller.create_connection(
+                    authority=target.authority, remote_addresses=resolved_addresses, server_name=target.host
                 )
 
                 session = await connection.create_session(
-                    authority=target.authority,
-                    path=target.path,
-                    headers=request_headers,
-                    wt_available_protocols=effective_wt_available_protocols,
+                    path=target.path, headers=request_headers, wt_available_protocols=effective_wt_available_protocols
                 )
 
                 success = True
@@ -171,101 +166,67 @@ class WebTransportClient:
                 await connection.close()
 
     async def _close(self) -> None:
-        self._closed = True
-
         try:
-            for task in self._background_tasks:
-                if not task.done():
-                    task.cancel()
-
-            if self._background_tasks:
-                await asyncio.gather(*self._background_tasks, return_exceptions=True)
-
-            if self._controller is not None:
-                await self._controller.close()
-                self._controller = None
+            await self._controller.close()
         finally:
+            self._closed = True
+
             _logger.info("app_client close")
 
     def _create_connection(self, controller: EndpointController, handle: ConnectionHandle) -> WebTransportConnection:
         return WebTransportConnection(handle=handle, controller=controller, config=self._config, is_client=True)
 
-    async def _race_addresses(
-        self, *, addresses: list[Address], host: str, connection_config: ClientConfig
-    ) -> WebTransportConnection:
-        winner: WebTransportConnection | None = None
-        last_error: Exception | None = None
-        tasks: set[asyncio.Task[WebTransportConnection]] = set()
-
-        def discard(*, connection: WebTransportConnection) -> None:
-            task = asyncio.create_task(coro=connection.close())
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-
-        async def attempt(*, address: Address) -> WebTransportConnection:
-            if self._controller is None:
-                raise ClientError(message="app_client validate failed")
-
-            return await self._controller.connect(remote_address=address, server_name=host)
-
-        def collect(*, done: set[asyncio.Task[WebTransportConnection]]) -> None:
-            nonlocal winner, last_error
-
-            for finished_task in done:
-                try:
-                    connection = finished_task.result()
-                    if winner is None:
-                        winner = connection
-                    else:
-                        discard(connection=connection)
-                except Exception as e:
-                    if winner is None:
-                        last_error = e
-
-        def on_attempt_done(task: asyncio.Task[WebTransportConnection]) -> None:
-            self._background_tasks.discard(task)
-            if not task.cancelled() and task.exception() is None:
-                discard(connection=task.result())
-
-        try:
-            for index, address in enumerate(addresses):
-                task = asyncio.create_task(coro=attempt(address=address))
-                tasks.add(task)
-
-                timeout = connection_config.connection_attempt_delay if index < len(addresses) - 1 else None
-
-                done, pending = await asyncio.wait(fs=tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-                tasks = pending
-                collect(done=done)
-
-                if winner is not None:
-                    break
-
-            while tasks and winner is None:
-                done, pending = await asyncio.wait(fs=tasks, return_when=asyncio.FIRST_COMPLETED)
-                tasks = pending
-                collect(done=done)
-
-            if winner is None:
-                if last_error is not None:
-                    raise ConnectionError.from_cause(
-                        message=f"wt_connection open failed actual={host}", cause=last_error
-                    ) from last_error
-                raise ConnectionError(message=f"wt_connection open failed actual={host}")
-
-            return winner
-        finally:
-            for task in tasks:
-                self._background_tasks.add(task)
-                task.add_done_callback(on_attempt_done)
-
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class _ConnectionTarget:
+
     authority: str
     host: str
     path: str
     port: int
+
+
+async def _discover_nat64_prefixes() -> list[ipaddress.IPv6Network]:
+    loop = asyncio.get_running_loop()
+    try:
+        resolution_results = await loop.getaddrinfo(
+            host=_NAT64_WELL_KNOWN_IPV4_ONLY_NAME, port=None, family=socket.AF_INET6, type=socket.SOCK_DGRAM
+        )
+    except socket.gaierror:
+        return []
+
+    nat64_prefixes: list[ipaddress.IPv6Network] = []
+    for resolution_result in resolution_results:
+        ip_address = ipaddress.IPv6Address(address=cast(Address, resolution_result[4])[0])
+        nat64_prefix = _extract_nat64_prefix(ip_address=ip_address)
+        if nat64_prefix is not None and nat64_prefix not in nat64_prefixes:
+            nat64_prefixes.append(nat64_prefix)
+    return nat64_prefixes
+
+
+def _extract_nat64_prefix(*, ip_address: ipaddress.IPv6Address) -> ipaddress.IPv6Network | None:
+    if ip_address.packed[8] != 0:
+        return None
+
+    octets = ip_address.packed[:8] + ip_address.packed[9:]
+    for well_known_address in _NAT64_WELL_KNOWN_IPV4_ADDRESSES:
+        if octets.count(well_known_address.packed) == 1:
+            offset = octets.index(well_known_address.packed)
+            prefix_length = offset * 8 if offset <= 8 else (offset + 1) * 8
+            if prefix_length in _NAT64_PREFIX_LENGTHS:
+                return ipaddress.IPv6Network(
+                    address=(ip_address.packed[: prefix_length // 8].ljust(16, b"\x00"), prefix_length)
+                )
+    return None
+
+
+def _has_source_address(*, family: socket.AddressFamily, address: Address) -> bool:
+    with socket.socket(family=family, type=socket.SOCK_DGRAM) as datagram_socket:
+        try:
+            datagram_socket.connect(address)
+        except OSError:
+            return False
+    return True
 
 
 def _merge_headers(
@@ -348,9 +309,33 @@ async def _resolve_host(*, host: str, port: int) -> list[Address]:
         except socket.gaierror as e:
             raise ConnectionError(message=f"sys resolve failed actual={host}") from e
 
+    nat64_prefixes: list[ipaddress.IPv6Network] | None = None
     resolved_addresses: list[Address] = []
     for resolution_result in resolution_results:
         address = cast(Address, resolution_result[4])
-        if address not in resolved_addresses:
-            resolved_addresses.append(address)
+        synthesized_addresses: list[Address] = []
+
+        if resolution_result[0] == socket.AF_INET and not _has_source_address(family=socket.AF_INET, address=address):
+            if nat64_prefixes is None:
+                nat64_prefixes = await _discover_nat64_prefixes()
+
+            ip_address = ipaddress.IPv4Address(address=address[0])
+            synthesized_addresses = [
+                (str(_synthesize_nat64_address(prefix=prefix, ip_address=ip_address)), port, 0, 0)
+                for prefix in nat64_prefixes
+                if prefix != _NAT64_WELL_KNOWN_PREFIX or ip_address.is_global
+            ]
+
+        for resolved_address in synthesized_addresses or [address]:
+            if resolved_address not in resolved_addresses:
+                resolved_addresses.append(resolved_address)
     return resolved_addresses
+
+
+def _synthesize_nat64_address(
+    *, prefix: ipaddress.IPv6Network, ip_address: ipaddress.IPv4Address
+) -> ipaddress.IPv6Address:
+    octets = prefix.network_address.packed[: prefix.prefixlen // 8] + ip_address.packed
+    if prefix.prefixlen < 96:
+        octets = octets[:8] + b"\x00" + octets[8:]
+    return ipaddress.IPv6Address(address=octets.ljust(16, b"\x00"))

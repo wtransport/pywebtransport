@@ -2,108 +2,134 @@
 
 from __future__ import annotations
 
+__all__: list[str] = []
+
 from dataclasses import dataclass
 from typing import Any
 
-from pywebtransport.types import (
-    Address,
-    Buffer,
-    ConnectionHandle,
-    ErrorCode,
-    EventType,
-    Headers,
-    RequestId,
-    SessionId,
-    StreamDirection,
-    StreamId,
+from pywebtransport.events import (
+    ConnectionClosed,
+    ConnectionEstablished,
+    ConnectionMaxStreamsBidiUpdated,
+    ConnectionMaxStreamsUniUpdated,
+    SessionClosed,
+    SessionDataBlocked,
+    SessionDraining,
+    SessionMaxDataUpdated,
+    SessionMaxStreamsBidiUpdated,
+    SessionMaxStreamsUniUpdated,
+    SessionPending,
+    SessionReady,
+    SessionRequestReceived,
+    SessionStreamsBlockedBidi,
+    SessionStreamsBlockedUni,
+    StreamAllDataCommitted,
+    StreamClosed,
+    StreamOpened,
+    StreamResetReceived,
+    StreamStopSendingReceived,
 )
+from pywebtransport.types import Address, Buffer, CommandId, ConnectionHandle, ErrorCode, Headers, SessionId, StreamId
 
-__all__: list[str] = []
-
-type Effect = CompleteUserRequest | EmitConnectionEvent | EmitSessionEvent | EmitStreamEvent | FailUserRequest
+type ConnectionEvent = (
+    ConnectionClosed | ConnectionEstablished | ConnectionMaxStreamsBidiUpdated | ConnectionMaxStreamsUniUpdated
+)
+type Effect = CompleteUserCommand | EmitConnectionEvent | EmitSessionEvent | EmitStreamEvent | FailUserCommand
+type ProtocolEvent = (
+    UserAcceptSession
+    | UserCancelCreateSessionCommand
+    | UserCancelCreateStreamCommand
+    | UserCloseConnection
+    | UserCloseSession
+    | UserCreateSession
+    | UserCreateStream
+    | UserDrainConnection
+    | UserDrainSession
+    | UserGetConnectionDiagnostics
+    | UserGetKeyingMaterial
+    | UserGetMaxDatagramSize
+    | UserGetPeerCertificates
+    | UserGetSessionDiagnostics
+    | UserGetStreamDiagnostics
+    | UserReadDatagram
+    | UserReadStream
+    | UserRejectSession
+    | UserResetStream
+    | UserSendDatagram
+    | UserStopStream
+    | UserWriteStream
+)
 type RuntimeEvent = CommandFailed | ConnectionEffects | ConnectionSpawned | ReactorShutdown
+type SessionEvent = (
+    SessionClosed
+    | SessionDataBlocked
+    | SessionDraining
+    | SessionMaxDataUpdated
+    | SessionMaxStreamsBidiUpdated
+    | SessionMaxStreamsUniUpdated
+    | SessionPending
+    | SessionReady
+    | SessionRequestReceived
+    | SessionStreamsBlockedBidi
+    | SessionStreamsBlockedUni
+)
+type StreamEvent = (
+    StreamAllDataCommitted | StreamClosed | StreamOpened | StreamResetReceived | StreamStopSendingReceived
+)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class CommandFailed:
 
-    request_id: RequestId
+    command_id: CommandId
     exception: Exception
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class CompleteUserRequest:
+class CompleteUserCommand:
 
-    request_id: RequestId
+    command_id: CommandId
     result: Any
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ConnectionEffects:
 
-    handle: ConnectionHandle
     effects: list[tuple[int, Any]]
+    handle: ConnectionHandle
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ConnectionSpawned:
 
+    effects: list[tuple[int, Any]]
     handle: ConnectionHandle
     remote_address: Address
-    effects: list[tuple[int, Any]]
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class EmitConnectionEvent:
 
-    connection_handle: ConnectionHandle
-    event_type: EventType
-    error_code: ErrorCode | None
-    reason: str | None
+    event: ConnectionEvent
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class EmitSessionEvent:
 
-    session_id: SessionId
-    event_type: EventType
-    path: str | None
-    headers: Headers | None
-    wt_available_protocols: list[str] | None
-    wt_protocol: str | None
-    data: bytes | None
-    is_unidirectional: bool | None
-    max_data: int | None
-    max_streams: int | None
-    ready_at: float | None
-    response_headers: Headers | None
-    status_code: int | None
-    error_code: ErrorCode | None
-    reason: str | None
+    event: SessionEvent
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class EmitStreamEvent:
 
-    stream_id: StreamId
-    event_type: EventType
-    session_id: SessionId | None
-    direction: StreamDirection | None
-    is_peer_initiated: bool | None
-    error_code: ErrorCode | None
+    event: StreamEvent
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class FailUserRequest:
+class FailUserCommand:
 
-    request_id: RequestId
+    command_id: CommandId
     exception: Exception
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class ProtocolEvent:
-
-    request_id: RequestId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -112,126 +138,169 @@ class ReactorShutdown:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserAcceptSession(ProtocolEvent):
+class UserAcceptSession:
 
-    session_id: SessionId
+    command_id: CommandId
     headers: Headers
-    wt_protocol: str | None = None
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class UserCloseConnection(ProtocolEvent):
-
-    error_code: ErrorCode
-    reason: str | None
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class UserCloseSession(ProtocolEvent):
-
     session_id: SessionId
+    wt_protocol: str | None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserCancelCreateSessionCommand:
+
+    command_id: CommandId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserCancelCreateStreamCommand:
+
+    command_id: CommandId
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserCloseConnection:
+
+    command_id: CommandId
     error_code: ErrorCode
     reason: str | None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserCreateSession(ProtocolEvent):
+class UserCloseSession:
 
-    authority: str
+    command_id: CommandId
+    error_code: ErrorCode
+    reason: str | None
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserCreateSession:
+
+    command_id: CommandId
+    headers: Headers
     path: str
-    headers: Headers
-    wt_available_protocols: list[str] | None = None
+    wt_available_protocols: list[str] | None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserCreateStream(ProtocolEvent):
+class UserCreateStream:
 
-    session_id: SessionId
+    command_id: CommandId
     is_unidirectional: bool
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class UserDrainConnection(ProtocolEvent):
-    pass
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class UserGetConnectionDiagnostics(ProtocolEvent):
-    pass
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class UserGetKeyingMaterial(ProtocolEvent):
-
     session_id: SessionId
-    label: str
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserDrainConnection:
+
+    command_id: CommandId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserDrainSession:
+
+    command_id: CommandId
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetConnectionDiagnostics:
+
+    command_id: CommandId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetKeyingMaterial:
+
+    command_id: CommandId
     context: Buffer
+    label: str
     length: int
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class UserGetMaxDatagramSize(ProtocolEvent):
-
     session_id: SessionId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserGetSessionDiagnostics(ProtocolEvent):
+class UserGetMaxDatagramSize:
 
+    command_id: CommandId
     session_id: SessionId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserGetStreamDiagnostics(ProtocolEvent):
+class UserGetPeerCertificates:
 
+    command_id: CommandId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetSessionDiagnostics:
+
+    command_id: CommandId
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetStreamDiagnostics:
+
+    command_id: CommandId
     stream_id: StreamId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserReadDatagram(ProtocolEvent):
+class UserReadDatagram:
 
+    command_id: CommandId
     session_id: SessionId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserReadStream(ProtocolEvent):
+class UserReadStream:
 
-    stream_id: StreamId
+    command_id: CommandId
     max_size: int | None
+    stream_id: StreamId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserRejectSession(ProtocolEvent):
+class UserRejectSession:
 
-    session_id: SessionId
+    command_id: CommandId
     headers: Headers
+    session_id: SessionId
     status_code: int
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserResetStream(ProtocolEvent):
+class UserResetStream:
 
-    stream_id: StreamId
+    command_id: CommandId
     error_code: ErrorCode
+    stream_id: StreamId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserSendDatagram(ProtocolEvent):
+class UserSendDatagram:
 
-    session_id: SessionId
+    command_id: CommandId
     data: Buffer
+    session_id: SessionId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserStopStream(ProtocolEvent):
+class UserStopStream:
 
-    stream_id: StreamId
+    command_id: CommandId
     error_code: ErrorCode
+    stream_id: StreamId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class UserWriteStream(ProtocolEvent):
+class UserWriteStream:
 
-    stream_id: StreamId
+    command_id: CommandId
     data: Buffer
     end_stream: bool
+    stream_id: StreamId

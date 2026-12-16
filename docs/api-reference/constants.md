@@ -1,3 +1,0 @@
-# Constants API
-
-::: pywebtransport.constants

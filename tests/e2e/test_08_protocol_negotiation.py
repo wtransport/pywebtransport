@@ -1,4 +1,4 @@
-"""E2E test for Application-Layer Protocol Negotiation (ALPN)."""
+"""E2E test for WebTransport application protocol negotiation."""
 
 import asyncio
 import http

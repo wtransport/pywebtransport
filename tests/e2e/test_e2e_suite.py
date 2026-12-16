@@ -15,6 +15,7 @@ from .test_02_simple_stream import test_multiple_messages as run_02_multiple_mes
 from .test_02_simple_stream import test_simple_echo as run_02_simple_echo
 from .test_02_simple_stream import test_stream_creation as run_02_stream_creation
 from .test_03_concurrent_streams import test_concurrent_streams as run_03_concurrent_streams
+from .test_03_concurrent_streams import test_connection_stream_limit_update as run_03_connection_stream_limit_update
 from .test_03_concurrent_streams import test_sequential_streams as run_03_sequential_streams
 from .test_03_concurrent_streams import test_stream_lifecycle as run_03_stream_lifecycle
 from .test_03_concurrent_streams import test_stream_stress as run_03_stream_stress
@@ -130,6 +131,9 @@ class TestE2eSuite:
 
     async def test_03_stream_stress(self) -> None:
         assert await run_03_stream_stress() is True, "Stream stress test failed"
+
+    async def test_03_connection_stream_limit_update(self) -> None:
+        assert await run_03_connection_stream_limit_update() is True, "Connection stream limit update failed"
 
     async def test_04_small_data(self) -> None:
         assert await run_04_small_data() is True, "Small data transfer failed"

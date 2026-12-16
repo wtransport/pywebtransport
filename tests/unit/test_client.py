@@ -1,15 +1,15 @@
 """Unit tests for the pywebtransport.client module."""
 
 import asyncio
+import ipaddress
 import re
 import socket
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 from pytest_mock import MockerFixture
 
 from pywebtransport import (
-    Address,
     ClientConfig,
     ClientError,
     ConnectionError,
@@ -21,10 +21,14 @@ from pywebtransport import (
 from pywebtransport._controller.controller import EndpointController
 from pywebtransport.client import (
     _ConnectionTarget,
+    _discover_nat64_prefixes,
+    _extract_nat64_prefix,
+    _has_source_address,
     _merge_headers,
     _parse_webtransport_url,
     _remove_dot_segments,
     _resolve_host,
+    _synthesize_nat64_address,
 )
 from pywebtransport.version import __version__
 
@@ -32,14 +36,13 @@ from pywebtransport.version import __version__
 class TestWebTransportClient:
 
     @pytest.fixture
-    def client(self, mock_client_config: Any) -> WebTransportClient:
+    def client(self, mock_client_config: Any, mock_controller_class: Any) -> WebTransportClient:
         return WebTransportClient(config=mock_client_config)
 
     @pytest.fixture
     def mock_client_config(self, mocker: MockerFixture) -> Any:
         mock = mocker.create_autospec(spec=ClientConfig, instance=True)
         mock.connect_timeout = 10.0
-        mock.connection_attempt_delay = 0.250
         mock.headers = ()
         mock.wt_available_protocols = None
 
@@ -52,18 +55,9 @@ class TestWebTransportClient:
         )
 
     @pytest.fixture
-    def mock_connection_factory(self, mocker: MockerFixture, mock_session: Any) -> Callable[[], Any]:
-        def factory() -> Any:
-            connection = mocker.create_autospec(spec=WebTransportConnection, instance=True)
-            connection.create_session.return_value = mock_session
-            return connection
-
-        return factory
-
-    @pytest.fixture
     def mock_controller(self, mocker: MockerFixture, mock_webtransport_connection: Any) -> Any:
         controller = mocker.create_autospec(spec=EndpointController, instance=True)
-        controller.connect.return_value = mock_webtransport_connection
+        controller.create_connection.return_value = mock_webtransport_connection
         controller.get_local_addresses.return_value = [("192.0.2.1", 0)]
 
         return controller
@@ -76,8 +70,8 @@ class TestWebTransportClient:
     def mock_resolve_host(self, mocker: MockerFixture) -> Any:
         return mocker.patch(
             target="pywebtransport.client._resolve_host",
-            return_value=[("192.0.2.1", 443)],
             new_callable=mocker.AsyncMock,
+            return_value=[("192.0.2.1", 443)],
         )
 
     @pytest.fixture
@@ -93,23 +87,15 @@ class TestWebTransportClient:
 
         return connection
 
-    async def test_close_closes_controller(self, client: WebTransportClient, mock_controller: Any) -> None:
-        client._controller = mock_controller
-
-        await client.close()
-
-        mock_controller.close.assert_awaited_once()
-        assert client._controller is None
-
-    async def test_close_idempotency_and_concurrency(self, client: WebTransportClient) -> None:
+    async def test_close_idempotency_and_concurrency(self, client: WebTransportClient, mock_controller: Any) -> None:
         await asyncio.gather(client.close(), client.close())
 
+        mock_controller.close.assert_awaited_once()
         assert client.is_closed
 
     async def test_close_reaches_terminal_state_on_controller_error(
         self, client: WebTransportClient, mock_controller: Any
     ) -> None:
-        client._controller = mock_controller
         mock_controller.close.side_effect = RuntimeError("controller close failed")
 
         with pytest.raises(expected_exception=RuntimeError, match="controller close failed"):
@@ -124,83 +110,21 @@ class TestWebTransportClient:
 
         await client.close()
 
-    async def test_close_with_done_task(self, client: WebTransportClient, mocker: MockerFixture) -> None:
-        done_task = mocker.create_autospec(spec=asyncio.Task, instance=True)
-        done_task.done.return_value = True
-        not_done_task = mocker.create_autospec(spec=asyncio.Task, instance=True)
-        not_done_task.done.return_value = False
-        client._background_tasks = {done_task, not_done_task}
-
-        async def fake_gather(*tasks: Any, **kwargs: Any) -> list[Any]:
-            for task in tasks:
-                client._background_tasks.discard(task)
-            return []
-
-        mock_gather = mocker.patch(
-            target="asyncio.gather",
-            new_callable=mocker.AsyncMock,
-            side_effect=fake_gather,
-        )
-
-        await client.close()
-
-        done_task.cancel.assert_not_called()
-        not_done_task.cancel.assert_called_once()
-        mock_gather.assert_awaited_once()
-
-        args = mock_gather.await_args[0]
-        assert set(args) == {done_task, not_done_task}
-
-    async def test_connect_already_initialized(
-        self, client: WebTransportClient, mock_controller_class: Any, mock_controller: Any, mock_resolve_host: Any
-    ) -> None:
-        client._controller = mock_controller
-
-        await client.connect(url="https://example.com")
-
-        mock_controller_class.assert_not_called()
-        mock_controller.connect.assert_awaited_once_with(remote_address=("192.0.2.1", 443), server_name="example.com")
-
-    async def test_connect_concurrent_initialization(
-        self, client: WebTransportClient, mock_controller_class: Any, mock_controller: Any, mock_resolve_host: Any
-    ) -> None:
-        await client._controller_lock.acquire()
-
-        task1 = asyncio.create_task(coro=client.connect(url="https://example.com/1"))
-        task2 = asyncio.create_task(coro=client.connect(url="https://example.com/2"))
-
-        await asyncio.sleep(delay=0.01)
-
-        client._controller_lock.release()
-
-        await asyncio.gather(task1, task2)
-
-        mock_controller_class.assert_called_once()
-        assert mock_controller.connect.call_count == 2
-
     async def test_connect_controller_raises_exception(
-        self, client: WebTransportClient, mock_controller_class: Any, mock_controller: Any, mock_resolve_host: Any
+        self, client: WebTransportClient, mock_controller: Any, mock_resolve_host: Any
     ) -> None:
-        mock_controller.connect.side_effect = RuntimeError("controller error")
+        mock_controller.create_connection.side_effect = RuntimeError("controller error")
 
         with pytest.raises(
             expected_exception=ClientError, match="wt_connection open failed actual=example.com"
         ) as exception_info:
             await client.connect(url="https://example.com")
 
-        cause_level_1 = exception_info.value.__cause__
-        assert cause_level_1 is not None
-        cause_level_2 = cause_level_1.__cause__
-        assert cause_level_2 is not None
-
-        assert "controller error" in str(cause_level_2)
+        assert isinstance(exception_info.value.__cause__, RuntimeError)
+        assert "controller error" in str(exception_info.value.__cause__)
 
     async def test_connect_fails_during_session_creation(
-        self,
-        client: WebTransportClient,
-        mock_webtransport_connection: Any,
-        mock_controller_class: Any,
-        mock_resolve_host: Any,
+        self, client: WebTransportClient, mock_webtransport_connection: Any, mock_resolve_host: Any
     ) -> None:
         mock_webtransport_connection.create_session.side_effect = RuntimeError("session init failed")
 
@@ -212,8 +136,8 @@ class TestWebTransportClient:
 
         mock_webtransport_connection.close.assert_awaited_once()
 
-    async def test_connect_failure_certificate(self, client: WebTransportClient, mock_controller_class: Any) -> None:
-        mock_controller_class.side_effect = Exception("certificate verify failed")
+    async def test_connect_failure_certificate(self, client: WebTransportClient, mock_controller: Any) -> None:
+        mock_controller.start.side_effect = Exception("certificate verify failed")
 
         with pytest.raises(
             expected_exception=ConnectionError,
@@ -221,10 +145,8 @@ class TestWebTransportClient:
         ):
             await client.connect(url="https://example.com")
 
-    async def test_connect_failure_connection_refused(
-        self, client: WebTransportClient, mock_controller_class: Any
-    ) -> None:
-        mock_controller_class.side_effect = ConnectionRefusedError()
+    async def test_connect_failure_connection_refused(self, client: WebTransportClient, mock_controller: Any) -> None:
+        mock_controller.start.side_effect = ConnectionRefusedError()
 
         with pytest.raises(
             expected_exception=ConnectionError,
@@ -233,12 +155,9 @@ class TestWebTransportClient:
             await client.connect(url="https://example.com")
 
     async def test_connect_failure_generic(
-        self,
-        client: WebTransportClient,
-        mock_controller_class: Any,
-        mock_webtransport_connection: Any,
+        self, client: WebTransportClient, mock_controller: Any, mock_webtransport_connection: Any
     ) -> None:
-        mock_controller_class.side_effect = RuntimeError("generic failure")
+        mock_controller.start.side_effect = RuntimeError("generic failure")
 
         with pytest.raises(
             expected_exception=ClientError,
@@ -246,10 +165,11 @@ class TestWebTransportClient:
         ):
             await client.connect(url="https://example.com")
 
+        mock_controller.create_connection.assert_not_awaited()
         mock_webtransport_connection.close.assert_not_awaited()
 
-    async def test_connect_failure_timeout(self, client: WebTransportClient, mock_controller_class: Any) -> None:
-        mock_controller_class.side_effect = asyncio.TimeoutError()
+    async def test_connect_failure_timeout(self, client: WebTransportClient, mock_controller: Any) -> None:
+        mock_controller.start.side_effect = asyncio.TimeoutError()
 
         with pytest.raises(
             expected_exception=TimeoutError,
@@ -258,11 +178,7 @@ class TestWebTransportClient:
             await client.connect(url="https://example.com")
 
     async def test_connect_failure_timeout_during_session(
-        self,
-        client: WebTransportClient,
-        mock_webtransport_connection: Any,
-        mock_controller_class: Any,
-        mock_resolve_host: Any,
+        self, client: WebTransportClient, mock_webtransport_connection: Any, mock_resolve_host: Any
     ) -> None:
         async def create_session(**kwargs: Any) -> Any:
             await asyncio.Event().wait()
@@ -277,408 +193,24 @@ class TestWebTransportClient:
 
         mock_webtransport_connection.close.assert_awaited_once()
 
-    async def test_connect_happy_eyeballs_abandoned_attempt_fails_late(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.1
-        sync_event = asyncio.Event()
-        connection2 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            if remote_address[0] == "10.0.0.1":
-                await sync_event.wait()
-                raise ConnectionError(message="late failure")
-            return connection2
-
-        mock_controller.connect.side_effect = connect
-
-        session = await client.connect(url="https://example.com")
-
-        assert session is mock_session
-        assert client._background_tasks
-
-        sync_event.set()
-        while client._background_tasks:
-            await asyncio.wait(fs=client._background_tasks)
-
-        assert not client._background_tasks
-        connection2.close.assert_not_called()
-
-    async def test_connect_happy_eyeballs_abandoned_attempt_succeeds_late(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.1
-        sync_event = asyncio.Event()
-        connection1 = mock_connection_factory()
-        connection2 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            if remote_address[0] == "10.0.0.1":
-                await sync_event.wait()
-                return connection1
-            return connection2
-
-        mock_controller.connect.side_effect = connect
-
-        session = await client.connect(url="https://example.com")
-
-        assert session is mock_session
-        connection1.close.assert_not_called()
-
-        sync_event.set()
-        while client._background_tasks:
-            await asyncio.wait(fs=client._background_tasks)
-
-        connection1.close.assert_awaited_once()
-        connection2.close.assert_not_called()
-
-    async def test_connect_happy_eyeballs_all_fail(
-        self,
-        client: WebTransportClient,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("2001:db8::1", 443, 0, 0), ("192.0.2.1", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_controller.connect.side_effect = ConnectionError(message="attempt failed")
-
-        with pytest.raises(
-            expected_exception=ClientError,
-            match="wt_connection open failed actual=example.com",
-        ):
-            await client.connect(url="https://example.com")
-
-        assert mock_controller.connect.await_count == 2
-
-    async def test_connect_happy_eyeballs_fallback(
-        self,
-        client: WebTransportClient,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("2001:db8::1", 443, 0, 0), ("192.0.2.1", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        connection2 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            if remote_address[0] == "2001:db8::1":
-                raise ConnectionError(message="attempt failed")
-            return connection2
-
-        mock_controller.connect.side_effect = connect
-
-        session = await client.connect(url="https://example.com")
-
-        assert session is mock_session
-        assert mock_controller.connect.await_count == 2
-        connection2.create_session.assert_awaited_once()
-
-    async def test_connect_happy_eyeballs_outer_loop_simultaneous_success_and_failure(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.0
-        sync_event = asyncio.Event()
-        connection1 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            await sync_event.wait()
-            if remote_address[0] == "10.0.0.1":
-                return connection1
-            raise ConnectionError(message="simultaneous failure")
-
-        mock_controller.connect.side_effect = connect
-        original_wait = asyncio.wait
-
-        async def mock_wait(fs: Any, **kwargs: Any) -> tuple[Any, Any]:
-            done, pending = await original_wait(fs=fs, **kwargs)
-
-            def is_failure(task: asyncio.Task[Any]) -> bool:
-                if task.cancelled():
-                    return True
-                return task.exception() is not None
-
-            ordered_done = sorted(list(done), key=is_failure)
-            return ordered_done, pending
-
-        mocker.patch(target="asyncio.wait", side_effect=mock_wait)
-
-        connect_task = asyncio.create_task(coro=client.connect(url="https://example.com"))
-
-        await asyncio.sleep(delay=0.01)
-        sync_event.set()
-
-        session = await connect_task
-
-        assert session is mock_session
-        connection1.create_session.assert_awaited_once()
-
-    async def test_connect_happy_eyeballs_simultaneous_success(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.0
-        sync_event = asyncio.Event()
-        connection1 = mock_connection_factory()
-        connection2 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            await sync_event.wait()
-            return connection1 if remote_address[0] == "10.0.0.1" else connection2
-
-        mock_controller.connect.side_effect = connect
-
-        connect_task = asyncio.create_task(coro=client.connect(url="https://example.com"))
-
-        await asyncio.sleep(delay=0.01)
-        sync_event.set()
-
-        session = await connect_task
-
-        assert session is mock_session
-        while client._background_tasks:
-            await asyncio.wait(fs=client._background_tasks)
-        assert connection1.close.call_count + connection2.close.call_count == 1
-
-    async def test_connect_happy_eyeballs_staggered_failure(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.1
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            await asyncio.sleep(delay=0.2)
-            raise ConnectionError(message="simulated failure")
-
-        mock_controller.connect.side_effect = connect
-
-        with pytest.raises(
-            expected_exception=ClientError,
-            match="wt_connection open failed actual=example.com",
-        ):
-            await client.connect(url="https://example.com")
-
-        assert mock_controller.connect.await_count == 2
-
-    async def test_connect_happy_eyeballs_staggered_success(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.1
-        connection1 = mock_connection_factory()
-        connection2 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            if remote_address[0] == "10.0.0.1":
-                await asyncio.sleep(delay=0.3)
-                return connection1
-            await asyncio.sleep(delay=0.1)
-            return connection2
-
-        mock_controller.connect.side_effect = connect
-
-        session = await client.connect(url="https://example.com")
-
-        assert session is mock_session
-        connection2.create_session.assert_awaited_once()
-        connection1.close.assert_not_called()
-
-        while client._background_tasks:
-            await asyncio.wait(fs=client._background_tasks)
-        connection1.close.assert_awaited_once()
-
-    async def test_connect_happy_eyeballs_while_loop_double_success(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443), ("10.0.0.3", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.1
-        sync_event = asyncio.Event()
-        connection1 = mock_connection_factory()
-        connection2 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            if remote_address[0] == "10.0.0.3":
-                raise ConnectionError(message="fast failure")
-            await sync_event.wait()
-            return connection1 if remote_address[0] == "10.0.0.1" else connection2
-
-        mock_controller.connect.side_effect = connect
-
-        async def trigger_event() -> None:
-            await asyncio.sleep(delay=0.3)
-            sync_event.set()
-
-        asyncio.create_task(coro=trigger_event())
-
-        session = await client.connect(url="https://example.com")
-
-        assert session is mock_session
-        while client._background_tasks:
-            await asyncio.wait(fs=client._background_tasks)
-        assert mock_controller.connect.await_count == 3
-        assert connection1.close.call_count + connection2.close.call_count == 1
-
-    async def test_connect_happy_eyeballs_while_loop_simultaneous_success_and_failure(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_session: Any,
-        mock_connection_factory: Callable[[], Any],
-        mocker: MockerFixture,
-    ) -> None:
-        mocker.patch(
-            target="pywebtransport.client._resolve_host",
-            return_value=[("10.0.0.1", 443), ("10.0.0.2", 443), ("10.0.0.3", 443)],
-            new_callable=mocker.AsyncMock,
-        )
-        mock_client_config.connection_attempt_delay = 0.1
-        sync_event = asyncio.Event()
-        connection1 = mock_connection_factory()
-
-        async def connect(*, remote_address: Address, server_name: str) -> Any:
-            if remote_address[0] == "10.0.0.3":
-                raise ConnectionError(message="fast failure")
-            await sync_event.wait()
-            if remote_address[0] == "10.0.0.1":
-                return connection1
-            raise ConnectionError(message="simultaneous failure")
-
-        mock_controller.connect.side_effect = connect
-        original_wait = asyncio.wait
-
-        async def mock_wait(fs: Any, **kwargs: Any) -> tuple[Any, Any]:
-            done, pending = await original_wait(fs=fs, **kwargs)
-
-            def is_failure(task: asyncio.Task[Any]) -> bool:
-                if task.cancelled():
-                    return True
-                return task.exception() is not None
-
-            ordered_done = sorted(list(done), key=is_failure)
-            return ordered_done, pending
-
-        mocker.patch(target="asyncio.wait", side_effect=mock_wait)
-
-        async def trigger_event() -> None:
-            await asyncio.sleep(delay=0.3)
-            sync_event.set()
-
-        asyncio.create_task(coro=trigger_event())
-
-        session = await client.connect(url="https://example.com")
-
-        assert session is mock_session
-        assert mock_controller.connect.await_count == 3
-        connection1.create_session.assert_awaited_once()
-
     async def test_connect_success(
         self,
         client: WebTransportClient,
-        mock_controller_class: Any,
         mock_controller: Any,
         mock_webtransport_connection: Any,
         mock_session: Any,
         mock_resolve_host: Any,
     ) -> None:
-        session = await client.connect(url="https://example.com")
+        session = await client.connect(url="https://example.com:4433")
 
-        mock_controller_class.assert_called_once()
-        assert mock_controller_class.call_args.kwargs["connection_factory"] == client._create_connection
-        mock_resolve_host.assert_awaited_once_with(host="example.com", port=443)
-        mock_controller.connect.assert_awaited_once_with(remote_address=("192.0.2.1", 443), server_name="example.com")
+        mock_controller.start.assert_awaited_once_with()
+        mock_resolve_host.assert_awaited_once_with(host="example.com", port=4433)
+        mock_controller.create_connection.assert_awaited_once_with(
+            authority="example.com:4433", remote_addresses=[("192.0.2.1", 443)], server_name="example.com"
+        )
         mock_webtransport_connection.create_session.assert_awaited_once()
 
         _, session_kwargs = mock_webtransport_connection.create_session.call_args
-        assert session_kwargs["authority"] == "example.com"
         assert session_kwargs["path"] == "/"
         assert session_kwargs["wt_available_protocols"] is None
 
@@ -689,8 +221,6 @@ class TestWebTransportClient:
     async def test_connect_success_with_wt_available_protocols(
         self,
         client: WebTransportClient,
-        mock_controller_class: Any,
-        mock_controller: Any,
         mock_webtransport_connection: Any,
         mock_session: Any,
         mock_resolve_host: Any,
@@ -707,8 +237,6 @@ class TestWebTransportClient:
         self,
         client: WebTransportClient,
         mock_client_config: Any,
-        mock_controller_class: Any,
-        mock_controller: Any,
         mock_webtransport_connection: Any,
         mock_session: Any,
         mock_resolve_host: Any,
@@ -724,19 +252,47 @@ class TestWebTransportClient:
         assert session_kwargs["wt_available_protocols"] == ["config-proto"]
         assert isinstance(session_kwargs["wt_available_protocols"], list)
 
-    async def test_connect_when_closed(self, client: WebTransportClient) -> None:
+    async def test_connect_when_close_called(self, client: WebTransportClient, mock_controller: Any) -> None:
+        close_task = asyncio.create_task(coro=client.close())
+        await asyncio.sleep(delay=0)
+
+        with pytest.raises(expected_exception=ClientError, match="app_client validate failed"):
+            await client.connect(url="https://example.com")
+
+        await close_task
+        mock_controller.start.assert_not_awaited()
+
+    async def test_connect_when_closed(self, client: WebTransportClient, mock_controller: Any) -> None:
         await client.close()
 
         with pytest.raises(expected_exception=ClientError, match="app_client validate failed"):
             await client.connect(url="https://example.com")
 
+        mock_controller.start.assert_not_awaited()
+
+    async def test_connect_when_closing(self, client: WebTransportClient, mock_controller: Any) -> None:
+        closing_event = asyncio.Event()
+        resume_event = asyncio.Event()
+
+        async def mock_close() -> None:
+            closing_event.set()
+            await resume_event.wait()
+
+        mock_controller.close.side_effect = mock_close
+        close_task = asyncio.create_task(coro=client.close())
+        await closing_event.wait()
+
+        with pytest.raises(expected_exception=ClientError, match="app_client validate failed"):
+            await client.connect(url="https://example.com")
+
+        assert not client.is_closed
+        resume_event.set()
+        await close_task
+
+        assert client.is_closed
+
     async def test_connect_with_explicit_user_agent_header(
-        self,
-        client: WebTransportClient,
-        mock_controller_class: Any,
-        mock_client_config: Any,
-        mock_webtransport_connection: Any,
-        mock_resolve_host: Any,
+        self, client: WebTransportClient, mock_webtransport_connection: Any, mock_resolve_host: Any
     ) -> None:
         custom_user_agent = "ExplicitUA/1.0"
 
@@ -750,7 +306,6 @@ class TestWebTransportClient:
     async def test_connect_with_headers_merging(
         self,
         client: WebTransportClient,
-        mock_controller_class: Any,
         mock_client_config: Any,
         mock_webtransport_connection: Any,
         mock_resolve_host: Any,
@@ -765,11 +320,7 @@ class TestWebTransportClient:
         assert passed_headers == [(b"user-agent", "ConfigUA/1.0"), (b"x-global", b"2"), (b"x-local", "3")]
 
     async def test_connect_with_headers_merging_real_config(
-        self,
-        mock_controller_class: Any,
-        mock_controller: Any,
-        mock_webtransport_connection: Any,
-        mock_resolve_host: Any,
+        self, mock_controller_class: Any, mock_webtransport_connection: Any, mock_resolve_host: Any
     ) -> None:
         config = ClientConfig(headers={"global": "1"})
         client = WebTransportClient(config=config)
@@ -798,68 +349,113 @@ class TestWebTransportClient:
             handle=7, controller=mock_controller, config=client.config, is_client=True
         )
 
-    def test_initialization_custom_config(self, mocker: MockerFixture) -> None:
+    def test_initialization_custom_config(
+        self, mocker: MockerFixture, mock_controller_class: Any, mock_controller: Any
+    ) -> None:
         mock_config = mocker.create_autospec(spec=ClientConfig, instance=True)
 
         client = WebTransportClient(config=mock_config)
 
         assert client.config is mock_config
-        assert client._controller is None
+        mock_controller_class.assert_called_once_with(
+            connection_factory=client._create_connection, config=mock_config, is_client=True
+        )
+        assert client._controller is mock_controller
         assert not client.is_closed
 
     def test_initialization_default(self) -> None:
         client = WebTransportClient()
 
         assert isinstance(client.config, ClientConfig)
-        assert client._controller is None
+        assert isinstance(client._controller, EndpointController)
         assert not client.is_closed
 
-    def test_local_addresses_empty(self, client: WebTransportClient, mock_controller: Any) -> None:
-        client._controller = mock_controller
-        mock_controller.get_local_addresses.return_value = []
-
-        assert client.local_addresses == []
-
-    def test_local_addresses_no_controller(self, client: WebTransportClient) -> None:
-        client._controller = None
-
-        assert client.local_addresses == []
-
-    def test_local_addresses_with_controller(self, client: WebTransportClient, mock_controller: Any) -> None:
-        client._controller = mock_controller
-
+    def test_local_addresses(self, client: WebTransportClient, mock_controller: Any) -> None:
         assert client.local_addresses == [("192.0.2.1", 0)]
+        mock_controller.get_local_addresses.assert_called_once_with()
 
-    async def test_race_addresses_controller_not_initialized(
-        self, client: WebTransportClient, mock_client_config: Any
-    ) -> None:
-        client._controller = None
 
-        with pytest.raises(expected_exception=ConnectionError) as exception_info:
-            await client._race_addresses(
-                addresses=[("127.0.0.1", 443)], host="example.com", connection_config=mock_client_config
-            )
+async def test_discover_nat64_prefixes_gaierror(mocker: MockerFixture) -> None:
+    mock_loop = mocker.create_autospec(spec=asyncio.AbstractEventLoop, instance=True)
+    mock_loop.getaddrinfo.side_effect = socket.gaierror("Name or service not known")
+    mocker.patch(target="asyncio.get_running_loop", return_value=mock_loop)
 
-        assert isinstance(exception_info.value.__cause__, ClientError)
-        assert "app_client validate failed" in str(exception_info.value.__cause__)
+    result = await _discover_nat64_prefixes()
 
-    async def test_race_addresses_empty_list(
-        self, client: WebTransportClient, mock_client_config: Any, mocker: MockerFixture
-    ) -> None:
-        client._controller = mocker.create_autospec(spec=EndpointController, instance=True)
+    assert result == []
 
-        with pytest.raises(
-            expected_exception=ConnectionError, match="wt_connection open failed actual=example.com"
-        ) as exception_info:
-            await client._race_addresses(addresses=[], host="example.com", connection_config=mock_client_config)
 
-        assert exception_info.value.__cause__ is None
+async def test_discover_nat64_prefixes_multiple_prefixes_and_deduplication(mocker: MockerFixture) -> None:
+    mock_loop = mocker.create_autospec(spec=asyncio.AbstractEventLoop, instance=True)
+    mock_loop.getaddrinfo.return_value = [
+        (socket.AF_INET6, socket.SOCK_DGRAM, 17, "", ("64:ff9b::c000:aa", 0, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_DGRAM, 17, "", ("2001:db8:64::c000:aa", 0, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_DGRAM, 17, "", ("64:ff9b::c000:ab", 0, 0, 0)),
+        (socket.AF_INET6, socket.SOCK_DGRAM, 17, "", ("2001:db8::1", 0, 0, 0)),
+    ]
+    mocker.patch(target="asyncio.get_running_loop", return_value=mock_loop)
+
+    result = await _discover_nat64_prefixes()
+
+    mock_loop.getaddrinfo.assert_awaited_once_with(
+        host=b"ipv4only.arpa.", port=None, family=socket.AF_INET6, type=socket.SOCK_DGRAM
+    )
+    assert result == [
+        ipaddress.IPv6Network(address="64:ff9b::/96"),
+        ipaddress.IPv6Network(address="2001:db8:64::/96"),
+    ]
+
+
+@pytest.mark.parametrize(
+    argnames="ip_address",
+    argvalues=["2001:db8:0:0:100:c000:aa:0", "2001:db8::1", "c000:aa:1:0:c0:0:aa00:0"],
+)
+def test_extract_nat64_prefix_not_found(ip_address: str) -> None:
+    result = _extract_nat64_prefix(ip_address=ipaddress.IPv6Address(address=ip_address))
+
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    argnames="ip_address, expected",
+    argvalues=[
+        ("2001:db8:122:344::c000:aa", "2001:db8:122:344::/96"),
+        ("2001:db8:122:344:c0:0:aa00:0", "2001:db8:122:344::/64"),
+        ("2001:db8:122:3c0:0:aa::", "2001:db8:122:300::/56"),
+        ("2001:db8:122:c000:0:aa00::", "2001:db8:122::/48"),
+        ("2001:db8:1c0:0:aa::", "2001:db8:100::/40"),
+        ("2001:db8:c000:aa::", "2001:db8::/32"),
+        ("64:ff9b::c000:ab", "64:ff9b::/96"),
+        ("c000:aa:1:0:c0:0:ab00:0", "c000:aa:1::/64"),
+    ],
+)
+def test_extract_nat64_prefix_success(ip_address: str, expected: str) -> None:
+    result = _extract_nat64_prefix(ip_address=ipaddress.IPv6Address(address=ip_address))
+
+    assert result == ipaddress.IPv6Network(address=expected)
+
+
+@pytest.mark.parametrize(
+    argnames="side_effect, expected",
+    argvalues=[(None, True), (OSError(), False)],
+)
+def test_has_source_address(mocker: MockerFixture, side_effect: OSError | None, expected: bool) -> None:
+    mock_socket = mocker.create_autospec(spec=socket.socket, instance=True)
+    mock_socket.__enter__.return_value = mock_socket
+    mock_socket.connect.side_effect = side_effect
+    mock_socket_class = mocker.patch(target="socket.socket", return_value=mock_socket)
+
+    result = _has_source_address(family=socket.AF_INET, address=("192.0.2.1", 443))
+
+    mock_socket_class.assert_called_once_with(family=socket.AF_INET, type=socket.SOCK_DGRAM)
+    mock_socket.connect.assert_called_once_with(("192.0.2.1", 443))
+    assert result is expected
 
 
 def test_merge_headers_dict() -> None:
-    result = _merge_headers(base=[(b"a", "1")], update={"B": "2", "\u212a": "3"})
+    result = _merge_headers(base=[(b"a", "1")], update={"B": "2", "K": "3"})
 
-    assert result == [(b"a", "1"), (b"b", "2"), ("\u212a".encode(), "3")]
+    assert result == [(b"a", "1"), (b"b", "2"), ("K".encode(), "3")]
 
 
 def test_merge_headers_list() -> None:
@@ -967,6 +563,7 @@ async def test_resolve_host_domain_name(mocker: MockerFixture) -> None:
     mock_loop = mocker.create_autospec(spec=asyncio.AbstractEventLoop, instance=True)
     mock_loop.getaddrinfo.return_value = [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("192.0.2.100", 443))]
     mocker.patch(target="asyncio.get_running_loop", return_value=mock_loop)
+    mock_has_source_address = mocker.patch(target="pywebtransport.client._has_source_address", return_value=True)
 
     result = await _resolve_host(host="example.com", port=443)
 
@@ -974,6 +571,7 @@ async def test_resolve_host_domain_name(mocker: MockerFixture) -> None:
     mock_loop.getaddrinfo.assert_awaited_once_with(
         host=b"example.com", port=443, family=socket.AF_UNSPEC, type=socket.SOCK_DGRAM
     )
+    mock_has_source_address.assert_called_once_with(family=socket.AF_INET, address=("192.0.2.100", 443))
 
 
 async def test_resolve_host_gaierror_translation(mocker: MockerFixture) -> None:
@@ -987,6 +585,7 @@ async def test_resolve_host_gaierror_translation(mocker: MockerFixture) -> None:
 
 async def test_resolve_host_ipv4_fast_path(mocker: MockerFixture) -> None:
     mock_loop = mocker.patch(target="asyncio.get_running_loop")
+    mocker.patch(target="pywebtransport.client._has_source_address", return_value=True)
 
     result = await _resolve_host(host="192.0.2.1", port=443)
 
@@ -1012,7 +611,67 @@ async def test_resolve_host_multiple_ips_and_deduplication(mocker: MockerFixture
         (socket.AF_INET6, socket.SOCK_DGRAM, 17, "", ("2001:db8::2", 443, 0, 0)),
     ]
     mocker.patch(target="asyncio.get_running_loop", return_value=mock_loop)
+    mocker.patch(target="pywebtransport.client._has_source_address", return_value=True)
 
     result = await _resolve_host(host="multihomed.local", port=443)
 
     assert result == [("2001:db8::1", 443, 0, 0), ("192.0.2.100", 443), ("2001:db8::2", 443, 0, 0)]
+
+
+async def test_resolve_host_nat64_prefixes_not_discovered(mocker: MockerFixture) -> None:
+    mock_loop = mocker.create_autospec(spec=asyncio.AbstractEventLoop, instance=True)
+    mock_loop.getaddrinfo.return_value = [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("192.0.2.100", 443))]
+    mocker.patch(target="asyncio.get_running_loop", return_value=mock_loop)
+    mocker.patch(target="pywebtransport.client._has_source_address", return_value=False)
+    mock_discover_nat64_prefixes = mocker.patch(
+        target="pywebtransport.client._discover_nat64_prefixes", new_callable=mocker.AsyncMock, return_value=[]
+    )
+
+    result = await _resolve_host(host="example.com", port=443)
+
+    mock_discover_nat64_prefixes.assert_awaited_once_with()
+    assert result == [("192.0.2.100", 443)]
+
+
+async def test_resolve_host_nat64_synthesis(mocker: MockerFixture) -> None:
+    mock_loop = mocker.create_autospec(spec=asyncio.AbstractEventLoop, instance=True)
+    mock_loop.getaddrinfo.return_value = [
+        (socket.AF_INET6, socket.SOCK_DGRAM, 17, "", ("64:ff9b::808:808", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("8.8.8.8", 443)),
+        (socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("10.0.0.5", 443)),
+    ]
+    mocker.patch(target="asyncio.get_running_loop", return_value=mock_loop)
+    mocker.patch(target="pywebtransport.client._has_source_address", return_value=False)
+    mock_discover_nat64_prefixes = mocker.patch(
+        target="pywebtransport.client._discover_nat64_prefixes",
+        new_callable=mocker.AsyncMock,
+        return_value=[ipaddress.IPv6Network(address="64:ff9b::/96"), ipaddress.IPv6Network(address="2001:db8:64::/96")],
+    )
+
+    result = await _resolve_host(host="example.com", port=443)
+
+    mock_discover_nat64_prefixes.assert_awaited_once_with()
+    assert result == [
+        ("64:ff9b::808:808", 443, 0, 0),
+        ("2001:db8:64::808:808", 443, 0, 0),
+        ("2001:db8:64::a00:5", 443, 0, 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    argnames="prefix, expected",
+    argvalues=[
+        ("2001:db8:100::/40", "2001:db8:1c0:2:21::"),
+        ("2001:db8:122:300::/56", "2001:db8:122:3c0:0:221::"),
+        ("2001:db8:122:344::/64", "2001:db8:122:344:c0:2:2100:0"),
+        ("2001:db8:122:344::/96", "2001:db8:122:344::c000:221"),
+        ("2001:db8:122::/48", "2001:db8:122:c000:2:2100::"),
+        ("2001:db8::/32", "2001:db8:c000:221::"),
+    ],
+)
+def test_synthesize_nat64_address(prefix: str, expected: str) -> None:
+    result = _synthesize_nat64_address(
+        prefix=ipaddress.IPv6Network(address=prefix), ip_address=ipaddress.IPv4Address(address="192.0.2.33")
+    )
+
+    assert result == ipaddress.IPv6Address(address=expected)

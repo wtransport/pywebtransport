@@ -5,10 +5,8 @@ use rstest::{fixture, rstest};
 
 use super::*;
 use crate::common::constants::{ERR_LIB_STREAM_STATE_ERROR, ERR_WT_APPLICATION_ERROR_FIRST};
-use crate::common::types::{
-    ErrorSource, EventType, StreamDirection, StreamReceiveState, StreamSendState,
-};
-use crate::protocol::events::{Effect, RequestResult};
+use crate::common::types::{ErrorSource, StreamDirection, StreamReceiveState, StreamSendState};
+use crate::protocol::events::{CommandResult, Effect};
 use crate::protocol::utils;
 
 fn create_stream(direction: StreamDirection) -> Stream {
@@ -57,7 +55,7 @@ fn test_abort_bidirectional_success(mut fixture_stream: Stream) {
 }
 
 #[rstest]
-fn test_abort_fails_pending_requests_success(mut fixture_stream: Stream) {
+fn test_abort_fails_pending_commands_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"data"), false, 0);
     fixture_stream.read(2, 100);
 
@@ -67,24 +65,24 @@ fn test_abort_fails_pending_requests_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::ResetQuicStream { .. },
-            Effect::FailUserRequest {
-                request_id: 1,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 1,
                 error_code: None,
+                source: ErrorSource::Stream,
                 ..
             },
             Effect::StopQuicStream { .. },
-            Effect::FailUserRequest {
-                request_id: 2,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 2,
                 error_code: None,
+                source: ErrorSource::Stream,
                 ..
             }
         ]
     ));
     assert_eq!(fixture_stream.write_buffer_size, 0);
     assert!(fixture_stream.write_buffer.is_empty());
-    assert!(fixture_stream.pending_read_requests.is_empty());
+    assert!(fixture_stream.pending_read_commands.is_empty());
 }
 
 #[rstest]
@@ -167,7 +165,7 @@ fn test_flush_writes_without_credit_keeps_buffer_success(mut fixture_stream: Str
     assert!(effects.is_empty());
     assert_eq!(fixture_stream.write_buffer.len(), 1);
     assert_eq!(fixture_stream.write_buffer_size, 4);
-    assert!(fixture_stream.pending_write_request_id.is_none());
+    assert!(fixture_stream.pending_write_command_id.is_none());
 }
 
 #[rstest]
@@ -178,9 +176,9 @@ fn test_get_diagnostics_snapshot_generation_success(mut fixture_stream: Stream) 
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 2,
-            result: RequestResult::StreamDiagnostics(diagnostics),
+        [Effect::CompleteUserCommand {
+            command_id: 2,
+            result: CommandResult::StreamDiagnostics(diagnostics),
         }] if diagnostics.stream_id == 0
             && diagnostics.session_id == 0
             && diagnostics.direction == StreamDirection::Bidirectional
@@ -211,12 +209,8 @@ fn test_handle_data_acknowledged_completes_sending_part_success(mut fixture_stre
     assert!(matches!(
         effects.as_slice(),
         [Effect::EmitStreamEvent {
+            event: StreamEvent::AllDataCommitted,
             stream_id: 0,
-            event_type: EventType::StreamAllDataCommitted,
-            session_id: None,
-            direction: None,
-            is_peer_initiated: None,
-            error_code: None,
         }]
     ));
     assert_eq!(
@@ -226,7 +220,7 @@ fn test_handle_data_acknowledged_completes_sending_part_success(mut fixture_stre
 }
 
 #[rstest]
-fn test_handle_data_sent_continues_partial_request_success(mut fixture_stream: Stream) {
+fn test_handle_data_sent_continues_partial_command_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"long data"), false, 4);
 
     let (effects, sent) = fixture_stream.handle_data_sent(100);
@@ -240,12 +234,12 @@ fn test_handle_data_sent_continues_partial_request_success(mut fixture_stream: S
             ..
         }] if data.as_ref() == b" data"
     ));
-    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
+    assert_eq!(fixture_stream.pending_write_command_id, Some(1));
     assert_eq!(fixture_stream.write_buffer_size, 0);
 }
 
 #[rstest]
-fn test_handle_data_sent_flushes_next_request_success(mut fixture_stream: Stream) {
+fn test_handle_data_sent_flushes_next_command_success(mut fixture_stream: Stream) {
     fixture_stream.write(1, Bytes::from_static(b"first"), false, 100);
     fixture_stream.write(2, Bytes::from_static(b"second"), false, 100);
 
@@ -255,18 +249,18 @@ fn test_handle_data_sent_flushes_next_request_success(mut fixture_stream: Stream
     assert!(matches!(
         effects.as_slice(),
         [
-            Effect::CompleteUserRequest {
-                request_id: 1,
-                result: RequestResult::None,
+            Effect::CompleteUserCommand {
+                command_id: 1,
+                result: CommandResult::None,
             },
             Effect::SendQuicStreamData { data, .. }
         ] if data.as_ref() == b"second"
     ));
-    assert_eq!(fixture_stream.pending_write_request_id, Some(2));
+    assert_eq!(fixture_stream.pending_write_command_id, Some(2));
 }
 
 #[rstest]
-fn test_handle_data_sent_without_pending_request_no_op_success(mut fixture_stream: Stream) {
+fn test_handle_data_sent_without_pending_command_no_op_success(mut fixture_stream: Stream) {
     let (effects, sent) = fixture_stream.handle_data_sent(100);
 
     assert_eq!(sent, 0);
@@ -352,10 +346,10 @@ fn test_read_after_reset_fails_with_peer_error_code(mut fixture_stream: Stream) 
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: Some(0x100),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -369,9 +363,9 @@ fn test_read_after_stream_ended_consumed_returns_eof_success(mut fixture_stream:
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::StreamData(read_data),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::StreamData(read_data),
         }] if read_data.is_empty()
     ));
     assert_eq!(
@@ -388,9 +382,9 @@ fn test_read_after_stream_ended_received_consumes_eof_success(mut fixture_stream
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::StreamData(read_data),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::StreamData(read_data),
         }] if read_data.is_empty()
     ));
     assert_eq!(
@@ -400,14 +394,14 @@ fn test_read_after_stream_ended_received_consumes_eof_success(mut fixture_stream
 }
 
 #[rstest]
-fn test_read_queues_request_while_another_is_pending_success(mut fixture_stream: Stream) {
+fn test_read_queues_command_while_another_is_pending_success(mut fixture_stream: Stream) {
     fixture_stream.read(1, 100);
 
     let effects = fixture_stream.read(2, 50);
 
     assert!(effects.is_empty());
     assert_eq!(
-        fixture_stream.pending_read_requests,
+        fixture_stream.pending_read_commands,
         VecDeque::from([(1, 100), (2, 50)])
     );
 }
@@ -419,11 +413,11 @@ fn test_read_requests_quic_stream_data_success(mut fixture_stream: Stream) {
     assert!(matches!(
         effects.as_slice(),
         [Effect::ReceiveQuicStreamData {
-            stream_id: 0,
             max_size: 100,
+            stream_id: 0,
         }]
     ));
-    assert_eq!(fixture_stream.pending_read_requests.len(), 1);
+    assert_eq!(fixture_stream.pending_read_commands.len(), 1);
 }
 
 #[rstest]
@@ -434,10 +428,10 @@ fn test_read_send_only_fails() {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -451,8 +445,8 @@ fn test_read_zero_size_after_stream_ended_received_keeps_eof_success(mut fixture
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            result: RequestResult::StreamData(read_data),
+        [Effect::CompleteUserCommand {
+            result: CommandResult::StreamData(read_data),
             ..
         }] if read_data.is_empty()
     ));
@@ -468,12 +462,12 @@ fn test_read_zero_size_returns_empty_success(mut fixture_stream: Stream) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::StreamData(read_data),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::StreamData(read_data),
         }] if read_data.is_empty()
     ));
-    assert!(fixture_stream.pending_read_requests.is_empty());
+    assert!(fixture_stream.pending_read_commands.is_empty());
 }
 
 #[rstest]
@@ -493,12 +487,12 @@ fn test_receive_data_delivers_to_pending_read_success(mut fixture_stream: Stream
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::StreamData(read_data),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::StreamData(read_data),
         }] if read_data.as_ref() == b"incoming"
     ));
-    assert!(fixture_stream.pending_read_requests.is_empty());
+    assert!(fixture_stream.pending_read_commands.is_empty());
 }
 
 #[rstest]
@@ -511,15 +505,15 @@ fn test_receive_data_requests_data_for_next_pending_read_success(mut fixture_str
     assert!(matches!(
         effects.as_slice(),
         [
-            Effect::CompleteUserRequest { request_id: 1, .. },
+            Effect::CompleteUserCommand { command_id: 1, .. },
             Effect::ReceiveQuicStreamData {
-                stream_id: 0,
                 max_size: 50,
+                stream_id: 0,
             }
         ]
     ));
     assert_eq!(
-        fixture_stream.pending_read_requests,
+        fixture_stream.pending_read_commands,
         VecDeque::from([(2, 50)])
     );
 }
@@ -536,13 +530,13 @@ fn test_receive_data_stream_ended_with_data_drains_remaining_pending_reads_succe
     assert!(matches!(
         effects.as_slice(),
         [
-            Effect::CompleteUserRequest {
-                request_id: 1,
-                result: RequestResult::StreamData(first_read_data),
+            Effect::CompleteUserCommand {
+                command_id: 1,
+                result: CommandResult::StreamData(first_read_data),
             },
-            Effect::CompleteUserRequest {
-                request_id: 2,
-                result: RequestResult::StreamData(second_read_data),
+            Effect::CompleteUserCommand {
+                command_id: 2,
+                result: CommandResult::StreamData(second_read_data),
             }
         ] if first_read_data.as_ref() == b"final" && second_read_data.is_empty()
     ));
@@ -550,7 +544,7 @@ fn test_receive_data_stream_ended_with_data_drains_remaining_pending_reads_succe
         fixture_stream.receive_state,
         Some(StreamReceiveState::DataRead)
     );
-    assert!(fixture_stream.pending_read_requests.is_empty());
+    assert!(fixture_stream.pending_read_commands.is_empty());
 }
 
 #[rstest]
@@ -563,9 +557,9 @@ fn test_receive_data_stream_ended_with_data_keeps_eof_for_next_read_success(
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::StreamData(read_data),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::StreamData(read_data),
         }] if read_data.as_ref() == b"final"
     ));
     assert_eq!(
@@ -582,9 +576,9 @@ fn test_receive_data_stream_ended_without_data_delivers_eof_success(mut fixture_
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::StreamData(read_data),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::StreamData(read_data),
         }] if read_data.is_empty()
     ));
     assert_eq!(
@@ -639,20 +633,21 @@ fn test_receive_reset_fails_pending_reads_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::EmitStreamEvent {
-                event_type: EventType::StreamResetReceived,
-                error_code: Some(0x100),
+                event: StreamEvent::ResetReceived {
+                    error_code: Some(0x100),
+                },
                 ..
             },
-            Effect::FailUserRequest {
-                request_id: 1,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 1,
                 error_code: Some(0x100),
+                source: ErrorSource::Stream,
                 ..
             },
-            Effect::FailUserRequest {
-                request_id: 2,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 2,
                 error_code: Some(0x100),
+                source: ErrorSource::Stream,
                 ..
             }
         ]
@@ -690,8 +685,7 @@ fn test_receive_reset_unknown_error_code_success(mut fixture_stream: Stream) {
     assert!(matches!(
         effects.as_slice(),
         [Effect::EmitStreamEvent {
-            event_type: EventType::StreamResetReceived,
-            error_code: None,
+            event: StreamEvent::ResetReceived { error_code: None },
             ..
         }]
     ));
@@ -723,20 +717,21 @@ fn test_receive_stop_sending_fails_pending_write_success(mut fixture_stream: Str
         effects.as_slice(),
         [
             Effect::EmitStreamEvent {
-                event_type: EventType::StreamStopSendingReceived,
-                error_code: Some(0x100),
+                event: StreamEvent::StopSendingReceived {
+                    error_code: Some(0x100),
+                },
                 ..
             },
             Effect::ResetQuicStream { error_code, .. },
-            Effect::FailUserRequest {
-                request_id: 1,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 1,
                 error_code: Some(0x100),
+                source: ErrorSource::Stream,
                 ..
             }
         ] if *error_code == h3_error_code
     ));
-    assert!(fixture_stream.pending_write_request_id.is_none());
+    assert!(fixture_stream.pending_write_command_id.is_none());
 }
 
 #[rstest]
@@ -768,8 +763,9 @@ fn test_receive_stop_sending_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::EmitStreamEvent {
-                event_type: EventType::StreamStopSendingReceived,
-                error_code: Some(0x100),
+                event: StreamEvent::StopSendingReceived {
+                    error_code: Some(0x100),
+                },
                 ..
             },
             Effect::ResetQuicStream { error_code, .. }
@@ -790,21 +786,21 @@ fn test_reset_fails_buffered_and_pending_writes_success(mut fixture_stream: Stre
         effects.as_slice(),
         [
             Effect::ResetQuicStream { .. },
-            Effect::FailUserRequest {
-                request_id: 1,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 1,
                 error_code: Some(404),
+                source: ErrorSource::Stream,
                 ..
             },
-            Effect::FailUserRequest {
-                request_id: 2,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 2,
                 error_code: Some(404),
+                source: ErrorSource::Stream,
                 ..
             },
-            Effect::CompleteUserRequest {
-                request_id: 3,
-                result: RequestResult::None,
+            Effect::CompleteUserCommand {
+                command_id: 3,
+                result: CommandResult::None,
             }
         ]
     ));
@@ -822,8 +818,8 @@ fn test_reset_fails_partially_sent_write_once_success(mut fixture_stream: Stream
         effects.as_slice(),
         [
             Effect::ResetQuicStream { .. },
-            Effect::FailUserRequest { request_id: 1, .. },
-            Effect::CompleteUserRequest { request_id: 2, .. }
+            Effect::FailUserCommand { command_id: 1, .. },
+            Effect::CompleteUserCommand { command_id: 2, .. }
         ]
     ));
 }
@@ -836,9 +832,9 @@ fn test_reset_local_command_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::ResetQuicStream { error_code, .. },
-            Effect::CompleteUserRequest {
-                request_id: 1,
-                result: RequestResult::None,
+            Effect::CompleteUserCommand {
+                command_id: 1,
+                result: CommandResult::None,
             }
         ] if *error_code == utils::h3_error_code(404)
     ));
@@ -857,7 +853,7 @@ fn test_reset_local_command_with_invalid_code_fallbacks_to_first(mut fixture_str
                 error_code: ERR_WT_APPLICATION_ERROR_FIRST,
                 ..
             },
-            Effect::CompleteUserRequest { request_id: 1, .. }
+            Effect::CompleteUserCommand { command_id: 1, .. }
         ]
     ));
     assert_eq!(fixture_stream.send_error_code, Some(0));
@@ -871,9 +867,9 @@ fn test_reset_on_reset_sent_idempotency_success(mut fixture_stream: Stream) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 2,
-            result: RequestResult::None,
+        [Effect::CompleteUserCommand {
+            command_id: 2,
+            result: CommandResult::None,
         }]
     ));
     assert_eq!(fixture_stream.send_error_code, Some(404));
@@ -887,10 +883,10 @@ fn test_reset_receive_only_fails() {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -906,9 +902,9 @@ fn test_stop_after_stream_ended_received_terminates_without_frame_success(
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::None,
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::None,
         }]
     ));
     assert_eq!(
@@ -928,15 +924,15 @@ fn test_stop_local_command_success(mut fixture_stream: Stream) {
         effects.as_slice(),
         [
             Effect::StopQuicStream { error_code, .. },
-            Effect::FailUserRequest {
-                request_id: 9,
-                source: ErrorSource::Stream,
+            Effect::FailUserCommand {
+                command_id: 9,
                 error_code: Some(500),
+                source: ErrorSource::Stream,
                 ..
             },
-            Effect::CompleteUserRequest {
-                request_id: 1,
-                result: RequestResult::None,
+            Effect::CompleteUserCommand {
+                command_id: 1,
+                result: CommandResult::None,
             }
         ] if *error_code == utils::h3_error_code(500)
     ));
@@ -944,7 +940,7 @@ fn test_stop_local_command_success(mut fixture_stream: Stream) {
         fixture_stream.receive_state,
         Some(StreamReceiveState::ResetRead)
     );
-    assert!(fixture_stream.pending_read_requests.is_empty());
+    assert!(fixture_stream.pending_read_commands.is_empty());
 }
 
 #[rstest]
@@ -958,7 +954,7 @@ fn test_stop_local_command_with_invalid_code_fallbacks_to_first(mut fixture_stre
                 error_code: ERR_WT_APPLICATION_ERROR_FIRST,
                 ..
             },
-            Effect::CompleteUserRequest { request_id: 1, .. }
+            Effect::CompleteUserCommand { command_id: 1, .. }
         ]
     ));
     assert_eq!(fixture_stream.receive_error_code, Some(0));
@@ -972,9 +968,9 @@ fn test_stop_on_reset_read_idempotency_success(mut fixture_stream: Stream) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 2,
-            result: RequestResult::None,
+        [Effect::CompleteUserCommand {
+            command_id: 2,
+            result: CommandResult::None,
         }]
     ));
     assert_eq!(fixture_stream.receive_error_code, Some(500));
@@ -988,10 +984,10 @@ fn test_stop_send_only_fails() {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -1006,10 +1002,10 @@ fn test_write_after_end_stream_buffered_fails(mut fixture_stream: Stream) {
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 2,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 2,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -1026,10 +1022,10 @@ fn test_write_buffer_overflow_error_success(mut fixture_stream: Stream) {
     assert_eq!(fixture_stream.write_buffer_size, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -1044,9 +1040,9 @@ fn test_write_empty_end_stream_after_end_stream_sent_no_op_success(mut fixture_s
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 2,
-            result: RequestResult::None,
+        [Effect::CompleteUserCommand {
+            command_id: 2,
+            result: CommandResult::None,
         }]
     ));
 }
@@ -1065,7 +1061,7 @@ fn test_write_empty_end_stream_success(mut fixture_stream: Stream) {
         }] if data.is_empty()
     ));
     assert_eq!(fixture_stream.send_state, Some(StreamSendState::DataSent));
-    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
+    assert_eq!(fixture_stream.pending_write_command_id, Some(1));
 }
 
 #[rstest]
@@ -1079,12 +1075,12 @@ fn test_write_full_credit_immediate_send_success(mut fixture_stream: Stream) {
     assert!(matches!(
         effects.as_slice(),
         [Effect::SendQuicStreamData {
-            stream_id: 0,
             data: sent_data,
             end_stream: false,
+            stream_id: 0,
         }] if sent_data == &data
     ));
-    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
+    assert_eq!(fixture_stream.pending_write_command_id, Some(1));
 }
 
 #[rstest]
@@ -1105,10 +1101,10 @@ fn test_write_on_reset_sent_fails(mut fixture_stream: Stream) {
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 2,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 2,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -1140,10 +1136,10 @@ fn test_write_receive_only_fails() {
     assert_eq!(sent, 0);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Stream,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
+            source: ErrorSource::Stream,
             ..
         }]
     ));
@@ -1158,5 +1154,5 @@ fn test_write_while_write_pending_buffers_success(mut fixture_stream: Stream) {
     assert_eq!(sent, 0);
     assert!(effects.is_empty());
     assert_eq!(fixture_stream.write_buffer_size, 6);
-    assert_eq!(fixture_stream.pending_write_request_id, Some(1));
+    assert_eq!(fixture_stream.pending_write_command_id, Some(1));
 }

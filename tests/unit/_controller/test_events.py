@@ -4,26 +4,31 @@ from typing import Any
 
 import pytest
 
+from pywebtransport import ConnectionClosed, SessionReady, StreamOpened
 from pywebtransport._controller.events import (
     CommandFailed,
-    CompleteUserRequest,
+    CompleteUserCommand,
     ConnectionEffects,
     ConnectionSpawned,
     EmitConnectionEvent,
     EmitSessionEvent,
     EmitStreamEvent,
-    FailUserRequest,
+    FailUserCommand,
     ProtocolEvent,
     ReactorShutdown,
     UserAcceptSession,
+    UserCancelCreateSessionCommand,
+    UserCancelCreateStreamCommand,
     UserCloseConnection,
     UserCloseSession,
     UserCreateSession,
     UserCreateStream,
     UserDrainConnection,
+    UserDrainSession,
     UserGetConnectionDiagnostics,
     UserGetKeyingMaterial,
     UserGetMaxDatagramSize,
+    UserGetPeerCertificates,
     UserGetSessionDiagnostics,
     UserGetStreamDiagnostics,
     UserReadDatagram,
@@ -34,7 +39,7 @@ from pywebtransport._controller.events import (
     UserStopStream,
     UserWriteStream,
 )
-from pywebtransport.types import EventType, StreamDirection
+from pywebtransport.types import StreamDirection
 
 
 class TestEffect:
@@ -42,45 +47,25 @@ class TestEffect:
     @pytest.mark.parametrize(
         argnames="event_class, kwargs",
         argvalues=[
-            (CompleteUserRequest, {"request_id": 5, "result": "result_value"}),
+            (CompleteUserCommand, {"command_id": 5, "result": "result_value"}),
             (
                 EmitConnectionEvent,
-                {
-                    "connection_handle": 1,
-                    "event_type": EventType.CONNECTION_CLOSED,
-                    "error_code": 100,
-                    "reason": "reason",
-                },
+                {"event": ConnectionClosed(connection_handle=1, error_code=100, reason="reason")},
             ),
             (
                 EmitSessionEvent,
                 {
-                    "session_id": 10,
-                    "event_type": EventType.SESSION_READY,
-                    "path": "/p",
-                    "headers": {"k": "v"},
-                    "wt_available_protocols": ["h3"],
-                    "wt_protocol": "h3",
-                    "data": b"d",
-                    "is_unidirectional": True,
-                    "max_data": 100,
-                    "max_streams": 5,
-                    "ready_at": 0.5,
-                    "response_headers": [(b":status", b"403")],
-                    "status_code": 403,
-                    "error_code": 0,
-                    "reason": "ok",
+                    "event": SessionReady(
+                        response_headers=((b":status", b"200"),), session_id=10, status_code=200, wt_protocol="h3"
+                    )
                 },
             ),
             (
                 EmitStreamEvent,
                 {
-                    "stream_id": 20,
-                    "event_type": EventType.STREAM_OPENED,
-                    "session_id": 10,
-                    "direction": StreamDirection.BIDIRECTIONAL,
-                    "is_peer_initiated": True,
-                    "error_code": 1,
+                    "event": StreamOpened(
+                        direction=StreamDirection.BIDIRECTIONAL, is_peer_initiated=True, session_id=10, stream_id=20
+                    )
                 },
             ),
         ],
@@ -91,123 +76,66 @@ class TestEffect:
         for attribute, expected_value in kwargs.items():
             assert getattr(event, attribute) == expected_value
 
-    def test_instantiation_fail_user_request(self) -> None:
+    def test_instantiation_fail_user_command(self) -> None:
         exception = ValueError("boom")
 
-        event = FailUserRequest(request_id=6, exception=exception)
+        event = FailUserCommand(command_id=6, exception=exception)
 
-        assert event.request_id == 6
+        assert event.command_id == 6
         assert event.exception is exception
 
 
 class TestProtocolEvent:
 
     @pytest.mark.parametrize(
-        argnames="event_class, kwargs, expected_attributes",
+        argnames="event_class, kwargs",
         argvalues=[
             (
                 UserAcceptSession,
-                {"request_id": 1, "session_id": 1, "headers": {}},
-                {"request_id": 1, "session_id": 1, "headers": {}, "wt_protocol": None},
+                {"command_id": 1, "headers": {b"server": b"pywebtransport"}, "session_id": 1, "wt_protocol": "h3"},
             ),
-            (
-                UserAcceptSession,
-                {"request_id": 1, "session_id": 1, "headers": {b"server": b"pywebtransport"}, "wt_protocol": "h3"},
-                {"request_id": 1, "session_id": 1, "headers": {b"server": b"pywebtransport"}, "wt_protocol": "h3"},
-            ),
-            (
-                UserCloseConnection,
-                {"request_id": 1, "error_code": 100, "reason": "closing"},
-                {"request_id": 1, "error_code": 100, "reason": "closing"},
-            ),
-            (
-                UserCloseSession,
-                {"request_id": 1, "session_id": 1, "error_code": 100, "reason": "test"},
-                {"request_id": 1, "session_id": 1, "error_code": 100, "reason": "test"},
-            ),
+            (UserCancelCreateSessionCommand, {"command_id": 1}),
+            (UserCancelCreateStreamCommand, {"command_id": 1, "session_id": 1}),
+            (UserCloseConnection, {"command_id": 1, "error_code": 100, "reason": "closing"}),
+            (UserCloseSession, {"command_id": 1, "error_code": 100, "reason": "test", "session_id": 1}),
             (
                 UserCreateSession,
-                {"request_id": 1, "authority": "localhost", "path": "/test", "headers": {b":path": b"/test"}},
                 {
-                    "request_id": 1,
-                    "authority": "localhost",
-                    "path": "/test",
+                    "command_id": 1,
                     "headers": {b":path": b"/test"},
-                    "wt_available_protocols": None,
-                },
-            ),
-            (
-                UserCreateSession,
-                {
-                    "request_id": 1,
-                    "authority": "localhost",
                     "path": "/test",
-                    "headers": {},
-                    "wt_available_protocols": ["p1", "p2"],
-                },
-                {
-                    "request_id": 1,
-                    "authority": "localhost",
-                    "path": "/test",
-                    "headers": {},
                     "wt_available_protocols": ["p1", "p2"],
                 },
             ),
-            (
-                UserCreateStream,
-                {"request_id": 1, "session_id": 1, "is_unidirectional": True},
-                {"request_id": 1, "session_id": 1, "is_unidirectional": True},
-            ),
-            (UserDrainConnection, {"request_id": 1}, {"request_id": 1}),
-            (UserGetConnectionDiagnostics, {"request_id": 1}, {"request_id": 1}),
+            (UserCreateStream, {"command_id": 1, "is_unidirectional": True, "session_id": 1}),
+            (UserDrainConnection, {"command_id": 1}),
+            (UserDrainSession, {"command_id": 1, "session_id": 1}),
+            (UserGetConnectionDiagnostics, {"command_id": 1}),
             (
                 UserGetKeyingMaterial,
-                {"request_id": 1, "session_id": 10, "label": "test", "context": b"ctx", "length": 32},
-                {"request_id": 1, "session_id": 10, "label": "test", "context": b"ctx", "length": 32},
+                {"command_id": 1, "context": b"ctx", "label": "test", "length": 32, "session_id": 10},
             ),
-            (UserGetMaxDatagramSize, {"request_id": 1, "session_id": 1}, {"request_id": 1, "session_id": 1}),
-            (UserGetSessionDiagnostics, {"request_id": 1, "session_id": 1}, {"request_id": 1, "session_id": 1}),
-            (UserGetStreamDiagnostics, {"request_id": 1, "stream_id": 4}, {"request_id": 1, "stream_id": 4}),
-            (UserReadDatagram, {"request_id": 1, "session_id": 1}, {"request_id": 1, "session_id": 1}),
-            (
-                UserReadStream,
-                {"request_id": 1, "stream_id": 4, "max_size": 1024},
-                {"request_id": 1, "stream_id": 4, "max_size": 1024},
-            ),
+            (UserGetMaxDatagramSize, {"command_id": 1, "session_id": 1}),
+            (UserGetPeerCertificates, {"command_id": 1}),
+            (UserGetSessionDiagnostics, {"command_id": 1, "session_id": 1}),
+            (UserGetStreamDiagnostics, {"command_id": 1, "stream_id": 4}),
+            (UserReadDatagram, {"command_id": 1, "session_id": 1}),
+            (UserReadStream, {"command_id": 1, "max_size": 1024, "stream_id": 4}),
             (
                 UserRejectSession,
-                {"request_id": 1, "session_id": 1, "headers": {b"retry-after": b"120"}, "status_code": 429},
-                {"request_id": 1, "session_id": 1, "headers": {b"retry-after": b"120"}, "status_code": 429},
+                {"command_id": 1, "headers": {b"retry-after": b"120"}, "session_id": 1, "status_code": 429},
             ),
-            (
-                UserResetStream,
-                {"request_id": 1, "stream_id": 4, "error_code": 100},
-                {"request_id": 1, "stream_id": 4, "error_code": 100},
-            ),
-            (
-                UserSendDatagram,
-                {"request_id": 1, "session_id": 1, "data": b"datagram"},
-                {"request_id": 1, "session_id": 1, "data": b"datagram"},
-            ),
-            (
-                UserStopStream,
-                {"request_id": 1, "stream_id": 4, "error_code": 100},
-                {"request_id": 1, "stream_id": 4, "error_code": 100},
-            ),
-            (
-                UserWriteStream,
-                {"request_id": 1, "stream_id": 4, "data": b"data", "end_stream": True},
-                {"request_id": 1, "stream_id": 4, "data": b"data", "end_stream": True},
-            ),
+            (UserResetStream, {"command_id": 1, "error_code": 100, "stream_id": 4}),
+            (UserSendDatagram, {"command_id": 1, "data": b"datagram", "session_id": 1}),
+            (UserStopStream, {"command_id": 1, "error_code": 100, "stream_id": 4}),
+            (UserWriteStream, {"command_id": 1, "data": b"data", "end_stream": True, "stream_id": 4}),
         ],
     )
-    def test_instantiation(
-        self, event_class: type[ProtocolEvent], kwargs: dict[str, Any], expected_attributes: dict[str, Any]
-    ) -> None:
+    def test_instantiation(self, event_class: type[Any], kwargs: dict[str, Any]) -> None:
         event = event_class(**kwargs)
 
-        assert isinstance(event, ProtocolEvent)
-        for attribute, expected_value in expected_attributes.items():
+        assert isinstance(event, ProtocolEvent.__value__)
+        for attribute, expected_value in kwargs.items():
             assert getattr(event, attribute) == expected_value
 
 
@@ -216,9 +144,9 @@ class TestRuntimeEvent:
     @pytest.mark.parametrize(
         argnames="event_class, kwargs",
         argvalues=[
-            (CommandFailed, {"request_id": 3, "exception": ValueError("failed")}),
-            (ConnectionEffects, {"handle": 4, "effects": []}),
-            (ConnectionSpawned, {"handle": 5, "remote_address": ("127.0.0.1", 443), "effects": []}),
+            (CommandFailed, {"command_id": 3, "exception": ValueError("failed")}),
+            (ConnectionEffects, {"effects": [], "handle": 4}),
+            (ConnectionSpawned, {"effects": [], "handle": 5, "remote_address": ("127.0.0.1", 443)}),
             (ReactorShutdown, {}),
         ],
     )

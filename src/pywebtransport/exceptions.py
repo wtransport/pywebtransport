@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any, Self
-
-from pywebtransport.constants import ErrorCodes
-from pywebtransport.types import ConnectionHandle, ErrorCode, Headers, SessionId, StreamId
-
 __all__: list[str] = [
     "ClientError",
     "ConfigurationError",
@@ -18,6 +13,11 @@ __all__: list[str] = [
     "TimeoutError",
     "WebTransportError",
 ]
+
+from typing import Any, Self
+
+from pywebtransport.constants import ErrorCodes
+from pywebtransport.types import ConnectionHandle, ErrorCode, SessionId, StreamId
 
 
 class WebTransportError(Exception):
@@ -122,7 +122,7 @@ class SessionError(WebTransportError):
         message: str,
         *,
         session_id: SessionId | None = None,
-        response_headers: Headers | None = None,
+        response_headers: tuple[tuple[bytes, bytes], ...] | None = None,
         status_code: int | None = None,
         error_code: ErrorCode | None = None,
     ) -> None:

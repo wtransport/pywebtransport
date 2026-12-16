@@ -9,12 +9,13 @@ from typing import Final
 
 from pywebtransport import (
     ClientConfig,
-    Event,
+    SessionClosed,
     SessionError,
+    SessionReady,
     WebTransportClient,
     WebTransportSession,
 )
-from pywebtransport.types import EventType, SessionState
+from pywebtransport.types import SessionState
 from pywebtransport.utils import init_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
@@ -63,7 +64,7 @@ async def test_session_establishment() -> bool:
 
 
 async def test_lifecycle_events() -> bool:
-    """Test that a session emits SESSION_READY before SESSION_CLOSED."""
+    """Test that a session emits SessionReady before SessionClosed."""
     logger.info("Test 10B: Lifecycle Events")
     logger.info("-" * 50)
 
@@ -71,29 +72,29 @@ async def test_lifecycle_events() -> bool:
 
     try:
         async with WebTransportClient(config=config) as client:
-            observed: list[EventType] = []
+            observed: list[type[SessionClosed | SessionReady]] = []
             session_closed = asyncio.Event()
 
-            async def record(event: Event) -> None:
-                observed.append(event.type)
-                if event.type == EventType.SESSION_CLOSED:
+            def record(event: SessionClosed | SessionReady) -> None:
+                observed.append(type(event))
+                if isinstance(event, SessionClosed):
                     session_closed.set()
 
             async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
-                session.events.on(event_type=EventType.SESSION_READY, handler=record)
-                session.events.on(event_type=EventType.SESSION_CLOSED, handler=record)
+                session.events.on(event_type=SessionClosed, handler=record)
+                session.events.on(event_type=SessionReady, handler=record)
 
                 await session.wait_ready()
                 await session.close()
                 await asyncio.wait_for(fut=session_closed.wait(), timeout=5.0)
 
-            expected = [EventType.SESSION_READY, EventType.SESSION_CLOSED]
+            expected = [SessionReady, SessionClosed]
 
             if observed != expected:
                 logger.error("FAILURE: Event order incorrect: %s", observed)
                 return False
 
-            logger.info("SUCCESS: Session emitted SESSION_READY before SESSION_CLOSED")
+            logger.info("SUCCESS: Session emitted SessionReady before SessionClosed")
             return True
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)

@@ -1,10 +1,11 @@
 """Benchmark for Stream Throughput."""
 
 import asyncio
+import contextlib
 import gc
 import logging
 import ssl
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Generator
 from typing import Any, Final, cast
 
 import pytest
@@ -44,14 +45,13 @@ class TestStreamThroughput:
 
         async def download_worker(session: WebTransportSession) -> int:
             stream = await session.create_bidirectional_stream()
-            await stream.write(data=command)
+            await stream.write(data=command, end_stream=True)
             received = 0
             while True:
                 chunk = await stream.read(max_size=PAYLOAD_SIZE)
                 if not chunk:
                     break
                 received += len(chunk)
-            await stream.close()
             return received
 
         self._run_benchmark_scenario(
@@ -76,7 +76,6 @@ class TestStreamThroughput:
                 return received
 
             results = await asyncio.gather(sender(), receiver())
-            await stream.close()
             return sum(results)
 
         self._run_benchmark_scenario(
@@ -93,18 +92,17 @@ class TestStreamThroughput:
     ) -> None:
         url = f"{SERVER_URL_BASE}{endpoint}"
 
-        async def run_scenario() -> int:
-            async with WebTransportClient(config=client_config) as client:
-                async with await client.connect(url=url) as session:
-                    await session.wait_ready()
-                    results = await asyncio.gather(*[stream_handler(session) for _ in range(STREAMS_PER_ROUND)])
-                    return sum(results)
+        with self._sync_session(config=client_config, url=url) as (loop, session):
 
-        for _ in range(WARMUP_ROUNDS):
-            asyncio.run(main=run_scenario())
-        gc.collect()
+            async def run_scenario() -> int:
+                results = await asyncio.gather(*[stream_handler(session) for _ in range(STREAMS_PER_ROUND)])
+                return sum(results)
 
-        transferred = benchmark(function_to_benchmark=lambda: asyncio.run(main=run_scenario()))
+            for _ in range(WARMUP_ROUNDS):
+                loop.run_until_complete(future=run_scenario())
+            gc.collect()
+
+            transferred = benchmark(function_to_benchmark=lambda: loop.run_until_complete(future=run_scenario()))
 
         stats = cast(dict[str, Any], benchmark.stats)
         mean_time = stats["mean"]
@@ -112,3 +110,20 @@ class TestStreamThroughput:
         total_mb = transferred / (1024 * 1024)
         throughput = total_mb / mean_time if mean_time > 0 else 0
         benchmark.extra_info["throughput_mb_s"] = throughput
+
+    @contextlib.contextmanager
+    def _sync_session(
+        self, *, config: ClientConfig, url: str
+    ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportSession], None, None]:
+        with asyncio.Runner() as runner:
+            loop = runner.get_loop()
+            stack = contextlib.AsyncExitStack()
+
+            try:
+                client = loop.run_until_complete(future=stack.enter_async_context(cm=WebTransportClient(config=config)))
+                session = loop.run_until_complete(future=client.connect(url=url))
+                loop.run_until_complete(future=stack.enter_async_context(cm=session))
+                loop.run_until_complete(future=session.wait_ready())
+                yield loop, session
+            finally:
+                loop.run_until_complete(future=stack.aclose())

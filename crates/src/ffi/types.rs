@@ -4,15 +4,18 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyTuple;
 
 use crate::common::types::{
-    ConnectionState, EventType, SessionState, StreamDirection, StreamReceiveState, StreamSendState,
+    ConnectionState, SessionState, StreamDirection, StreamReceiveState, StreamSendState,
 };
 
+static TYPE_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+
 impl<'py> IntoPyObject<'py> for ConnectionState {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
@@ -21,46 +24,16 @@ impl<'py> IntoPyObject<'py> for ConnectionState {
             Self::Closing => "closing",
             Self::Connected => "connected",
             Self::Connecting => "connecting",
-            Self::Idle => "idle",
+            Self::Handshaking => "handshaking",
         };
 
-        Ok(PyString::intern(py, value))
-    }
-}
-
-impl<'py> IntoPyObject<'py> for EventType {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
-    type Error = PyErr;
-
-    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        let value = match self {
-            Self::ConnectionClosed => "connection_closed",
-            Self::ConnectionEstablished => "connection_established",
-            Self::SessionClosed => "session_closed",
-            Self::SessionDataBlocked => "session_data_blocked",
-            Self::SessionDraining => "session_draining",
-            Self::SessionMaxDataUpdated => "session_max_data_updated",
-            Self::SessionMaxStreamsBidiUpdated => "session_max_streams_bidi_updated",
-            Self::SessionMaxStreamsUniUpdated => "session_max_streams_uni_updated",
-            Self::SessionPending => "session_pending",
-            Self::SessionReady => "session_ready",
-            Self::SessionRequestReceived => "session_request_received",
-            Self::SessionStreamsBlocked => "session_streams_blocked",
-            Self::StreamAllDataCommitted => "stream_all_data_committed",
-            Self::StreamClosed => "stream_closed",
-            Self::StreamOpened => "stream_opened",
-            Self::StreamResetReceived => "stream_reset_received",
-            Self::StreamStopSendingReceived => "stream_stop_sending_received",
-        };
-
-        Ok(PyString::intern(py, value))
+        enum_to_py(py, "ConnectionState", value)
     }
 }
 
 impl<'py> IntoPyObject<'py> for SessionState {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
@@ -72,13 +45,13 @@ impl<'py> IntoPyObject<'py> for SessionState {
             Self::Draining => "draining",
         };
 
-        Ok(PyString::intern(py, value))
+        enum_to_py(py, "SessionState", value)
     }
 }
 
 impl<'py> IntoPyObject<'py> for StreamDirection {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
@@ -88,13 +61,13 @@ impl<'py> IntoPyObject<'py> for StreamDirection {
             Self::SendOnly => "send_only",
         };
 
-        Ok(PyString::intern(py, value))
+        enum_to_py(py, "StreamDirection", value)
     }
 }
 
 impl<'py> IntoPyObject<'py> for StreamReceiveState {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
@@ -105,13 +78,13 @@ impl<'py> IntoPyObject<'py> for StreamReceiveState {
             Self::ResetRead => "reset_read",
         };
 
-        Ok(PyString::intern(py, value))
+        enum_to_py(py, "StreamReceiveState", value)
     }
 }
 
 impl<'py> IntoPyObject<'py> for StreamSendState {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
@@ -122,7 +95,7 @@ impl<'py> IntoPyObject<'py> for StreamSendState {
             Self::ResetSent => "reset_sent",
         };
 
-        Ok(PyString::intern(py, value))
+        enum_to_py(py, "StreamSendState", value)
     }
 }
 
@@ -169,4 +142,12 @@ pub(super) fn socket_address_to_py(
         )
             .into_pyobject(py),
     }
+}
+
+fn enum_to_py<'py>(py: Python<'py>, class_name: &str, value: &str) -> PyResult<Bound<'py, PyAny>> {
+    TYPE_MODULE
+        .get_or_try_init(py, || py.import("pywebtransport.types").map(Into::into))?
+        .bind(py)
+        .getattr(class_name)?
+        .call1((value,))
 }

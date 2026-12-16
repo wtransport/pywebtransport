@@ -479,16 +479,6 @@ fn test_varint_length_calculation(#[case] value: u64, #[case] expected: usize) {
     assert_eq!(result, expected);
 }
 
-#[test]
-fn test_write_varint_too_large() {
-    let mut buffer = BytesMut::new();
-    let value = 0xC000_0000_0000_0000 + 1;
-
-    let result = write_varint(&mut buffer, value);
-
-    assert_eq!(result, None);
-}
-
 #[rstest]
 #[case(63, 1)]
 #[case(16383, 2)]
@@ -497,11 +487,10 @@ fn test_write_varint_too_large() {
 fn test_write_varint_valid_encoding(#[case] value: u64, #[case] expected_length: usize) {
     let mut buffer = BytesMut::new();
 
-    let result = write_varint(&mut buffer, value);
+    write_varint(&mut buffer, value);
     let mut cursor = Cursor::new(buffer.as_ref());
     let decoded = read_varint(&mut cursor);
 
-    assert_eq!(result, Some(()));
     assert_eq!(buffer.len(), expected_length);
     assert_eq!(decoded, Some(value));
 }

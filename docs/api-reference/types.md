@@ -1,3 +1,0 @@
-# Types API
-
-::: pywebtransport.types

@@ -22,7 +22,7 @@ logging.basicConfig(level=logging.CRITICAL, format="%(asctime)s - %(name)s - %(l
 
 @pytest.fixture
 def client_config() -> ClientConfig:
-    return ClientConfig(verify_mode=ssl.CERT_NONE, connect_timeout=60.0, max_connections=4000)
+    return ClientConfig(max_connections=4000, connect_timeout=60.0, verify_mode=ssl.CERT_NONE)
 
 
 class TestResources:

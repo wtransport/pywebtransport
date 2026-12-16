@@ -19,23 +19,21 @@ use quinn_proto::{
 };
 use rcgen::generate_simple_self_signed;
 use rstest::rstest;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::version::TLS13;
-use rustls::{
-    ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, ServerConfig,
-    SignatureScheme,
-};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 use super::*;
 use crate::common::constants::{
     ERR_H3_DATAGRAM_ERROR, ERR_LIB_CONNECTION_STATE_ERROR, ERR_LIB_INTERNAL_ERROR,
-    QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT, UDP_IPV4_PAYLOAD_SIZE_LIMIT,
+    ERR_WT_REQUIREMENTS_NOT_MET, QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT, UDP_IPV4_PAYLOAD_SIZE_LIMIT,
 };
-use crate::common::types::{ErrorSource, EventType};
+use crate::common::types::ErrorSource;
 use crate::protocol::engine::{EngineParameters, WebTransportEngine};
-use crate::protocol::events::{Effect, ProtocolEvent, RequestResult};
+use crate::protocol::events::{CommandResult, Effect, ProtocolEvent};
+use crate::protocol::{ConnectionEvent, EarlyEventParameters};
+use crate::tls::certificate::NoCertificateVerification;
 
 struct ConnectedPair {
     client: TransportConnection,
@@ -112,6 +110,7 @@ impl ConnectedPair {
             let deadline = self.now + Duration::from_millis(100);
             let Some(timeout) = [self.client.poll_timeout(), self.server.poll_timeout()]
                 .into_iter()
+                .flatten()
                 .filter(|&timeout| timeout <= deadline)
                 .min()
             else {
@@ -124,55 +123,14 @@ impl ConnectedPair {
     }
 }
 
-#[derive(Debug)]
-struct DummyVerifier;
-
-impl ServerCertVerifier for DummyVerifier {
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::RSA_PSS_SHA256,
-        ]
-    }
-
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-}
-
 fn client_address() -> SocketAddr {
     SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 50000)
 }
 
 fn create_client_config() -> QuicClientConfig {
-    let provider = Arc::new(ring::default_provider());
-    let Ok(builder) =
-        ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&TLS13])
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let Ok(builder) = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&TLS13])
     else {
         assert_eq!("ok", "err");
         unreachable!()
@@ -183,7 +141,7 @@ fn create_client_config() -> QuicClientConfig {
         .with_no_client_auth();
     crypto
         .dangerous()
-        .set_certificate_verifier(Arc::new(DummyVerifier));
+        .set_certificate_verifier(Arc::new(NoCertificateVerification::new(&provider)));
     let Ok(crypto) = QuicCryptoClientConfig::try_from(crypto) else {
         assert_eq!("ok", "err");
         unreachable!()
@@ -195,58 +153,7 @@ fn create_client_config() -> QuicClientConfig {
 }
 
 fn create_connected_pair(server_transport_config: QuicTransportConfig) -> ConnectedPair {
-    let now = Instant::now();
-    let mut client_endpoint =
-        QuicEndpoint::new(Arc::new(QuicEndpointConfig::default()), None, false, None);
-    let mut server_endpoint = QuicEndpoint::new(
-        Arc::new(QuicEndpointConfig::default()),
-        Some(Arc::new(create_server_config(server_transport_config))),
-        false,
-        None,
-    );
-
-    let Ok((client_handle, quic)) =
-        client_endpoint.connect(now, create_client_config(), server_address(), "localhost")
-    else {
-        assert_eq!("ok", "err");
-        unreachable!()
-    };
-    let mut client = create_transport_connection(quic, true, now);
-
-    let mut workspace = Vec::new();
-    let Some(transmit) = client.poll_transmit(&mut workspace, usize::MAX, now) else {
-        assert_eq!("some", "none");
-        unreachable!()
-    };
-    let mut response = Vec::new();
-    let Some(QuicDatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
-        now,
-        client_address(),
-        None,
-        None,
-        BytesMut::from(workspace.get(..transmit.size).unwrap_or_default()),
-        &mut response,
-    ) else {
-        assert_eq!("some", "none");
-        unreachable!()
-    };
-    let Ok((server_handle, quic)) = server_endpoint.accept(incoming, now, &mut response, None)
-    else {
-        assert_eq!("ok", "err");
-        unreachable!()
-    };
-    let server = create_transport_connection(quic, false, now);
-
-    let mut pair = ConnectedPair {
-        client,
-        client_endpoint,
-        client_handle,
-        now,
-        server,
-        server_endpoint,
-        server_handle,
-    };
-    pair.drive();
+    let mut pair = create_pair(server_transport_config);
 
     assert!(!pair.client.connection.is_handshaking());
     assert!(!pair.server.connection.is_handshaking());
@@ -254,7 +161,7 @@ fn create_connected_pair(server_transport_config: QuicTransportConfig) -> Connec
         assert!(matches!(
             drain_effects(connection).as_slice(),
             [Effect::EmitConnectionEvent {
-                event_type: EventType::ConnectionEstablished,
+                event: ConnectionEvent::Established,
                 ..
             }]
         ));
@@ -280,6 +187,63 @@ fn create_dummy_quic_connection() -> QuicConnection {
     connection
 }
 
+fn create_pair(server_transport_config: QuicTransportConfig) -> ConnectedPair {
+    let now = Instant::now();
+    let mut client_endpoint =
+        QuicEndpoint::new(Arc::new(QuicEndpointConfig::default()), None, false, None);
+    let mut server_endpoint = QuicEndpoint::new(
+        Arc::new(QuicEndpointConfig::default()),
+        Some(Arc::new(create_server_config(server_transport_config))),
+        false,
+        None,
+    );
+
+    let Ok((client_handle, quic)) =
+        client_endpoint.connect(now, create_client_config(), server_address(), "localhost")
+    else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let mut client = create_transport_connection(Some("localhost".to_owned()), quic, now);
+
+    let mut workspace = Vec::new();
+    let Some(transmit) = client.poll_transmit(&mut workspace, 1, now) else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    let mut response = Vec::new();
+    let Some(QuicDatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
+        now,
+        client_address(),
+        None,
+        None,
+        BytesMut::from(workspace.get(..transmit.size).unwrap_or_default()),
+        &mut response,
+    ) else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    let Ok((server_handle, quic)) = server_endpoint.accept(incoming, now, &mut response, None)
+    else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    let server = create_transport_connection(None, quic, now);
+
+    let mut pair = ConnectedPair {
+        client,
+        client_endpoint,
+        client_handle,
+        now,
+        server,
+        server_endpoint,
+        server_handle,
+    };
+    pair.drive();
+
+    pair
+}
+
 fn create_server_config(transport_config: QuicTransportConfig) -> QuicServerConfig {
     let Ok(certified_key) = generate_simple_self_signed(vec!["localhost".to_owned()]) else {
         assert_eq!("ok", "err");
@@ -289,7 +253,7 @@ fn create_server_config(transport_config: QuicTransportConfig) -> QuicServerConf
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certified_key.signing_key.serialize_der(),
     ));
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let Ok(builder) =
         ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&TLS13])
     else {
@@ -317,41 +281,42 @@ fn create_test_connection() -> TransportConnection {
     let quic = create_dummy_quic_connection();
     let now = Instant::now();
 
-    create_transport_connection(quic, true, now)
+    create_transport_connection(Some("localhost".to_owned()), quic, now)
 }
 
-fn create_test_engine(is_client: bool) -> WebTransportEngine {
+fn create_test_engine(authority: Option<String>) -> WebTransportEngine {
     let parameters = EngineParameters {
-        early_event_ttl: 5.0,
+        close_timeout: 5.0,
+        early_event_parameters: authority.is_none().then_some(EarlyEventParameters {
+            early_event_ttl: 5.0,
+            max_connection_early_events: 1000,
+            max_session_early_events: 100,
+        }),
         initial_max_data: 4 * 1024 * 1024,
         initial_max_streams_bidi: 10,
         initial_max_streams_uni: 10,
         max_capsule_size: 65536,
-        max_connection_early_events: 1000,
         max_field_section_size: 65536,
         max_pending_datagrams: 100,
         max_pending_streams: 10,
-        max_session_early_events: 100,
         max_sessions: 10,
+        max_streams_bidi: 100,
         max_write_buffer_size: 1024 * 1024,
         pending_datagram_ttl: None,
         session_receive_window: 4 * 1024 * 1024,
     };
 
-    WebTransportEngine::new(42, None, is_client, parameters)
+    WebTransportEngine::new(42, authority, parameters)
 }
 
 fn create_transport_connection(
+    authority: Option<String>,
     quic: QuicConnection,
-    is_client: bool,
     now: Instant,
 ) -> TransportConnection {
-    TransportConnection::new(
-        quic,
-        create_test_engine(is_client),
-        Duration::from_secs(5),
-        now,
-    )
+    let early_event_ttl = authority.is_none().then_some(Duration::from_secs(5));
+
+    TransportConnection::new(quic, create_test_engine(authority), early_event_ttl, now)
 }
 
 fn deliver(
@@ -391,6 +356,17 @@ fn drain_effects(connection: &mut TransportConnection) -> Vec<Effect> {
 }
 
 fn open_server_webtransport_stream(pair: &mut ConnectedPair, payload: &[u8]) -> QuicStreamId {
+    pair.client.handle_protocol_event(
+        ProtocolEvent::UserCreateSession {
+            command_id: 1,
+            headers: vec![],
+            path: "/".to_owned(),
+            wt_available_protocols: None,
+        },
+        0.0,
+        pair.now,
+    );
+    pair.drive();
     let Some(stream_id) = pair.server.connection.streams().open(QuicDir::Uni) else {
         assert_eq!("some", "none");
         unreachable!()
@@ -426,9 +402,9 @@ fn test_flush_stream_blocked_resumes_on_writable() {
 
     pair.client.process_effects(
         vec![Effect::SendQuicStreamData {
-            stream_id: u64::from(stream_id),
             data: payload.freeze(),
             end_stream: true,
+            stream_id: u64::from(stream_id),
         }],
         &mut event_queue,
         pair.now,
@@ -448,12 +424,12 @@ fn test_flush_stream_blocked_resumes_on_writable() {
         };
         loop {
             match chunks.next(usize::MAX) {
-                Ok(Some(chunk)) => received += chunk.bytes.len(),
+                Err(_) => break,
                 Ok(None) => {
                     stream_ended = true;
                     break;
                 }
-                Err(_) => break,
+                Ok(Some(chunk)) => received += chunk.bytes.len(),
             }
         }
         let _transmit = chunks.finalize();
@@ -474,8 +450,8 @@ fn test_flush_stream_closed_stream_discards_buffer() {
     let mut event_queue = VecDeque::new();
     pair.client.process_effects(
         vec![Effect::ResetQuicStream {
-            stream_id: u64::from(stream_id),
             error_code: 0,
+            stream_id: u64::from(stream_id),
         }],
         &mut event_queue,
         pair.now,
@@ -530,6 +506,24 @@ fn test_handle_protocol_event_dispatches_cleanly() {
 }
 
 #[test]
+fn test_handle_timeout_due_close_time_closes_connection() {
+    let mut connection = create_test_connection();
+    let mut event_queue = VecDeque::new();
+    let now = Instant::now();
+    let effects = vec![Effect::CloseQuicConnection {
+        error_code: 7,
+        reason: None,
+        timeout: Some(0.001),
+    }];
+    connection.process_effects(effects, &mut event_queue, now);
+
+    connection.handle_timeout(0.0, now + Duration::from_millis(1));
+
+    assert!(connection.is_closed());
+    assert!(connection.pending_close.is_none());
+}
+
+#[test]
 fn test_handle_timeout_idle_connection_reports_termination() {
     let mut pair = create_connected_pair(QuicTransportConfig::default());
 
@@ -542,8 +536,10 @@ fn test_handle_timeout_idle_connection_reports_termination() {
             .any(|effect| matches!(
                 effect,
                 Effect::EmitConnectionEvent {
-                    event_type: EventType::ConnectionClosed,
-                    error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                    event: ConnectionEvent::Closed {
+                        error_code: ERR_LIB_CONNECTION_STATE_ERROR,
+                        ..
+                    },
                     ..
                 }
             ))
@@ -552,33 +548,57 @@ fn test_handle_timeout_idle_connection_reports_termination() {
 
 #[test]
 fn test_handle_timeout_past_early_event_prune_time_updates_next_ttl() {
-    let mut connection = create_test_connection();
+    let quic = create_dummy_quic_connection();
+    let engine = create_test_engine(None);
     let now = Instant::now();
     let interval = Duration::from_secs(2);
-    connection.early_event_ttl = interval;
-    let Some(past_time) = now.checked_sub(Duration::from_secs(1)) else {
+    let Some(past_time) = now.checked_sub(Duration::from_secs(3)) else {
         assert_eq!("valid", "underflow");
         unreachable!()
     };
-    connection.next_early_event_prune_time = past_time;
+    let mut connection = TransportConnection::new(quic, engine, Some(interval), past_time);
 
     connection.handle_timeout(0.0, now);
 
-    assert_eq!(connection.next_early_event_prune_time, now + interval);
+    assert_eq!(
+        connection.early_event_prune,
+        Some((now + interval, interval))
+    );
+}
+
+#[test]
+fn test_is_closed_reflects_connection_close() {
+    let mut connection = create_test_connection();
+    let event = ProtocolEvent::InternalCloseConnection;
+
+    assert!(!connection.is_closed());
+
+    connection.handle_protocol_event(event, 0.0, Instant::now());
+
+    assert!(connection.is_closed());
+}
+
+#[test]
+fn test_is_handshaking_reflects_handshake_completion() {
+    let connection = create_test_connection();
+    let pair = create_connected_pair(QuicTransportConfig::default());
+
+    assert!(connection.is_handshaking());
+    assert!(!pair.client.is_handshaking());
 }
 
 #[test]
 fn test_new_initialization_sets_correct_timer_states() {
     let quic = create_dummy_quic_connection();
-    let engine = create_test_engine(true);
+    let engine = create_test_engine(None);
     let now = Instant::now();
     let early_event_ttl = Duration::from_secs(10);
 
-    let connection = TransportConnection::new(quic, engine, early_event_ttl, now);
+    let connection = TransportConnection::new(quic, engine, Some(early_event_ttl), now);
 
     assert_eq!(
-        connection.next_early_event_prune_time,
-        now + early_event_ttl
+        connection.early_event_prune,
+        Some((now + early_event_ttl, early_event_ttl))
     );
 }
 
@@ -601,28 +621,31 @@ fn test_poll_endpoint_events_initially_returns_none() {
 #[test]
 fn test_poll_timeout_connection_timer_precedes_timers() {
     let mut pair = create_connected_pair(QuicTransportConfig::default());
-    let Some(connection_timeout) = pair.client.connection.poll_timeout() else {
+    let Some(connection_timeout) = pair.server.connection.poll_timeout() else {
         assert_eq!("some", "none");
         unreachable!()
     };
-    pair.client.next_early_event_prune_time = connection_timeout + Duration::from_hours(1);
+    pair.server.early_event_prune = Some((
+        connection_timeout + Duration::from_hours(1),
+        Duration::from_secs(5),
+    ));
 
-    let result = pair.client.poll_timeout();
+    let result = pair.server.poll_timeout();
 
-    assert_eq!(result, connection_timeout);
+    assert_eq!(result, Some(connection_timeout));
 }
 
 #[test]
 fn test_poll_timeout_returns_early_event_prune_time() {
     let quic = create_dummy_quic_connection();
-    let engine = create_test_engine(true);
+    let engine = create_test_engine(None);
     let now = Instant::now();
     let early_event_ttl = Duration::from_secs(5);
-    let mut connection = TransportConnection::new(quic, engine, early_event_ttl, now);
+    let mut connection = TransportConnection::new(quic, engine, Some(early_event_ttl), now);
 
     let result = connection.poll_timeout();
 
-    assert_eq!(result, now + early_event_ttl);
+    assert_eq!(result, Some(now + early_event_ttl));
 }
 
 #[test]
@@ -661,10 +684,12 @@ fn test_process_effects_close_quic_connection_already_closed_skipped() {
         Effect::CloseQuicConnection {
             error_code: 0,
             reason: None,
+            timeout: None,
         },
         Effect::CloseQuicConnection {
             error_code: 1,
             reason: None,
+            timeout: None,
         },
     ];
 
@@ -678,12 +703,40 @@ fn test_process_effects_close_quic_connection_already_closed_skipped() {
 }
 
 #[test]
+fn test_process_effects_close_quic_connection_replaces_deferred_close() {
+    let mut connection = create_test_connection();
+    let mut event_queue = VecDeque::new();
+    let effects = vec![
+        Effect::CloseQuicConnection {
+            error_code: 7,
+            reason: None,
+            timeout: Some(5.0),
+        },
+        Effect::CloseQuicConnection {
+            error_code: 7,
+            reason: None,
+            timeout: None,
+        },
+    ];
+
+    connection.process_effects(effects, &mut event_queue, Instant::now());
+
+    assert!(connection.is_closed());
+    assert!(connection.pending_close.is_none());
+    assert!(matches!(
+        event_queue.pop_front(),
+        Some(ProtocolEvent::QuicConnectionClosed { error_code: 7, .. })
+    ));
+}
+
+#[test]
 fn test_process_effects_close_quic_connection_reports_termination() {
     let mut connection = create_test_connection();
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::CloseQuicConnection {
         error_code: 0,
         reason: None,
+        timeout: None,
     }];
 
     connection.process_effects(effects, &mut event_queue, Instant::now());
@@ -709,6 +762,7 @@ fn test_process_effects_close_quic_connection_with_reason_reports_termination(
     let effects = vec![Effect::CloseQuicConnection {
         error_code: 0,
         reason: Some(reason),
+        timeout: None,
     }];
 
     connection.process_effects(effects, &mut event_queue, Instant::now());
@@ -723,6 +777,38 @@ fn test_process_effects_close_quic_connection_with_reason_reports_termination(
     ));
 }
 
+#[test]
+fn test_process_effects_close_quic_connection_with_timeout_defers_close() {
+    let mut connection = create_test_connection();
+    let mut event_queue = VecDeque::new();
+    let now = Instant::now();
+    let effects = vec![Effect::CloseQuicConnection {
+        error_code: 7,
+        reason: None,
+        timeout: Some(0.001),
+    }];
+
+    connection.process_effects(effects, &mut event_queue, now);
+
+    assert!(!connection.is_closed());
+    assert!(event_queue.is_empty());
+    assert!(matches!(
+        connection.pending_close,
+        Some((
+            close_time,
+            Effect::CloseQuicConnection {
+                error_code: 7,
+                reason: None,
+                timeout: None,
+            },
+        )) if close_time == now + Duration::from_millis(1)
+    ));
+    assert_eq!(
+        connection.poll_timeout(),
+        Some(now + Duration::from_millis(1))
+    );
+}
+
 #[rstest]
 #[case::bidirectional(false, 0)]
 #[case::unidirectional(true, 14)]
@@ -733,9 +819,9 @@ fn test_process_effects_create_quic_stream_opens_stream(
     let mut pair = create_connected_pair(QuicTransportConfig::default());
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::CreateQuicStream {
-        request_id: Some(1),
-        session_id: Some(0),
+        command_id: Some(1),
         is_unidirectional,
+        session_id: Some(0),
     }];
 
     pair.client
@@ -744,10 +830,10 @@ fn test_process_effects_create_quic_stream_opens_stream(
     assert!(matches!(
         event_queue.pop_front(),
         Some(ProtocolEvent::QuicStreamCreated {
-            request_id: Some(1),
-            stream_id,
-            session_id: Some(0),
+            command_id: Some(1),
             is_unidirectional: bound_unidirectional,
+            session_id: Some(0),
+            stream_id,
         }) if stream_id == expected_stream_id && bound_unidirectional == is_unidirectional
     ));
 
@@ -759,9 +845,9 @@ fn test_process_effects_create_quic_stream_unconnected_reports_blocked() {
     let mut connection = create_test_connection();
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::CreateQuicStream {
-        request_id: Some(1),
-        session_id: Some(2),
+        command_id: Some(1),
         is_unidirectional: false,
+        session_id: Some(2),
     }];
 
     connection.process_effects(effects, &mut event_queue, Instant::now());
@@ -769,9 +855,9 @@ fn test_process_effects_create_quic_stream_unconnected_reports_blocked() {
     assert!(matches!(
         event_queue.pop_front(),
         Some(ProtocolEvent::QuicStreamBlocked {
-            request_id: Some(1),
-            session_id: Some(2),
+            command_id: Some(1),
             is_unidirectional: false,
+            session_id: Some(2),
         })
     ));
     assert!(event_queue.is_empty());
@@ -786,7 +872,7 @@ fn test_process_effects_get_quic_max_datagram_size_connected_succeeds() {
     };
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::GetQuicMaxDatagramSize {
-        request_id: 1,
+        command_id: 1,
         header_length: 1,
     }];
 
@@ -796,9 +882,9 @@ fn test_process_effects_get_quic_max_datagram_size_connected_succeeds() {
     assert!(event_queue.is_empty());
     assert!(matches!(
         drain_effects(&mut pair.client).as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::MaxDatagramSize(max_datagram_size),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::MaxDatagramSize(max_datagram_size),
         }] if u64::try_from(max_size - 1).is_ok_and(|expected| expected == *max_datagram_size)
     ));
 }
@@ -808,7 +894,7 @@ fn test_process_effects_get_quic_max_datagram_size_header_exceeded_fails() {
     let mut pair = create_connected_pair(QuicTransportConfig::default());
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::GetQuicMaxDatagramSize {
-        request_id: 1,
+        command_id: 1,
         header_length: usize::MAX,
     }];
 
@@ -818,37 +904,34 @@ fn test_process_effects_get_quic_max_datagram_size_header_exceeded_fails() {
     assert!(event_queue.is_empty());
     assert!(matches!(
         drain_effects(&mut pair.client).as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Datagram,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: None,
             reason,
+            source: ErrorSource::Datagram,
         }] if reason == "quic_datagram resolve exceeded"
     ));
 }
 
 #[test]
-fn test_process_effects_get_quic_max_datagram_size_unsupported_fails() {
-    let mut server_transport_config = QuicTransportConfig::default();
-    server_transport_config.datagram_receive_buffer_size(None);
-    let mut pair = create_connected_pair(server_transport_config);
+fn test_process_effects_get_quic_max_datagram_size_unconnected_fails() {
+    let mut connection = create_test_connection();
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::GetQuicMaxDatagramSize {
-        request_id: 1,
+        command_id: 1,
         header_length: 1,
     }];
 
-    pair.client
-        .process_effects(effects, &mut event_queue, pair.now);
+    connection.process_effects(effects, &mut event_queue, Instant::now());
 
     assert!(event_queue.is_empty());
     assert!(matches!(
-        drain_effects(&mut pair.client).as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Datagram,
+        drain_effects(&mut connection).as_slice(),
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: None,
             reason,
+            source: ErrorSource::Datagram,
         }] if reason == "quic_datagram resolve failed"
     ));
 }
@@ -859,9 +942,9 @@ fn test_process_effects_get_tls_keying_material_connected_succeeds() {
     drain_effects(&mut pair.client);
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::GetTlsKeyingMaterial {
-        request_id: 1,
-        label: "label".to_owned(),
+        command_id: 1,
         context: Bytes::from_static(b"context"),
+        label: "label".to_owned(),
         length: 32,
     }];
 
@@ -870,9 +953,9 @@ fn test_process_effects_get_tls_keying_material_connected_succeeds() {
 
     assert!(matches!(
         pair.client.pending_effects.pop_front(),
-        Some(Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::KeyingMaterial(material),
+        Some(Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::KeyingMaterial(material),
         }) if material.len() == 32
     ));
 }
@@ -882,9 +965,9 @@ fn test_process_effects_get_tls_keying_material_unconnected_fails() {
     let mut connection = create_test_connection();
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::GetTlsKeyingMaterial {
-        request_id: 1,
-        label: "label".to_owned(),
+        command_id: 1,
         context: Bytes::from_static(b"context"),
+        label: "label".to_owned(),
         length: 32,
     }];
 
@@ -892,43 +975,106 @@ fn test_process_effects_get_tls_keying_material_unconnected_fails() {
 
     assert!(matches!(
         connection.pending_effects.pop_front(),
-        Some(Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Session,
+        Some(Effect::FailUserCommand {
+            command_id: 1,
             error_code: Some(ERR_LIB_INTERNAL_ERROR),
+            source: ErrorSource::Session,
             ..
         })
     ));
 }
 
-#[rstest]
-#[case::receive_quic_stream_data(Effect::ReceiveQuicStreamData {
-    stream_id: u64::MAX,
-    max_size: 1,
-})]
-#[case::reset_quic_stream(Effect::ResetQuicStream {
-    stream_id: u64::MAX,
-    error_code: 0,
-})]
-#[case::send_quic_stream_data(Effect::SendQuicStreamData {
-    stream_id: u64::MAX,
-    data: Bytes::from_static(b"data"),
-    end_stream: false,
-})]
-#[case::stop_quic_stream(Effect::StopQuicStream {
-    stream_id: u64::MAX,
-    error_code: 0,
-})]
-fn test_process_effects_invalid_stream_id_ignored(#[case] effect: Effect) {
-    let mut connection = create_test_connection();
+#[test]
+fn test_process_effects_get_tls_peer_certificates_with_peer_identity_returns_certificates() {
+    let mut pair = create_connected_pair(QuicTransportConfig::default());
     let mut event_queue = VecDeque::new();
+    let effects = vec![Effect::GetTlsPeerCertificates { command_id: 1 }];
 
-    connection.process_effects(vec![effect], &mut event_queue, Instant::now());
+    pair.client
+        .process_effects(effects, &mut event_queue, pair.now);
 
     assert!(event_queue.is_empty());
-    assert!(connection.pending_effects.is_empty());
-    assert!(connection.pending_receives.is_empty());
-    assert!(connection.send_buffers.is_empty());
+    assert!(matches!(
+        drain_effects(&mut pair.client).as_slice(),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::PeerCertificates(peer_certificates),
+        }] if matches!(peer_certificates.as_slice(), [certificate] if !certificate.is_empty())
+    ));
+}
+
+#[test]
+fn test_process_effects_get_tls_peer_certificates_without_peer_identity_returns_empty() {
+    let mut pair = create_connected_pair(QuicTransportConfig::default());
+    let mut event_queue = VecDeque::new();
+    let effects = vec![Effect::GetTlsPeerCertificates { command_id: 1 }];
+
+    pair.server
+        .process_effects(effects, &mut event_queue, pair.now);
+
+    assert!(event_queue.is_empty());
+    assert!(matches!(
+        drain_effects(&mut pair.server).as_slice(),
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::PeerCertificates(peer_certificates),
+        }] if peer_certificates.is_empty()
+    ));
+}
+
+#[test]
+fn test_process_effects_receive_quic_stop_sending_reports_stop_sending() {
+    let mut pair = create_connected_pair(QuicTransportConfig::default());
+    let Some(stream_id) = pair.client.connection.streams().open(QuicDir::Bi) else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    assert!(matches!(
+        pair.client
+            .connection
+            .recv_stream(stream_id)
+            .stop(QuicVarInt::from_u32(7)),
+        Ok(())
+    ));
+    pair.drive();
+    let mut event_queue = VecDeque::new();
+
+    pair.server.process_effects(
+        vec![Effect::ReceiveQuicStopSending {
+            stream_id: u64::from(stream_id),
+        }],
+        &mut event_queue,
+        pair.now,
+    );
+
+    assert!(matches!(
+        event_queue.pop_front(),
+        Some(ProtocolEvent::QuicStopSendingReceived { error_code: 7, .. })
+    ));
+    assert!(event_queue.is_empty());
+}
+
+#[test]
+fn test_process_effects_receive_quic_stop_sending_without_stop_sending_ignored() {
+    let mut pair = create_connected_pair(QuicTransportConfig::default());
+    let Some(stream_id) = pair.client.connection.streams().open(QuicDir::Bi) else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    let mut send_stream = pair.client.connection.send_stream(stream_id);
+    assert!(matches!(send_stream.write(&[0x40]), Ok(1)));
+    pair.drive();
+    let mut event_queue = VecDeque::new();
+
+    pair.server.process_effects(
+        vec![Effect::ReceiveQuicStopSending {
+            stream_id: u64::from(stream_id),
+        }],
+        &mut event_queue,
+        pair.now,
+    );
+
+    assert!(event_queue.is_empty());
 }
 
 #[test]
@@ -942,8 +1088,8 @@ fn test_process_effects_receive_quic_stream_data_closed_stream_ignored() {
     let mut event_queue = VecDeque::new();
     pair.client.process_effects(
         vec![Effect::ReceiveQuicStreamData {
-            stream_id,
             max_size: 100,
+            stream_id,
         }],
         &mut event_queue,
         pair.now,
@@ -952,8 +1098,8 @@ fn test_process_effects_receive_quic_stream_data_closed_stream_ignored() {
 
     pair.client.process_effects(
         vec![Effect::ReceiveQuicStreamData {
-            stream_id,
             max_size: 100,
+            stream_id,
         }],
         &mut event_queue,
         pair.now,
@@ -975,8 +1121,8 @@ fn test_process_effects_receive_quic_stream_data_concatenates_chunks() {
 
     pair.client.process_effects(
         vec![Effect::ReceiveQuicStreamData {
-            stream_id: u64::from(stream_id),
             max_size: 100,
+            stream_id: u64::from(stream_id),
         }],
         &mut event_queue,
         pair.now,
@@ -1002,16 +1148,16 @@ fn test_process_effects_receive_quic_stream_data_reads_up_to_limit() {
 
     pair.client.process_effects(
         vec![Effect::ReceiveQuicStreamData {
-            stream_id,
             max_size: 3,
+            stream_id,
         }],
         &mut event_queue,
         pair.now,
     );
     pair.client.process_effects(
         vec![Effect::ReceiveQuicStreamData {
-            stream_id,
             max_size: 100,
+            stream_id,
         }],
         &mut event_queue,
         pair.now,
@@ -1047,8 +1193,8 @@ fn test_process_effects_receive_quic_stream_data_reports_reset() {
 
     pair.client.process_effects(
         vec![Effect::ReceiveQuicStreamData {
-            stream_id: u64::from(stream_id),
             max_size: 100,
+            stream_id: u64::from(stream_id),
         }],
         &mut event_queue,
         pair.now,
@@ -1087,8 +1233,8 @@ fn test_process_effects_reset_quic_stream_removes_send_buffer() {
     let mut event_queue = VecDeque::new();
     let stream_id = QuicStreamId::from(QuicVarInt::from_u32(1));
     let effects = vec![Effect::ResetQuicStream {
-        stream_id: 1,
         error_code: 0,
+        stream_id: 1,
     }];
     connection
         .send_buffers
@@ -1108,12 +1254,12 @@ fn test_process_effects_send_quic_datagram_buffer_full_fails() {
     let mut event_queue = VecDeque::new();
     let effects = vec![
         Effect::SendQuicDatagram {
-            request_id: 1,
+            command_id: 1,
             header: Bytes::from_static(&[0x00]),
             payload: Bytes::from_static(b"datagram"),
         },
         Effect::SendQuicDatagram {
-            request_id: 2,
+            command_id: 2,
             header: Bytes::from_static(&[0x00]),
             payload: Bytes::from_static(b"datagram"),
         },
@@ -1126,15 +1272,15 @@ fn test_process_effects_send_quic_datagram_buffer_full_fails() {
     assert!(matches!(
         drain_effects(&mut pair.server).as_slice(),
         [
-            Effect::CompleteUserRequest {
-                request_id: 1,
-                result: RequestResult::None,
+            Effect::CompleteUserCommand {
+                command_id: 1,
+                result: CommandResult::None,
             },
-            Effect::FailUserRequest {
-                request_id: 2,
-                source: ErrorSource::Datagram,
+            Effect::FailUserCommand {
+                command_id: 2,
                 error_code: None,
                 reason,
+                source: ErrorSource::Datagram,
             }
         ] if reason == "quic_datagram send exhausted"
     ));
@@ -1146,7 +1292,7 @@ fn test_process_effects_send_quic_datagram_connected_succeeds() {
     drain_effects(&mut pair.client);
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::SendQuicDatagram {
-        request_id: 1,
+        command_id: 1,
         header: Bytes::from_static(&[0x00]),
         payload: Bytes::from_static(b"datagram"),
     }];
@@ -1158,9 +1304,9 @@ fn test_process_effects_send_quic_datagram_connected_succeeds() {
     assert!(event_queue.is_empty());
     assert!(matches!(
         drain_effects(&mut pair.client).as_slice(),
-        [Effect::CompleteUserRequest {
-            request_id: 1,
-            result: RequestResult::None,
+        [Effect::CompleteUserCommand {
+            command_id: 1,
+            result: CommandResult::None,
         }]
     ));
     assert_eq!(pair.client.connection.stats().frame_tx.datagram, 1);
@@ -1173,7 +1319,7 @@ fn test_process_effects_send_quic_datagram_oversized_fails() {
     drain_effects(&mut pair.client);
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::SendQuicDatagram {
-        request_id: 1,
+        command_id: 1,
         header: Bytes::from_static(&[0x00]),
         payload: Bytes::from(vec![0u8; 65535]),
     }];
@@ -1184,11 +1330,11 @@ fn test_process_effects_send_quic_datagram_oversized_fails() {
     assert!(event_queue.is_empty());
     assert!(matches!(
         drain_effects(&mut pair.client).as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Datagram,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: None,
             reason,
+            source: ErrorSource::Datagram,
         }] if reason == "quic_datagram send exceeded"
     ));
 }
@@ -1198,7 +1344,7 @@ fn test_process_effects_send_quic_datagram_unconnected_fails() {
     let mut connection = create_test_connection();
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::SendQuicDatagram {
-        request_id: 1,
+        command_id: 1,
         header: Bytes::from_static(b"head"),
         payload: Bytes::from_static(b"load"),
     }];
@@ -1208,11 +1354,11 @@ fn test_process_effects_send_quic_datagram_unconnected_fails() {
     assert!(event_queue.is_empty());
     assert!(matches!(
         drain_effects(&mut connection).as_slice(),
-        [Effect::FailUserRequest {
-            request_id: 1,
-            source: ErrorSource::Datagram,
+        [Effect::FailUserCommand {
+            command_id: 1,
             error_code: None,
             reason,
+            source: ErrorSource::Datagram,
         }] if reason == "quic_datagram send failed"
     ));
 }
@@ -1224,9 +1370,9 @@ fn test_process_effects_send_quic_stream_data_appends_to_send_buffer() {
     let stream_id = 1u64;
     let data = Bytes::from_static(b"payload");
     let effects = vec![Effect::SendQuicStreamData {
-        stream_id,
         data,
         end_stream: true,
+        stream_id,
     }];
     let quic_stream_id = QuicStreamId::from(QuicVarInt::from_u32(1));
 
@@ -1249,9 +1395,9 @@ fn test_process_effects_send_quic_stream_data_writes_stream() {
     };
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::SendQuicStreamData {
-        stream_id: u64::from(stream_id),
         data: Bytes::from_static(b"test"),
         end_stream: false,
+        stream_id: u64::from(stream_id),
     }];
 
     pair.client
@@ -1270,8 +1416,8 @@ fn test_process_effects_stop_quic_stream_processes_safely() {
     let mut connection = create_test_connection();
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::StopQuicStream {
-        stream_id: 1,
         error_code: 0,
+        stream_id: 1,
     }];
 
     connection.process_effects(effects, &mut event_queue, Instant::now());
@@ -1280,12 +1426,62 @@ fn test_process_effects_stop_quic_stream_processes_safely() {
 }
 
 #[test]
+fn test_process_quic_events_connected_without_peer_datagrams_closes_connection() {
+    let mut server_transport_config = QuicTransportConfig::default();
+    server_transport_config.datagram_receive_buffer_size(None);
+
+    let mut pair = create_pair(server_transport_config);
+
+    assert!(
+        drain_effects(&mut pair.client)
+            .iter()
+            .any(|effect| matches!(
+                effect,
+                Effect::EmitConnectionEvent {
+                    event: ConnectionEvent::Closed {
+                        error_code: ERR_WT_REQUIREMENTS_NOT_MET,
+                        ..
+                    },
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn test_process_quic_events_connection_lost_discards_deferred_close() {
+    let mut pair = create_connected_pair(QuicTransportConfig::default());
+    let mut event_queue = VecDeque::new();
+    let effects = vec![Effect::CloseQuicConnection {
+        error_code: 0,
+        reason: None,
+        timeout: Some(10.0),
+    }];
+    pair.client
+        .process_effects(effects, &mut event_queue, pair.now);
+
+    pair.server.handle_protocol_event(
+        ProtocolEvent::UserCloseConnection {
+            command_id: 1,
+            error_code: 7,
+            reason: None,
+        },
+        0.0,
+        pair.now,
+    );
+    pair.drive();
+
+    assert!(pair.client.is_closed());
+    assert!(pair.client.pending_close.is_none());
+}
+
+#[test]
 fn test_process_quic_events_connection_lost_reports_application_close() {
     let mut pair = create_connected_pair(QuicTransportConfig::default());
 
     pair.server.handle_protocol_event(
         ProtocolEvent::UserCloseConnection {
-            request_id: 1,
+            command_id: 1,
             error_code: 7,
             reason: None,
         },
@@ -1300,8 +1496,7 @@ fn test_process_quic_events_connection_lost_reports_application_close() {
             .any(|effect| matches!(
                 effect,
                 Effect::EmitConnectionEvent {
-                    event_type: EventType::ConnectionClosed,
-                    error_code: Some(7),
+                    event: ConnectionEvent::Closed { error_code: 7, .. },
                     ..
                 }
             ))
@@ -1327,9 +1522,9 @@ fn test_process_quic_events_connection_refused_reports_transport_close() {
         assert_eq!("ok", "err");
         unreachable!()
     };
-    let mut client = create_transport_connection(quic, true, now);
+    let mut client = create_transport_connection(Some("localhost".to_owned()), quic, now);
     let mut workspace = Vec::new();
-    let Some(transmit) = client.poll_transmit(&mut workspace, usize::MAX, now) else {
+    let Some(transmit) = client.poll_transmit(&mut workspace, 1, now) else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -1359,8 +1554,10 @@ fn test_process_quic_events_connection_refused_reports_transport_close() {
     assert!(drain_effects(&mut client).iter().any(|effect| matches!(
         effect,
         Effect::EmitConnectionEvent {
-            event_type: EventType::ConnectionClosed,
-            error_code: Some(0x2),
+            event: ConnectionEvent::Closed {
+                error_code: 0x2,
+                ..
+            },
             ..
         }
     )));
@@ -1382,8 +1579,10 @@ fn test_process_quic_events_malformed_datagram_closes_connection() {
             .any(|effect| matches!(
                 effect,
                 Effect::EmitConnectionEvent {
-                    event_type: EventType::ConnectionClosed,
-                    error_code: Some(ERR_H3_DATAGRAM_ERROR),
+                    event: ConnectionEvent::Closed {
+                        error_code: ERR_H3_DATAGRAM_ERROR,
+                        ..
+                    },
                     ..
                 }
             ))
@@ -1399,10 +1598,9 @@ fn test_process_quic_events_stream_available_opens_blocked_request_stream() {
 
     pair.client.handle_protocol_event(
         ProtocolEvent::UserCreateSession {
-            request_id: 1,
-            authority: "localhost".to_owned(),
-            path: "/".to_owned(),
+            command_id: 1,
             headers: vec![],
+            path: "/".to_owned(),
             wt_available_protocols: None,
         },
         0.0,
@@ -1441,9 +1639,9 @@ fn test_process_quic_events_stream_stopped_discards_send_buffer() {
     data.extend_from_slice(&[0u8; 1024]);
     let mut event_queue = VecDeque::new();
     let effects = vec![Effect::SendQuicStreamData {
-        stream_id: u64::from(stream_id),
         data: Bytes::from(data),
         end_stream: false,
+        stream_id: u64::from(stream_id),
     }];
     pair.client
         .process_effects(effects, &mut event_queue, pair.now);

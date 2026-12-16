@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__: list[str] = ["ClientConfig", "ServerConfig"]
+
 import ssl
 from abc import ABC
 from dataclasses import dataclass
@@ -41,7 +43,7 @@ from pywebtransport.constants import (
     DEFAULT_SESSION_RECEIVE_WINDOW,
     DEFAULT_STREAM_CREATE_TIMEOUT,
     DEFAULT_STREAM_RECEIVE_WINDOW,
-    H3_MIN_UNI_STREAM_COUNT,
+    H3_MIN_UNIDIRECTIONAL_STREAM_COUNT,
     QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT,
     QUIC_UDP_PAYLOAD_SIZE_LIMIT,
     QUIC_VARINT_LIMIT,
@@ -52,39 +54,31 @@ from pywebtransport.constants import (
 from pywebtransport.exceptions import ConfigurationError
 from pywebtransport.types import Headers
 
-__all__: list[str] = ["ClientConfig", "ServerConfig"]
-
-_CLIENT_VERIFY_MODES: Final[tuple[ssl.VerifyMode, ...]] = (ssl.CERT_NONE, ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED)
 _CONGESTION_CONTROL_ALGORITHMS: Final[tuple[str, ...]] = ("bbr", "cubic", "reno")
 _FIELD_SECTION_SIZE_LIMIT: Final[int] = 16 * 1024 * 1024
-_SERVER_VERIFY_MODES: Final[tuple[ssl.VerifyMode, ...]] = (ssl.CERT_NONE, ssl.CERT_REQUIRED)
 _SHA256_DIGEST_SIZE: Final[int] = 32
+_VERIFY_MODES: Final[tuple[ssl.VerifyMode, ...]] = (ssl.CERT_NONE, ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class _BaseConfig(ABC):
-    """Encapsulate the base configuration."""
 
     close_timeout: float = DEFAULT_CLOSE_TIMEOUT
     congestion_control_algorithm: str = DEFAULT_CONGESTION_CONTROL_ALGORITHM
     connection_receive_window: int = DEFAULT_CONNECTION_RECEIVE_WINDOW
     connection_send_window: int = DEFAULT_CONNECTION_SEND_WINDOW
     datagram_send_buffer_size: int = DEFAULT_DATAGRAM_SEND_BUFFER_SIZE
-    early_event_ttl: float = DEFAULT_EARLY_EVENT_TTL
     initial_max_data: int = DEFAULT_INITIAL_MAX_DATA
     initial_max_streams_bidi: int = DEFAULT_INITIAL_MAX_STREAMS_BIDI
     initial_max_streams_uni: int = DEFAULT_INITIAL_MAX_STREAMS_UNI
     initial_rtt: float = DEFAULT_INITIAL_RTT
-    keep_alive_interval: float | None = DEFAULT_KEEP_ALIVE_INTERVAL
     max_capsule_size: int = DEFAULT_MAX_CAPSULE_SIZE
-    max_connection_early_events: int = DEFAULT_MAX_CONNECTION_EARLY_EVENTS
     max_connections: int = DEFAULT_MAX_CONNECTIONS
     max_field_section_size: int = DEFAULT_MAX_FIELD_SECTION_SIZE
     max_idle_timeout: float = DEFAULT_MAX_IDLE_TIMEOUT
     max_pending_datagrams: int = DEFAULT_MAX_PENDING_DATAGRAMS
     max_pending_streams: int = DEFAULT_MAX_PENDING_STREAMS
     max_send_udp_payload_size: int = DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE
-    max_session_early_events: int = DEFAULT_MAX_SESSION_EARLY_EVENTS
     max_sessions: int = DEFAULT_MAX_SESSIONS
     max_streams_bidi: int = DEFAULT_MAX_STREAMS_BIDI
     max_streams_uni: int = DEFAULT_MAX_STREAMS_UNI
@@ -104,7 +98,7 @@ class _BaseConfig(ABC):
         if (
             not isinstance(self.close_timeout, (int, float))
             or isinstance(self.close_timeout, bool)
-            or not (self.close_timeout > 0)
+            or not (0.001 <= self.close_timeout <= QUIC_VARINT_LIMIT // 1000)
         ):
             raise ConfigurationError(
                 message=f"cfg_close_timeout validate invalid actual={self.close_timeout}",
@@ -154,17 +148,6 @@ class _BaseConfig(ABC):
             )
 
         if (
-            not isinstance(self.early_event_ttl, (int, float))
-            or isinstance(self.early_event_ttl, bool)
-            or not (0.001 <= self.early_event_ttl <= QUIC_VARINT_LIMIT // 1000)
-        ):
-            raise ConfigurationError(
-                message=f"cfg_early_event_ttl validate invalid actual={self.early_event_ttl}",
-                config_key="early_event_ttl",
-                config_value=self.early_event_ttl,
-            )
-
-        if (
             not isinstance(self.initial_max_data, int)
             or isinstance(self.initial_max_data, bool)
             or self.initial_max_data < 0
@@ -211,17 +194,6 @@ class _BaseConfig(ABC):
                 config_value=self.initial_rtt,
             )
 
-        if self.keep_alive_interval is not None and (
-            not isinstance(self.keep_alive_interval, (int, float))
-            or isinstance(self.keep_alive_interval, bool)
-            or not (0.001 <= self.keep_alive_interval <= QUIC_VARINT_LIMIT // 1000)
-        ):
-            raise ConfigurationError(
-                message=f"cfg_keep_alive_interval validate invalid actual={self.keep_alive_interval}",
-                config_key="keep_alive_interval",
-                config_value=self.keep_alive_interval,
-            )
-
         if (
             not isinstance(self.max_capsule_size, int)
             or isinstance(self.max_capsule_size, bool)
@@ -231,17 +203,6 @@ class _BaseConfig(ABC):
                 message=f"cfg_max_capsule_size validate invalid actual={self.max_capsule_size}",
                 config_key="max_capsule_size",
                 config_value=self.max_capsule_size,
-            )
-
-        if (
-            not isinstance(self.max_connection_early_events, int)
-            or isinstance(self.max_connection_early_events, bool)
-            or self.max_connection_early_events <= 0
-        ):
-            raise ConfigurationError(
-                message=f"cfg_max_connection_early_events validate invalid actual={self.max_connection_early_events}",
-                config_key="max_connection_early_events",
-                config_value=self.max_connection_early_events,
             )
 
         if (
@@ -312,17 +273,6 @@ class _BaseConfig(ABC):
                 config_value=self.max_send_udp_payload_size,
             )
 
-        if (
-            not isinstance(self.max_session_early_events, int)
-            or isinstance(self.max_session_early_events, bool)
-            or self.max_session_early_events <= 0
-        ):
-            raise ConfigurationError(
-                message=f"cfg_max_session_early_events validate invalid actual={self.max_session_early_events}",
-                config_key="max_session_early_events",
-                config_value=self.max_session_early_events,
-            )
-
         if not isinstance(self.max_sessions, int) or isinstance(self.max_sessions, bool) or self.max_sessions <= 0:
             raise ConfigurationError(
                 message=f"cfg_max_sessions validate invalid actual={self.max_sessions}",
@@ -345,7 +295,7 @@ class _BaseConfig(ABC):
         if (
             not isinstance(self.max_streams_uni, int)
             or isinstance(self.max_streams_uni, bool)
-            or self.max_streams_uni < H3_MIN_UNI_STREAM_COUNT
+            or self.max_streams_uni < H3_MIN_UNIDIRECTIONAL_STREAM_COUNT
             or self.max_streams_uni > WT_STREAMS_LIMIT
         ):
             raise ConfigurationError(
@@ -439,13 +389,14 @@ class _BaseConfig(ABC):
 class ClientConfig(_BaseConfig):
     """Encapsulate client configuration."""
 
-    ca_certs: str | None = None
+    cafile: str | None = None
     certfile: str | None = None
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     connection_attempt_delay: float = DEFAULT_CONNECTION_ATTEMPT_DELAY
     headers: Headers | tuple[tuple[str | bytes, str | bytes], ...] = ()
+    keep_alive_interval: float | None = DEFAULT_KEEP_ALIVE_INTERVAL
     keyfile: str | None = None
-    server_cert_hashes: list[bytes] | tuple[bytes, ...] | None = None
+    server_certificate_hashes: list[bytes] | tuple[bytes, ...] | None = None
     verify_mode: ssl.VerifyMode = ssl.CERT_REQUIRED
     wt_available_protocols: list[str] | tuple[str, ...] | None = None
 
@@ -458,8 +409,8 @@ class ClientConfig(_BaseConfig):
         else:
             object.__setattr__(self, "headers", tuple(self.headers))
 
-        if self.server_cert_hashes is not None:
-            object.__setattr__(self, "server_cert_hashes", tuple(self.server_cert_hashes))
+        if self.server_certificate_hashes is not None:
+            object.__setattr__(self, "server_certificate_hashes", tuple(self.server_certificate_hashes))
 
         if self.wt_available_protocols is not None:
             object.__setattr__(self, "wt_available_protocols", tuple(self.wt_available_protocols))
@@ -467,11 +418,11 @@ class ClientConfig(_BaseConfig):
     def _validate(self) -> None:
         super(ClientConfig, self)._validate()
 
-        if self.ca_certs is not None and not isinstance(self.ca_certs, str):
+        if self.cafile is not None and not isinstance(self.cafile, str):
             raise ConfigurationError(
-                message=f"cfg_ca_certs validate invalid actual={self.ca_certs}",
-                config_key="ca_certs",
-                config_value=self.ca_certs,
+                message=f"cfg_cafile validate invalid actual={self.cafile}",
+                config_key="cafile",
+                config_value=self.cafile,
             )
 
         if (self.keyfile is not None and self.certfile is None) or (
@@ -497,7 +448,7 @@ class ClientConfig(_BaseConfig):
         if (
             not isinstance(self.connection_attempt_delay, (int, float))
             or isinstance(self.connection_attempt_delay, bool)
-            or not (self.connection_attempt_delay > 0)
+            or not (0.1 <= self.connection_attempt_delay <= 2.0)
         ):
             raise ConfigurationError(
                 message=f"cfg_connection_attempt_delay validate invalid actual={self.connection_attempt_delay}",
@@ -530,6 +481,17 @@ class ClientConfig(_BaseConfig):
                 config_value=self.headers,
             )
 
+        if self.keep_alive_interval is not None and (
+            not isinstance(self.keep_alive_interval, (int, float))
+            or isinstance(self.keep_alive_interval, bool)
+            or not (0.001 <= self.keep_alive_interval <= QUIC_VARINT_LIMIT // 1000)
+        ):
+            raise ConfigurationError(
+                message=f"cfg_keep_alive_interval validate invalid actual={self.keep_alive_interval}",
+                config_key="keep_alive_interval",
+                config_value=self.keep_alive_interval,
+            )
+
         if (self.certfile is not None and self.keyfile is None) or (
             self.keyfile is not None and not isinstance(self.keyfile, str)
         ):
@@ -539,22 +501,22 @@ class ClientConfig(_BaseConfig):
                 config_value=self.keyfile,
             )
 
-        if self.server_cert_hashes is not None and (
-            not isinstance(self.server_cert_hashes, (list, tuple))
-            or not self.server_cert_hashes
+        if self.server_certificate_hashes is not None and (
+            not isinstance(self.server_certificate_hashes, (list, tuple))
+            or not self.server_certificate_hashes
             or not all(
-                isinstance(cert_hash, bytes) and len(cert_hash) == _SHA256_DIGEST_SIZE
-                for cert_hash in self.server_cert_hashes
+                isinstance(certificate_hash, bytes) and len(certificate_hash) == _SHA256_DIGEST_SIZE
+                for certificate_hash in self.server_certificate_hashes
             )
-            or self.ca_certs is not None
+            or self.cafile is not None
         ):
             raise ConfigurationError(
-                message=f"cfg_server_cert_hashes validate invalid actual={self.server_cert_hashes}",
-                config_key="server_cert_hashes",
-                config_value=self.server_cert_hashes,
+                message=f"cfg_server_certificate_hashes validate invalid actual={self.server_certificate_hashes}",
+                config_key="server_certificate_hashes",
+                config_value=self.server_certificate_hashes,
             )
 
-        if self.verify_mode not in _CLIENT_VERIFY_MODES:
+        if self.verify_mode not in _VERIFY_MODES:
             raise ConfigurationError(
                 message=f"cfg_verify_mode validate invalid actual={self.verify_mode}",
                 config_key="verify_mode",
@@ -578,9 +540,12 @@ class ServerConfig(_BaseConfig):
 
     bind_host: str = DEFAULT_BIND_HOST
     bind_port: int = DEFAULT_BIND_PORT
-    ca_certs: str | None = None
+    cafile: str | None = None
     certfile: str
+    early_event_ttl: float = DEFAULT_EARLY_EVENT_TTL
     keyfile: str
+    max_connection_early_events: int = DEFAULT_MAX_CONNECTION_EARLY_EVENTS
+    max_session_early_events: int = DEFAULT_MAX_SESSION_EARLY_EVENTS
     verify_mode: ssl.VerifyMode = ssl.CERT_NONE
 
     def _validate(self) -> None:
@@ -605,13 +570,13 @@ class ServerConfig(_BaseConfig):
                 config_value=self.bind_port,
             )
 
-        if (self.ca_certs is not None and not isinstance(self.ca_certs, str)) or (
-            self.verify_mode == ssl.CERT_REQUIRED and not self.ca_certs
+        if (self.cafile is not None and not isinstance(self.cafile, str)) or (
+            self.verify_mode in (ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED) and not self.cafile
         ):
             raise ConfigurationError(
-                message=f"cfg_ca_certs validate invalid actual={self.ca_certs}",
-                config_key="ca_certs",
-                config_value=self.ca_certs,
+                message=f"cfg_cafile validate invalid actual={self.cafile}",
+                config_key="cafile",
+                config_value=self.cafile,
             )
 
         if not isinstance(self.certfile, str) or not self.certfile:
@@ -621,6 +586,17 @@ class ServerConfig(_BaseConfig):
                 config_value=self.certfile,
             )
 
+        if (
+            not isinstance(self.early_event_ttl, (int, float))
+            or isinstance(self.early_event_ttl, bool)
+            or not (0.001 <= self.early_event_ttl <= QUIC_VARINT_LIMIT // 1000)
+        ):
+            raise ConfigurationError(
+                message=f"cfg_early_event_ttl validate invalid actual={self.early_event_ttl}",
+                config_key="early_event_ttl",
+                config_value=self.early_event_ttl,
+            )
+
         if not isinstance(self.keyfile, str) or not self.keyfile:
             raise ConfigurationError(
                 message=f"cfg_keyfile validate invalid actual={self.keyfile}",
@@ -628,7 +604,29 @@ class ServerConfig(_BaseConfig):
                 config_value=self.keyfile,
             )
 
-        if self.verify_mode not in _SERVER_VERIFY_MODES:
+        if (
+            not isinstance(self.max_connection_early_events, int)
+            or isinstance(self.max_connection_early_events, bool)
+            or self.max_connection_early_events <= 0
+        ):
+            raise ConfigurationError(
+                message=f"cfg_max_connection_early_events validate invalid actual={self.max_connection_early_events}",
+                config_key="max_connection_early_events",
+                config_value=self.max_connection_early_events,
+            )
+
+        if (
+            not isinstance(self.max_session_early_events, int)
+            or isinstance(self.max_session_early_events, bool)
+            or self.max_session_early_events <= 0
+        ):
+            raise ConfigurationError(
+                message=f"cfg_max_session_early_events validate invalid actual={self.max_session_early_events}",
+                config_key="max_session_early_events",
+                config_value=self.max_session_early_events,
+            )
+
+        if self.verify_mode not in _VERIFY_MODES:
             raise ConfigurationError(
                 message=f"cfg_verify_mode validate invalid actual={self.verify_mode}",
                 config_key="verify_mode",

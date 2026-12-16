@@ -14,7 +14,7 @@ use quinn_proto::{
     IdleTimeout as QuicIdleTimeout, MtuDiscoveryConfig as QuicMtuDiscoveryConfig,
     ServerConfig as QuicServerConfig, TransportConfig as QuicTransportConfig, VarInt as QuicVarInt,
 };
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls::server::WebPkiClientVerifier;
 use rustls::version::TLS13;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -22,16 +22,16 @@ use tracing::debug;
 use webpki_roots::TLS_SERVER_ROOTS;
 
 use crate::common::config::{RustBaseConfig, RustClientConfig, RustServerConfig};
-use crate::common::constants::ALPN_PROTOCOLS;
-use crate::tls::certificate::{self, NoCertificateVerification, ServerCertHashVerification};
+use crate::common::constants::H3_ALPN_PROTOCOL_ID;
+use crate::tls::certificate::{self, NoCertificateVerification, ServerCertificateHashVerification};
 
-static NATIVE_ROOT_CERTS: LazyLock<RootCertStore> = LazyLock::new(|| {
+static NATIVE_ROOT_CERTIFICATES: LazyLock<RootCertStore> = LazyLock::new(|| {
     let mut store = RootCertStore::empty();
-    let native_certs = rustls_native_certs::load_native_certs();
+    let native_certificates = rustls_native_certs::load_native_certs();
     let mut valid_count = 0;
 
-    for cert in native_certs.certs {
-        if store.add(cert).is_ok() {
+    for certificate in native_certificates.certs {
+        if store.add(certificate).is_ok() {
             valid_count += 1;
         }
     }
@@ -44,7 +44,7 @@ static NATIVE_ROOT_CERTS: LazyLock<RootCertStore> = LazyLock::new(|| {
 });
 
 pub(crate) fn build_client_config(config: &RustClientConfig) -> io::Result<QuicClientConfig> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
@@ -52,49 +52,49 @@ pub(crate) fn build_client_config(config: &RustClientConfig) -> io::Result<QuicC
     let builder = if !config.verify_server_certificate {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-    } else if let Some(server_cert_hashes) = &config.server_cert_hashes {
-        let verifier = ServerCertHashVerification::new(server_cert_hashes.clone(), &provider)?;
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new(&provider)))
+    } else if let Some(server_certificate_hashes) = &config.server_certificate_hashes {
+        let verifier =
+            ServerCertificateHashVerification::new(server_certificate_hashes.clone(), &provider)?;
 
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
-    } else if let Some(ca_path) = &config.ca_certs {
+    } else if let Some(ca_path) = &config.cafile {
         let mut root_store = RootCertStore::empty();
-        let ca_certs = certificate::load_certs(ca_path)?;
+        let ca_certificates = certificate::load_certificates(ca_path)?;
 
-        for cert in ca_certs {
+        for certificate in ca_certificates {
             root_store
-                .add(cert)
+                .add(certificate)
                 .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         }
 
         builder.with_root_certificates(root_store)
     } else {
-        builder.with_root_certificates(NATIVE_ROOT_CERTS.clone())
+        builder.with_root_certificates(NATIVE_ROOT_CERTIFICATES.clone())
     };
 
-    let mut crypto = if let (Some(cert_path), Some(key_path)) = (&config.certfile, &config.keyfile)
-    {
-        let certs = certificate::load_certs(cert_path)?;
-        let key = certificate::load_private_key(key_path)?;
+    let mut crypto =
+        if let (Some(certificate_path), Some(key_path)) = (&config.certfile, &config.keyfile) {
+            let certificates = certificate::load_certificates(certificate_path)?;
+            let key = certificate::load_private_key(key_path)?;
 
-        builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?
-    } else {
-        builder.with_no_client_auth()
-    };
+            builder
+                .with_client_auth_cert(certificates, key)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?
+        } else {
+            builder.with_no_client_auth()
+        };
 
-    crypto.alpn_protocols = ALPN_PROTOCOLS
-        .iter()
-        .map(|protocol| protocol.as_bytes().to_vec())
-        .collect();
+    crypto.alpn_protocols = vec![H3_ALPN_PROTOCOL_ID.to_vec()];
 
     let crypto = QuicCryptoClientConfig::try_from(crypto)
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
     let mut client_config = QuicClientConfig::new(Arc::new(crypto));
-    let transport_config = build_transport_config(&config.base)?;
+    let mut transport_config = build_transport_config(&config.base)?;
+
+    transport_config.keep_alive_interval(config.keep_alive_interval);
 
     client_config.transport_config(Arc::new(transport_config));
 
@@ -115,46 +115,50 @@ pub(crate) fn build_endpoint_config(config: &RustBaseConfig) -> io::Result<QuicE
 }
 
 pub(crate) fn build_server_config(config: &RustServerConfig) -> io::Result<QuicServerConfig> {
-    let certs = certificate::load_certs(&config.certfile)?;
+    let certificates = certificate::load_certificates(&config.certfile)?;
     let key = certificate::load_private_key(&config.keyfile)?;
 
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
 
-    let mut crypto = if config.require_client_auth {
+    let mut crypto = if config.verify_client_certificate {
         let mut root_store = RootCertStore::empty();
 
-        if let Some(ca_path) = &config.ca_certs {
-            let ca_certs = certificate::load_certs(ca_path)?;
+        if let Some(ca_path) = &config.cafile {
+            let ca_certificates = certificate::load_certificates(ca_path)?;
 
-            for cert in ca_certs {
+            for certificate in ca_certificates {
                 root_store
-                    .add(cert)
+                    .add(certificate)
                     .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
             }
         }
 
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider)
+        let verifier_builder =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider);
+        let verifier_builder = if config.require_client_certificate {
+            verifier_builder
+        } else {
+            verifier_builder.allow_unauthenticated()
+        };
+        let verifier = verifier_builder
             .build()
             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
 
         builder
             .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
+            .with_single_cert(certificates, key)
             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?
     } else {
         builder
             .with_no_client_auth()
-            .with_single_cert(certs, key)
+            .with_single_cert(certificates, key)
             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?
     };
 
-    crypto.alpn_protocols = ALPN_PROTOCOLS
-        .iter()
-        .map(|protocol| protocol.as_bytes().to_vec())
-        .collect();
+    crypto.alpn_protocols = vec![H3_ALPN_PROTOCOL_ID.to_vec()];
 
     let crypto = QuicCryptoServerConfig::try_from(crypto)
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
@@ -193,8 +197,6 @@ fn build_transport_config(base_config: &RustBaseConfig) -> io::Result<QuicTransp
     );
 
     config.initial_rtt(base_config.initial_rtt);
-
-    config.keep_alive_interval(base_config.keep_alive_interval);
 
     let max_streams_bidi = QuicVarInt::try_from(base_config.max_streams_bidi)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;

@@ -14,39 +14,42 @@ use crate::tls::certificate;
 
 fn create_test_certificates(output_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let ca_path = output_dir.join("ca.pem");
-    let cert_path = output_dir.join("cert.pem");
+    let certificate_path = output_dir.join("cert.pem");
     let key_path = output_dir.join("key.pem");
     assert!(fs::create_dir_all(output_dir).is_ok(), "should succeed");
-    let Ok(()) = certificate::generate_server_cert("localhost", &ca_path, &cert_path, &key_path, 1)
-    else {
+    let Ok(()) = certificate::generate_certificate(
+        "localhost",
+        &ca_path,
+        &certificate_path,
+        &key_path,
+        false,
+        1,
+    ) else {
         assert_eq!("ok", "err");
         unreachable!()
     };
 
-    (ca_path, cert_path, key_path)
+    (ca_path, certificate_path, key_path)
 }
 
 fn mock_base_config() -> RustBaseConfig {
     RustBaseConfig {
+        close_timeout: Duration::from_secs_f64(5.0),
         congestion_control_algorithm: "cubic".to_owned(),
         connection_receive_window: 16 * 1024 * 1024,
         connection_send_window: 16 * 1024 * 1024,
         datagram_send_buffer_size: 128 * 1024,
-        early_event_ttl: Duration::from_secs_f64(5.0),
         initial_max_data: 4 * 1024 * 1024,
         initial_max_streams_bidi: 10,
         initial_max_streams_uni: 10,
         initial_rtt: Duration::from_secs_f64(0.333),
-        keep_alive_interval: Some(Duration::from_secs_f64(30.0)),
         max_capsule_size: 65536,
-        max_connection_early_events: 1000,
         max_connections: 100,
         max_field_section_size: 65536,
         max_idle_timeout: Duration::from_secs_f64(60.0),
         max_pending_datagrams: 100,
         max_pending_streams: 10,
         max_send_udp_payload_size: 1452,
-        max_session_early_events: 100,
         max_sessions: 10,
         max_streams_bidi: 100,
         max_streams_uni: 100,
@@ -61,10 +64,12 @@ fn mock_base_config() -> RustBaseConfig {
 fn mock_client_config() -> RustClientConfig {
     RustClientConfig {
         base: mock_base_config(),
-        ca_certs: None,
+        cafile: None,
         certfile: None,
+        connection_attempt_delay: Duration::from_secs_f64(0.25),
+        keep_alive_interval: Some(Duration::from_secs_f64(30.0)),
         keyfile: None,
-        server_cert_hashes: None,
+        server_certificate_hashes: None,
         verify_server_certificate: true,
     }
 }
@@ -74,10 +79,14 @@ fn mock_server_config() -> RustServerConfig {
         base: mock_base_config(),
         bind_host: "127.0.0.1".to_owned(),
         bind_port: 4433,
-        ca_certs: None,
+        cafile: None,
         certfile: PathBuf::from("dummy.crt"),
+        early_event_ttl: Duration::from_secs_f64(5.0),
         keyfile: PathBuf::from("dummy.key"),
-        require_client_auth: false,
+        max_connection_early_events: 1000,
+        max_session_early_events: 100,
+        require_client_certificate: false,
+        verify_client_certificate: false,
     }
 }
 
@@ -96,7 +105,7 @@ fn test_build_client_config_fails_with_invalid_ca_certificate() {
     );
 
     let mut config = mock_client_config();
-    config.ca_certs = Some(ca_path);
+    config.cafile = Some(ca_path);
 
     let result = build_client_config(&config);
 
@@ -115,12 +124,12 @@ fn test_build_client_config_fails_with_invalid_ca_certificate() {
 )]
 #[case(Some(PathBuf::from("/non/existent/ca.pem")), None, None)]
 fn test_build_client_config_fails_with_invalid_paths(
-    #[case] ca_certs: Option<PathBuf>,
+    #[case] cafile: Option<PathBuf>,
     #[case] certfile: Option<PathBuf>,
     #[case] keyfile: Option<PathBuf>,
 ) {
     let mut config = mock_client_config();
-    config.ca_certs = ca_certs;
+    config.cafile = cafile;
     config.certfile = certfile;
     config.keyfile = keyfile;
 
@@ -136,7 +145,7 @@ fn test_build_client_config_fails_with_invalid_paths(
 #[rstest]
 fn test_build_client_config_fails_with_mismatched_client_auth_key() {
     let output_dir = env::temp_dir().join("pywebtransport_test_client_mismatched_key");
-    let (ca_path, _cert_path, key_path) = create_test_certificates(&output_dir);
+    let (ca_path, _certificate_path, key_path) = create_test_certificates(&output_dir);
 
     let mut config = mock_client_config();
     config.certfile = Some(ca_path);
@@ -152,12 +161,12 @@ fn test_build_client_config_fails_with_mismatched_client_auth_key() {
 }
 
 #[rstest]
-fn test_build_client_config_with_client_auth_cert_succeeds() {
+fn test_build_client_config_with_client_auth_certificate_succeeds() {
     let output_dir = env::temp_dir().join("pywebtransport_test_client_auth");
-    let (_ca_path, cert_path, key_path) = create_test_certificates(&output_dir);
+    let (_ca_path, certificate_path, key_path) = create_test_certificates(&output_dir);
 
     let mut config = mock_client_config();
-    config.certfile = Some(cert_path);
+    config.certfile = Some(certificate_path);
     config.keyfile = Some(key_path);
 
     let result = build_client_config(&config);
@@ -171,10 +180,10 @@ fn test_build_client_config_with_client_auth_cert_succeeds() {
 #[rstest]
 fn test_build_client_config_with_custom_ca_succeeds() {
     let output_dir = env::temp_dir().join("pywebtransport_test_client_ca");
-    let (ca_path, _cert_path, _key_path) = create_test_certificates(&output_dir);
+    let (ca_path, _certificate_path, _key_path) = create_test_certificates(&output_dir);
 
     let mut config = mock_client_config();
-    config.ca_certs = Some(ca_path);
+    config.cafile = Some(ca_path);
 
     let result = build_client_config(&config);
 
@@ -185,9 +194,9 @@ fn test_build_client_config_with_custom_ca_succeeds() {
 }
 
 #[rstest]
-fn test_build_client_config_with_server_cert_hashes_succeeds() {
+fn test_build_client_config_with_server_certificate_hashes_succeeds() {
     let mut config = mock_client_config();
-    config.server_cert_hashes = Some(vec![vec![0; 32]]);
+    config.server_certificate_hashes = Some(vec![vec![0; 32]]);
 
     let result = build_client_config(&config);
 
@@ -211,7 +220,7 @@ fn test_build_client_config_with_verify_server_certificate_succeeds() {
 }
 
 #[rstest]
-fn test_build_client_config_without_certs_succeeds() {
+fn test_build_client_config_without_certificates_succeeds() {
     let mut config = mock_client_config();
     config.verify_server_certificate = false;
 
@@ -224,9 +233,9 @@ fn test_build_client_config_without_certs_succeeds() {
 }
 
 #[rstest]
-fn test_build_client_config_without_verification_ignores_ca_certs() {
+fn test_build_client_config_without_verification_ignores_cafile() {
     let mut config = mock_client_config();
-    config.ca_certs = Some(PathBuf::from("/non/existent/ca.pem"));
+    config.cafile = Some(PathBuf::from("/non/existent/ca.pem"));
     config.verify_server_certificate = false;
 
     let result = build_client_config(&config);
@@ -280,7 +289,7 @@ fn test_build_endpoint_config_with_default_succeeds() {
 #[rstest]
 fn test_build_server_config_fails_with_invalid_ca_certificate() {
     let output_dir = env::temp_dir().join("pywebtransport_test_server_invalid_ca");
-    let (_ca_path, cert_path, key_path) = create_test_certificates(&output_dir);
+    let (_ca_path, certificate_path, key_path) = create_test_certificates(&output_dir);
     let ca_path = output_dir.join("invalid_ca.pem");
     assert!(
         fs::write(
@@ -292,10 +301,10 @@ fn test_build_server_config_fails_with_invalid_ca_certificate() {
     );
 
     let mut config = mock_server_config();
-    config.certfile = cert_path;
+    config.certfile = certificate_path;
     config.keyfile = key_path;
-    config.require_client_auth = true;
-    config.ca_certs = Some(ca_path);
+    config.verify_client_certificate = true;
+    config.cafile = Some(ca_path);
 
     let result = build_server_config(&config);
 
@@ -310,15 +319,15 @@ fn test_build_server_config_fails_with_invalid_ca_certificate() {
 #[case(false, None)]
 #[case(true, None)]
 #[case(true, Some(PathBuf::from("/non/existent/path/ca.pem")))]
-fn test_build_server_config_fails_with_invalid_cert_paths(
-    #[case] require_client_auth: bool,
-    #[case] ca_certs: Option<PathBuf>,
+fn test_build_server_config_fails_with_invalid_certificate_paths(
+    #[case] verify_client_certificate: bool,
+    #[case] cafile: Option<PathBuf>,
 ) {
     let mut config = mock_server_config();
-    config.ca_certs = ca_certs;
+    config.cafile = cafile;
     config.certfile = PathBuf::from("/non/existent/path/cert.pem");
     config.keyfile = PathBuf::from("/non/existent/path/key.pem");
-    config.require_client_auth = require_client_auth;
+    config.verify_client_certificate = verify_client_certificate;
 
     let result = build_server_config(&config);
 
@@ -332,17 +341,17 @@ fn test_build_server_config_fails_with_invalid_cert_paths(
 #[rstest]
 #[case(false)]
 #[case(true)]
-fn test_build_server_config_fails_with_mismatched_key(#[case] require_client_auth: bool) {
+fn test_build_server_config_fails_with_mismatched_key(#[case] verify_client_certificate: bool) {
     let output_dir = env::temp_dir().join(format!(
-        "pywebtransport_test_server_mismatched_key_{require_client_auth}"
+        "pywebtransport_test_server_mismatched_key_{verify_client_certificate}"
     ));
-    let (ca_path, _cert_path, key_path) = create_test_certificates(&output_dir);
+    let (ca_path, _certificate_path, key_path) = create_test_certificates(&output_dir);
 
     let mut config = mock_server_config();
     config.certfile = ca_path.clone();
     config.keyfile = key_path;
-    config.require_client_auth = require_client_auth;
-    config.ca_certs = Some(ca_path);
+    config.verify_client_certificate = verify_client_certificate;
+    config.cafile = Some(ca_path);
 
     let result = build_server_config(&config);
 
@@ -354,15 +363,20 @@ fn test_build_server_config_fails_with_mismatched_key(#[case] require_client_aut
 }
 
 #[rstest]
-fn test_build_server_config_with_client_auth_succeeds() {
-    let output_dir = env::temp_dir().join("pywebtransport_test_server_client_auth");
-    let (ca_path, cert_path, key_path) = create_test_certificates(&output_dir);
+#[case(false)]
+#[case(true)]
+fn test_build_server_config_with_client_auth_succeeds(#[case] require_client_certificate: bool) {
+    let output_dir = env::temp_dir().join(format!(
+        "pywebtransport_test_server_client_auth_{require_client_certificate}"
+    ));
+    let (ca_path, certificate_path, key_path) = create_test_certificates(&output_dir);
 
     let mut config = mock_server_config();
-    config.certfile = cert_path;
+    config.certfile = certificate_path;
     config.keyfile = key_path;
-    config.require_client_auth = true;
-    config.ca_certs = Some(ca_path);
+    config.require_client_certificate = require_client_certificate;
+    config.verify_client_certificate = true;
+    config.cafile = Some(ca_path);
 
     let result = build_server_config(&config);
 
@@ -375,13 +389,13 @@ fn test_build_server_config_with_client_auth_succeeds() {
 #[rstest]
 fn test_build_server_config_with_client_auth_without_ca_fails() {
     let output_dir = env::temp_dir().join("pywebtransport_test_server_client_auth_without_ca");
-    let (_ca_path, cert_path, key_path) = create_test_certificates(&output_dir);
+    let (_ca_path, certificate_path, key_path) = create_test_certificates(&output_dir);
 
     let mut config = mock_server_config();
-    config.certfile = cert_path;
+    config.certfile = certificate_path;
     config.keyfile = key_path;
-    config.require_client_auth = true;
-    config.ca_certs = None;
+    config.verify_client_certificate = true;
+    config.cafile = None;
 
     let result = build_server_config(&config);
 
@@ -393,14 +407,14 @@ fn test_build_server_config_with_client_auth_without_ca_fails() {
 }
 
 #[rstest]
-fn test_build_server_config_with_valid_certs_succeeds() {
+fn test_build_server_config_with_valid_certificates_succeeds() {
     let output_dir = env::temp_dir().join("pywebtransport_test_server_valid");
-    let (_ca_path, cert_path, key_path) = create_test_certificates(&output_dir);
+    let (_ca_path, certificate_path, key_path) = create_test_certificates(&output_dir);
 
     let mut config = mock_server_config();
-    config.certfile = cert_path;
+    config.certfile = certificate_path;
     config.keyfile = key_path;
-    config.require_client_auth = false;
+    config.verify_client_certificate = false;
 
     let result = build_server_config(&config);
 

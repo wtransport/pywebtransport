@@ -8,23 +8,34 @@ from typing import Any, cast
 import pytest
 from pytest_mock import MockerFixture
 
-from pywebtransport import ClientConfig, ConnectionError, WebTransportConnection
+from pywebtransport import (
+    ClientConfig,
+    ConnectionClosed,
+    ConnectionError,
+    ConnectionEstablished,
+    SessionDraining,
+    StreamClosed,
+    WebTransportConnection,
+)
 from pywebtransport._controller.abi import (
     COMMAND_FAILED,
-    COMPLETE_USER_REQUEST,
+    COMPLETE_USER_COMMAND,
+    CONNECTION_CLOSED,
     CONNECTION_EFFECTS,
+    CONNECTION_ESTABLISHED,
     CONNECTION_SPAWNED,
     EMIT_CONNECTION_EVENT,
     EMIT_SESSION_EVENT,
     EMIT_STREAM_EVENT,
-    FAIL_USER_REQUEST,
+    FAIL_USER_COMMAND,
     REACTOR_SHUTDOWN,
+    SESSION_DRAINING,
+    STREAM_CLOSED,
 )
 from pywebtransport._controller.controller import EndpointController
-from pywebtransport._controller.events import EmitConnectionEvent, ProtocolEvent
-from pywebtransport._controller.pending import PendingRequestManager
+from pywebtransport._controller.events import EmitConnectionEvent, UserDrainConnection
+from pywebtransport._controller.pending import PendingCommandManager
 from pywebtransport._pywebtransport import Endpoint, Waker
-from pywebtransport.types import EventType, StreamDirection
 
 
 class TestEndpointController:
@@ -83,6 +94,7 @@ class TestEndpointController:
         close_task = asyncio.create_task(coro=controller.close())
         await asyncio.sleep(delay=0.01)
 
+        assert controller.is_running is False
         close_task.cancel()
         await asyncio.sleep(delay=0.01)
         resume_event.set()
@@ -134,6 +146,7 @@ class TestEndpointController:
         await controller.close()
 
         mock_endpoint.close.assert_called_once()
+        assert controller._endpoint is None
         mock_connection._handle_closed.assert_called_once_with()
         assert controller._is_closed is True
         assert not controller._connections
@@ -153,52 +166,113 @@ class TestEndpointController:
         assert controller._is_closed is True
         mock_endpoint.close.assert_called_once()
 
-    async def test_connect_failure(self, controller: EndpointController, mock_endpoint: Any) -> None:
-        mock_endpoint.connect.side_effect = ValueError("mock connection error")
-
-        with pytest.raises(expected_exception=ConnectionError, match="wt_connection open failed"):
-            await controller.connect(remote_address=("127.0.0.1", 443), server_name="localhost")
-
-        assert not controller._pending_manager._requests
-
-    async def test_connect_failure_connection_error(self, controller: EndpointController, mock_endpoint: Any) -> None:
-        exception = ConnectionError(message="native connection error")
-        mock_endpoint.connect.side_effect = exception
-
-        with pytest.raises(expected_exception=ConnectionError) as exception_info:
-            await controller.connect(remote_address=("127.0.0.1", 443), server_name="localhost")
-
-        assert exception_info.value is exception
-        assert not controller._pending_manager._requests
-
-    async def test_connect_resolve_failure(self, controller: EndpointController, mock_endpoint: Any) -> None:
-        def mock_connect(*args: Any, **kwargs: Any) -> None:
-            controller._pending_manager.complete_request(request_id=kwargs["request_id"], result=42)
-
-        mock_endpoint.connect.side_effect = mock_connect
-
-        with pytest.raises(
-            expected_exception=ConnectionError, match="wt_connection resolve failed connection_handle=42"
-        ):
-            await controller.connect(remote_address=("127.0.0.1", 443), server_name="localhost")
-
-        assert not controller._pending_manager._requests
-
-    async def test_connect_success(
+    async def test_create_connection_cancelled_after_completion_closes_connection(
         self, controller: EndpointController, mock_endpoint: Any, mock_connection: Any
     ) -> None:
         mock_connection.handle = 42
         controller._connections[mock_connection.handle] = mock_connection
+        task = asyncio.create_task(
+            coro=controller.create_connection(
+                authority="localhost", remote_addresses=[("127.0.0.1", 443)], server_name="localhost"
+            )
+        )
+        await asyncio.sleep(delay=0)
+        command_id = mock_endpoint.create_connection.call_args.kwargs["command_id"]
+        controller._pending_manager.complete_command(command_id=command_id, result=42)
 
-        def mock_connect(*args: Any, **kwargs: Any) -> None:
-            controller._pending_manager.complete_request(request_id=kwargs["request_id"], result=42)
+        task.cancel()
 
-        mock_endpoint.connect.side_effect = mock_connect
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
 
-        result = await controller.connect(remote_address=("127.0.0.1", 443), server_name="localhost")
+        await asyncio.gather(*controller._background_tasks)
+        mock_endpoint.cancel_create_connection_command.assert_not_called()
+        mock_connection.close.assert_awaited_once()
+
+    async def test_create_connection_cancelled_canceller_failure(
+        self, controller: EndpointController, mock_endpoint: Any, mocker: MockerFixture
+    ) -> None:
+        mock_warning = mocker.patch(target="pywebtransport._controller.controller._logger.warning")
+        mock_endpoint.cancel_create_connection_command.side_effect = RuntimeError("channel closed")
+        task = asyncio.create_task(
+            coro=controller.create_connection(
+                authority="localhost", remote_addresses=[("127.0.0.1", 443)], server_name="localhost"
+            )
+        )
+        await asyncio.sleep(delay=0)
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert not controller._pending_manager._commands
+        mock_warning.assert_called_once()
+
+    async def test_create_connection_cancelled_cancels_command(
+        self, controller: EndpointController, mock_endpoint: Any
+    ) -> None:
+        task = asyncio.create_task(
+            coro=controller.create_connection(
+                authority="localhost", remote_addresses=[("127.0.0.1", 443)], server_name="localhost"
+            )
+        )
+        await asyncio.sleep(delay=0)
+        command_id = mock_endpoint.create_connection.call_args.kwargs["command_id"]
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        mock_endpoint.cancel_create_connection_command.assert_called_once_with(command_id=command_id)
+
+    async def test_create_connection_failure(self, controller: EndpointController, mock_endpoint: Any) -> None:
+        mock_endpoint.create_connection.side_effect = ValueError("mock connection error")
+
+        with pytest.raises(expected_exception=ConnectionError, match="wt_connection open failed"):
+            await controller.create_connection(
+                authority="localhost", remote_addresses=[("127.0.0.1", 443)], server_name="localhost"
+            )
+
+        assert not controller._pending_manager._commands
+
+    async def test_create_connection_failure_connection_error(
+        self, controller: EndpointController, mock_endpoint: Any
+    ) -> None:
+        exception = ConnectionError(message="native connection error")
+        mock_endpoint.create_connection.side_effect = exception
+
+        with pytest.raises(expected_exception=ConnectionError) as exception_info:
+            await controller.create_connection(
+                authority="localhost", remote_addresses=[("127.0.0.1", 443)], server_name="localhost"
+            )
+
+        assert exception_info.value is exception
+        assert not controller._pending_manager._commands
+
+    async def test_create_connection_success(
+        self, controller: EndpointController, mock_endpoint: Any, mock_connection: Any, mocker: MockerFixture
+    ) -> None:
+        mock_connection.handle = 42
+        controller._connections[mock_connection.handle] = mock_connection
+
+        def mock_create_connection(*args: Any, **kwargs: Any) -> None:
+            controller._pending_manager.complete_command(command_id=kwargs["command_id"], result=42)
+
+        mock_endpoint.create_connection.side_effect = mock_create_connection
+
+        result = await controller.create_connection(
+            authority="localhost:4433", remote_addresses=[("127.0.0.1", 4433)], server_name="localhost"
+        )
 
         assert result is mock_connection
-        mock_endpoint.connect.assert_called_once()
+        mock_endpoint.create_connection.assert_called_once_with(
+            command_id=mocker.ANY,
+            authority="localhost:4433",
+            remote_addresses=[("127.0.0.1", 4433)],
+            server_name="localhost",
+        )
 
     async def test_create_task(self, controller: EndpointController) -> None:
         resume_event = asyncio.Event()
@@ -216,6 +290,120 @@ class TestEndpointController:
 
         assert not controller._background_tasks
 
+    async def test_execute_command_cancelled_after_completion_releases_result(
+        self, controller: EndpointController
+    ) -> None:
+        command_ids: list[int] = []
+        cancelled_command_ids: list[int] = []
+        released_results: list[object] = []
+        task = asyncio.create_task(
+            coro=controller.execute_command(
+                dispatcher=command_ids.append, canceller=cancelled_command_ids.append, releaser=released_results.append
+            )
+        )
+        await asyncio.sleep(delay=0)
+        controller._pending_manager.complete_command(command_id=command_ids[0], result="result")
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert cancelled_command_ids == []
+        assert released_results == ["result"]
+
+    async def test_execute_command_cancelled_after_completion_without_releaser(
+        self, controller: EndpointController
+    ) -> None:
+        command_ids: list[int] = []
+        cancelled_command_ids: list[int] = []
+        task = asyncio.create_task(
+            coro=controller.execute_command(dispatcher=command_ids.append, canceller=cancelled_command_ids.append)
+        )
+        await asyncio.sleep(delay=0)
+        controller._pending_manager.complete_command(command_id=command_ids[0], result="result")
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert cancelled_command_ids == []
+        assert not controller._pending_manager._commands
+
+    async def test_execute_command_cancelled_after_failure(self, controller: EndpointController) -> None:
+        command_ids: list[int] = []
+        cancelled_command_ids: list[int] = []
+        released_results: list[object] = []
+        task = asyncio.create_task(
+            coro=controller.execute_command(
+                dispatcher=command_ids.append, canceller=cancelled_command_ids.append, releaser=released_results.append
+            )
+        )
+        await asyncio.sleep(delay=0)
+        controller._pending_manager.fail_command(command_id=command_ids[0], exception=ValueError("fail"))
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert cancelled_command_ids == []
+        assert released_results == []
+
+    async def test_execute_command_cancelled_canceller_failure(
+        self, controller: EndpointController, mocker: MockerFixture
+    ) -> None:
+        mock_warning = mocker.patch(target="pywebtransport._controller.controller._logger.warning")
+        command_ids: list[int] = []
+
+        def canceller(command_id: int) -> None:
+            raise ConnectionError(message="rt_event send failed")
+
+        task = asyncio.create_task(coro=controller.execute_command(dispatcher=command_ids.append, canceller=canceller))
+        await asyncio.sleep(delay=0)
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert not controller._pending_manager._commands
+        mock_warning.assert_called_once()
+
+    async def test_execute_command_cancelled_cancels_command(self, controller: EndpointController) -> None:
+        command_ids: list[int] = []
+        cancelled_command_ids: list[int] = []
+        released_results: list[object] = []
+        task = asyncio.create_task(
+            coro=controller.execute_command(
+                dispatcher=command_ids.append, canceller=cancelled_command_ids.append, releaser=released_results.append
+            )
+        )
+        await asyncio.sleep(delay=0)
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert cancelled_command_ids == command_ids
+        assert command_ids[0] in controller._pending_manager._commands
+        assert released_results == []
+
+    async def test_execute_command_cancelled_evicts_command(self, controller: EndpointController) -> None:
+        command_ids: list[int] = []
+        task = asyncio.create_task(coro=controller.execute_command(dispatcher=command_ids.append))
+        await asyncio.sleep(delay=0)
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert len(command_ids) == 1
+        assert not controller._pending_manager._commands
+
     def test_get_local_addresses(self, controller: EndpointController, mock_endpoint: Any) -> None:
         mock_endpoint.get_local_addresses.return_value = [("127.0.0.1", 443)]
 
@@ -223,6 +411,13 @@ class TestEndpointController:
 
         assert result == [("127.0.0.1", 443)]
         mock_endpoint.get_local_addresses.assert_called_once()
+
+    def test_get_local_addresses_not_started(self, mock_config: Any, mock_connection_factory: Any) -> None:
+        controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
+
+        result = controller.get_local_addresses()
+
+        assert result == []
 
     def test_get_remote_address_none(self, controller: EndpointController) -> None:
         result = controller.get_remote_address(handle=999)
@@ -233,15 +428,23 @@ class TestEndpointController:
         controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
 
         assert controller._is_closed is False
-        assert isinstance(controller._pending_manager, PendingRequestManager)
+        assert isinstance(controller._pending_manager, PendingCommandManager)
         assert controller._endpoint is None
         assert controller._read_socket is None
         assert controller._write_socket is None
         assert controller._waker_task is None
 
-    async def test_process_effects_complete_user_request(self, controller: EndpointController) -> None:
-        request_id, future = controller._pending_manager.create_request()
-        effects = [(COMPLETE_USER_REQUEST, (request_id, "success_result"))]
+    def test_is_running(self, controller: EndpointController) -> None:
+        assert controller.is_running is True
+
+    def test_is_running_not_started(self, mock_config: Any, mock_connection_factory: Any) -> None:
+        controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
+
+        assert controller.is_running is False
+
+    async def test_process_effects_complete_user_command(self, controller: EndpointController) -> None:
+        command_id, future = controller._pending_manager.create_command()
+        effects = [(COMPLETE_USER_COMMAND, (command_id, "success_result"))]
 
         controller._process_effects(handle=1, effects=effects)
 
@@ -253,220 +456,55 @@ class TestEndpointController:
     ) -> None:
         controller._connections[mock_connection.handle] = mock_connection
         controller._remote_addresses[1] = ("127.0.0.1", 443)
-        effects = [(EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_CLOSED, None, None))]
+        effects = [(EMIT_CONNECTION_EVENT, (1, (CONNECTION_CLOSED, (100, "timeout"))))]
 
         controller._process_effects(handle=1, effects=effects)
 
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.CONNECTION_CLOSED, data={"connection_handle": 1}
+        mock_connection._emit_connection_event.assert_called_once_with(
+            event=ConnectionClosed(connection_handle=1, error_code=100, reason="timeout")
         )
         assert 1 not in controller._connections
         assert controller.get_remote_address(handle=1) is None
 
-    def test_process_effects_emit_connection_event_full(
+    def test_process_effects_emit_connection_event_established(
         self, controller: EndpointController, mock_connection: Any
     ) -> None:
         controller._connections[mock_connection.handle] = mock_connection
-        effects = [(EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_CLOSED, 100, "timeout"))]
+        effects = [(EMIT_CONNECTION_EVENT, (1, (CONNECTION_ESTABLISHED, ())))]
 
         controller._process_effects(handle=1, effects=effects)
 
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.CONNECTION_CLOSED,
-            data={"connection_handle": 1, "error_code": 100, "reason": "timeout"},
-        )
+        mock_connection._emit_connection_event.assert_called_once_with(event=ConnectionEstablished(connection_handle=1))
+        assert controller._connections[1] is mock_connection
 
-    def test_process_effects_emit_connection_event_minimal(
-        self, controller: EndpointController, mock_connection: Any
-    ) -> None:
+    def test_process_effects_emit_session_event(self, controller: EndpointController, mock_connection: Any) -> None:
         controller._connections[mock_connection.handle] = mock_connection
-        effects = [(EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_ESTABLISHED, None, None))]
+        effects = [(EMIT_SESSION_EVENT, ((SESSION_DRAINING, ()), 10))]
 
         controller._process_effects(handle=1, effects=effects)
 
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.CONNECTION_ESTABLISHED, data={"connection_handle": 1}
-        )
+        mock_connection._emit_session_event.assert_called_once_with(event=SessionDraining(session_id=10))
 
-    def test_process_effects_emit_connection_event_unregistered_connection(
-        self, controller: EndpointController, mock_connection: Any
-    ) -> None:
-        mock_connection.handle = 2
+    def test_process_effects_emit_stream_event(self, controller: EndpointController, mock_connection: Any) -> None:
         controller._connections[mock_connection.handle] = mock_connection
-        effects = [(EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_ESTABLISHED, None, None))]
+        effects = [(EMIT_STREAM_EVENT, ((STREAM_CLOSED, ()), 20))]
 
         controller._process_effects(handle=1, effects=effects)
 
-        mock_connection._handle_event.assert_not_called()
-
-    def test_process_effects_emit_session_event_full(
-        self, controller: EndpointController, mock_connection: Any
-    ) -> None:
-        controller._connections[mock_connection.handle] = mock_connection
-        effects = [
-            (
-                EMIT_SESSION_EVENT,
-                (
-                    10,
-                    EventType.SESSION_READY,
-                    "/path",
-                    {"key": "value"},
-                    ["h3"],
-                    "h3",
-                    b"data",
-                    True,
-                    100,
-                    5,
-                    0.5,
-                    [(b":status", b"403")],
-                    403,
-                    0,
-                    "done",
-                ),
-            )
-        ]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.SESSION_READY,
-            data={
-                "session_id": 10,
-                "path": "/path",
-                "headers": {"key": "value"},
-                "wt_available_protocols": ["h3"],
-                "wt_protocol": "h3",
-                "data": b"data",
-                "is_unidirectional": True,
-                "max_data": 100,
-                "max_streams": 5,
-                "ready_at": 0.5,
-                "response_headers": [(b":status", b"403")],
-                "status_code": 403,
-                "error_code": 0,
-                "reason": "done",
-            },
-        )
-
-    def test_process_effects_emit_session_event_minimal(
-        self, controller: EndpointController, mock_connection: Any
-    ) -> None:
-        controller._connections[mock_connection.handle] = mock_connection
-        effects = [
-            (
-                EMIT_SESSION_EVENT,
-                (
-                    10,
-                    EventType.SESSION_DRAINING,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-            )
-        ]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.SESSION_DRAINING, data={"session_id": 10}
-        )
-
-    def test_process_effects_emit_session_event_unregistered_connection(
-        self, controller: EndpointController, mock_connection: Any
-    ) -> None:
-        mock_connection.handle = 2
-        controller._connections[mock_connection.handle] = mock_connection
-        effects = [
-            (
-                EMIT_SESSION_EVENT,
-                (
-                    10,
-                    EventType.SESSION_DRAINING,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-            )
-        ]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        mock_connection._handle_event.assert_not_called()
-
-    def test_process_effects_emit_stream_event_full(self, controller: EndpointController, mock_connection: Any) -> None:
-        controller._connections[mock_connection.handle] = mock_connection
-        effects = [
-            (EMIT_STREAM_EVENT, (20, EventType.STREAM_RESET_RECEIVED, 10, StreamDirection.BIDIRECTIONAL, True, 1))
-        ]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.STREAM_RESET_RECEIVED,
-            data={
-                "stream_id": 20,
-                "session_id": 10,
-                "direction": StreamDirection.BIDIRECTIONAL,
-                "is_peer_initiated": True,
-                "error_code": 1,
-            },
-        )
-
-    def test_process_effects_emit_stream_event_minimal(
-        self, controller: EndpointController, mock_connection: Any
-    ) -> None:
-        controller._connections[mock_connection.handle] = mock_connection
-        effects = [(EMIT_STREAM_EVENT, (20, EventType.STREAM_CLOSED, None, None, None, None))]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.STREAM_CLOSED, data={"stream_id": 20}
-        )
-
-    def test_process_effects_emit_stream_event_unregistered_connection(
-        self, controller: EndpointController, mock_connection: Any
-    ) -> None:
-        mock_connection.handle = 2
-        controller._connections[mock_connection.handle] = mock_connection
-        effects = [(EMIT_STREAM_EVENT, (20, EventType.STREAM_CLOSED, None, None, None, None))]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        mock_connection._handle_event.assert_not_called()
+        mock_connection._emit_stream_event.assert_called_once_with(event=StreamClosed(stream_id=20))
 
     def test_process_effects_exception(self, controller: EndpointController, mocker: MockerFixture) -> None:
         mock_warning = mocker.patch(target="pywebtransport._controller.controller._logger.warning")
-        effects = [(COMPLETE_USER_REQUEST, "not_a_tuple"), (FAIL_USER_REQUEST, "not_a_tuple")]
+        effects = [(COMPLETE_USER_COMMAND, "not_a_tuple"), (FAIL_USER_COMMAND, "not_a_tuple")]
 
         controller._process_effects(handle=1, effects=effects)
 
         assert mock_warning.call_count == 2
 
-    async def test_process_effects_fail_user_request(self, controller: EndpointController) -> None:
-        request_id, future = controller._pending_manager.create_request()
+    async def test_process_effects_fail_user_command(self, controller: EndpointController) -> None:
+        command_id, future = controller._pending_manager.create_command()
         exception = ValueError("fail")
-        effects = [(FAIL_USER_REQUEST, (request_id, exception))]
+        effects = [(FAIL_USER_COMMAND, (command_id, exception))]
 
         controller._process_effects(handle=1, effects=effects)
 
@@ -477,47 +515,39 @@ class TestEndpointController:
         self, controller: EndpointController, mock_connection: Any
     ) -> None:
         controller._connections[mock_connection.handle] = mock_connection
+        controller._remote_addresses[1] = ("127.0.0.1", 443)
         effects = [
-            (EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_ESTABLISHED, None, None)),
-            (EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_CLOSED, None, None)),
+            (EMIT_CONNECTION_EVENT, (1, (CONNECTION_ESTABLISHED, ()))),
+            (EMIT_CONNECTION_EVENT, (1, (CONNECTION_CLOSED, (100, "timeout")))),
         ]
 
         controller._process_effects(handle=1, effects=effects)
 
-        assert mock_connection._handle_event.call_count == 2
-
-    def test_process_effects_unknown_opcode(self, controller: EndpointController, mocker: MockerFixture) -> None:
-        mock_warning = mocker.patch(target="pywebtransport._controller.controller._logger.warning")
-        effects = [(999, None)]
-
-        controller._process_effects(handle=1, effects=effects)
-
-        mock_warning.assert_called_once()
+        assert mock_connection._emit_connection_event.call_count == 2
 
     def test_process_effects_unmatched_effect_continues_batch(
         self, controller: EndpointController, mocker: MockerFixture, mock_connection: Any
     ) -> None:
         controller._connections[mock_connection.handle] = mock_connection
+        controller._remote_addresses[1] = ("127.0.0.1", 443)
         mocker.patch(
             target="pywebtransport._controller.controller.conversion.convert_effect",
             side_effect=[
                 object(),
-                EmitConnectionEvent(
-                    connection_handle=1, event_type=EventType.CONNECTION_CLOSED, error_code=None, reason=None
-                ),
+                EmitConnectionEvent(event=ConnectionClosed(connection_handle=1, error_code=100, reason="timeout")),
             ],
         )
-        effects = [(999, None), (EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_CLOSED, None, None))]
+        effects = [(999, None), (EMIT_CONNECTION_EVENT, (1, (CONNECTION_CLOSED, (100, "timeout"))))]
 
         controller._process_effects(handle=1, effects=effects)
 
-        mock_connection._handle_event.assert_called_once()
+        mock_connection._emit_connection_event.assert_called_once()
 
     async def test_process_runtime_event_command_failed(self, controller: EndpointController) -> None:
-        request_id, future = controller._pending_manager.create_request()
+        command_id, future = controller._pending_manager.create_command()
         exception = ConnectionError(message="handshake failed", error_code=100)
 
-        controller._process_runtime_event(event_tuple=(COMMAND_FAILED, (request_id, exception)))
+        controller._process_runtime_event(event_tuple=(COMMAND_FAILED, (command_id, exception)))
 
         assert future.done()
         assert future.exception() is exception
@@ -526,22 +556,20 @@ class TestEndpointController:
         self, controller: EndpointController, mock_connection: Any
     ) -> None:
         controller._connections[mock_connection.handle] = mock_connection
-        payload = (1, [(EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_ESTABLISHED, None, None))])
+        payload = ([(EMIT_CONNECTION_EVENT, (1, (CONNECTION_ESTABLISHED, ())))], 1)
 
         controller._process_runtime_event(event_tuple=(CONNECTION_EFFECTS, payload))
 
-        mock_connection._handle_event.assert_called_once_with(
-            event_type=EventType.CONNECTION_ESTABLISHED, data={"connection_handle": 1}
-        )
+        mock_connection._emit_connection_event.assert_called_once_with(event=ConnectionEstablished(connection_handle=1))
 
     def test_process_runtime_event_connection_spawned(
         self, controller: EndpointController, mock_connection: Any, mock_connection_factory: Any
     ) -> None:
         mock_connection_factory.return_value = mock_connection
         payload: tuple[Any, ...] = (
+            [(EMIT_CONNECTION_EVENT, (1, (CONNECTION_ESTABLISHED, ())))],
             1,
             ("127.0.0.1", 443),
-            [(EMIT_CONNECTION_EVENT, (1, EventType.CONNECTION_ESTABLISHED, None, None))],
         )
 
         controller._process_runtime_event(event_tuple=(CONNECTION_SPAWNED, payload))
@@ -549,8 +577,8 @@ class TestEndpointController:
         assert controller.get_remote_address(handle=1) == ("127.0.0.1", 443)
         mock_connection_factory.assert_called_once_with(controller, 1)
         assert controller._connections[1] is mock_connection
-        cast(Any, mock_connection)._handle_event.assert_called_once_with(
-            event_type=EventType.CONNECTION_ESTABLISHED, data={"connection_handle": 1}
+        cast(Any, mock_connection)._emit_connection_event.assert_called_once_with(
+            event=ConnectionEstablished(connection_handle=1)
         )
 
     def test_process_runtime_event_reactor_shutdown(
@@ -600,7 +628,7 @@ class TestEndpointController:
     ) -> None:
         loop = asyncio.get_running_loop()
         mocker.patch.object(
-            target=loop, attribute="sock_recv", side_effect=asyncio.CancelledError(), new_callable=mocker.AsyncMock
+            target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=asyncio.CancelledError()
         )
         controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
         mock_read_socket = mocker.create_autospec(spec=socket.socket, instance=True)
@@ -614,7 +642,7 @@ class TestEndpointController:
         self, mock_endpoint: Any, mock_waker: Any, mocker: MockerFixture, mock_config: Any, mock_connection_factory: Any
     ) -> None:
         loop = asyncio.get_running_loop()
-        mocker.patch.object(target=loop, attribute="sock_recv", side_effect=[b"x", b""], new_callable=mocker.AsyncMock)
+        mocker.patch.object(target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=[b"x", b""])
         mock_read_socket = mocker.create_autospec(spec=socket.socket, instance=True)
         mock_read_socket.recv.side_effect = [b"y", b""]
         controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
@@ -635,7 +663,7 @@ class TestEndpointController:
 
         loop = asyncio.get_running_loop()
         mocker.patch.object(
-            target=loop, attribute="sock_recv", side_effect=mock_sock_recv, new_callable=mocker.AsyncMock
+            target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=mock_sock_recv
         )
         mock_read_socket = mocker.create_autospec(spec=socket.socket, instance=True)
         mock_read_socket.recv.side_effect = BlockingIOError()
@@ -651,7 +679,7 @@ class TestEndpointController:
     ) -> None:
         loop = asyncio.get_running_loop()
         mocker.patch.object(
-            target=loop, attribute="sock_recv", side_effect=OSError("mock error"), new_callable=mocker.AsyncMock
+            target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=OSError("mock error")
         )
         mock_debug = mocker.patch(target="pywebtransport._controller.controller._logger.debug")
         controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
@@ -672,7 +700,7 @@ class TestEndpointController:
 
         loop = asyncio.get_running_loop()
         mocker.patch.object(
-            target=loop, attribute="sock_recv", side_effect=mock_sock_recv, new_callable=mocker.AsyncMock
+            target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=mock_sock_recv
         )
         mock_read_socket = mocker.create_autospec(spec=socket.socket, instance=True)
         mock_debug = mocker.patch(target="pywebtransport._controller.controller._logger.debug")
@@ -685,7 +713,7 @@ class TestEndpointController:
         self, mock_endpoint: Any, mock_waker: Any, mocker: MockerFixture, mock_config: Any, mock_connection_factory: Any
     ) -> None:
         loop = asyncio.get_running_loop()
-        mocker.patch.object(target=loop, attribute="sock_recv", side_effect=[b"x", b""], new_callable=mocker.AsyncMock)
+        mocker.patch.object(target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=[b"x", b""])
         mock_read_socket = mocker.create_autospec(spec=socket.socket, instance=True)
         mock_read_socket.recv.side_effect = BlockingIOError()
         mock_endpoint.poll_runtime_events.side_effect = RuntimeError("poll error")
@@ -699,12 +727,12 @@ class TestEndpointController:
         self, mock_endpoint: Any, mock_waker: Any, mocker: MockerFixture, mock_config: Any, mock_connection_factory: Any
     ) -> None:
         loop = asyncio.get_running_loop()
-        mocker.patch.object(target=loop, attribute="sock_recv", side_effect=[b"x", b""], new_callable=mocker.AsyncMock)
+        mocker.patch.object(target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=[b"x", b""])
         mock_read_socket = mocker.create_autospec(spec=socket.socket, instance=True)
         mock_read_socket.recv.side_effect = BlockingIOError()
         mock_endpoint.poll_runtime_events.return_value = [
-            (CONNECTION_SPAWNED, (1, ("127.0.0.1", 443), [])),
-            (CONNECTION_SPAWNED, (2, ("127.0.0.1", 444), [])),
+            (CONNECTION_SPAWNED, ([], 1, ("127.0.0.1", 443))),
+            (CONNECTION_SPAWNED, ([], 2, ("127.0.0.1", 444))),
         ]
         controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
 
@@ -717,10 +745,10 @@ class TestEndpointController:
         self, mock_endpoint: Any, mock_waker: Any, mocker: MockerFixture, mock_config: Any, mock_connection_factory: Any
     ) -> None:
         loop = asyncio.get_running_loop()
-        mocker.patch.object(target=loop, attribute="sock_recv", side_effect=[b"x", b""], new_callable=mocker.AsyncMock)
+        mocker.patch.object(target=loop, attribute="sock_recv", new_callable=mocker.AsyncMock, side_effect=[b"x", b""])
         mock_read_socket = mocker.create_autospec(spec=socket.socket, instance=True)
         mock_read_socket.recv.side_effect = BlockingIOError()
-        mock_endpoint.poll_runtime_events.return_value = [(CONNECTION_SPAWNED, (1, ("127.0.0.1", 443), []))]
+        mock_endpoint.poll_runtime_events.return_value = [(CONNECTION_SPAWNED, ([], 1, ("127.0.0.1", 443)))]
         controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
 
         await controller._run_waker_loop(endpoint=mock_endpoint, waker=mock_waker, read_socket=mock_read_socket)
@@ -729,16 +757,16 @@ class TestEndpointController:
         mock_endpoint.poll_runtime_events.assert_called_once()
 
     def test_send_protocol_event_exception(self, controller: EndpointController, mocker: MockerFixture) -> None:
-        event = mocker.create_autospec(spec=ProtocolEvent, instance=True)
+        event = UserDrainConnection(command_id=7)
         mock_convert = mocker.patch(
             target="pywebtransport._controller.controller.conversion.convert_protocol_event",
             side_effect=ValueError("mock convert error"),
         )
 
         with pytest.raises(
-            expected_exception=ConnectionError, match="rt_event send failed actual=NonCallableMagicMock"
+            expected_exception=ConnectionError, match="rt_event send failed actual=UserDrainConnection"
         ) as exception_info:
-            controller.send_protocol_event(handle=1, request_id=7, event=event)
+            controller.send_protocol_event(handle=1, command_id=7, event=event)
 
         assert exception_info.value.connection_handle == 1
         mock_convert.assert_called_once_with(event=event)
@@ -746,21 +774,14 @@ class TestEndpointController:
     def test_send_protocol_event_success(
         self, controller: EndpointController, mock_endpoint: Any, mocker: MockerFixture
     ) -> None:
-        event = mocker.create_autospec(spec=ProtocolEvent, instance=True)
+        event = UserDrainConnection(command_id=7)
         mocker.patch(
             target="pywebtransport._controller.controller.conversion.convert_protocol_event", return_value=(99, ())
         )
 
-        controller.send_protocol_event(handle=1, request_id=7, event=event)
+        controller.send_protocol_event(handle=1, command_id=7, event=event)
 
-        mock_endpoint.handle_protocol_event.assert_called_once_with(handle=1, request_id=7, event=(99, ()))
-
-    async def test_start_already_closed(self, mock_config: Any, mock_connection_factory: Any) -> None:
-        controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
-        controller._is_closed = True
-
-        with pytest.raises(expected_exception=RuntimeError, match="rt validate failed"):
-            await controller.start()
+        mock_endpoint.handle_protocol_event.assert_called_once_with(handle=1, command_id=7, event=(99, ()))
 
     async def test_start_cancelled_while_acquiring(
         self, mocker: MockerFixture, mock_endpoint: Any, mock_waker: Any, mock_config: Any, mock_connection_factory: Any
@@ -792,6 +813,36 @@ class TestEndpointController:
         controller._waker_task.cancel()
         controller._read_socket.close()
         controller._write_socket.close()
+
+    async def test_start_closed_while_acquiring(
+        self, mocker: MockerFixture, mock_endpoint: Any, mock_waker: Any, mock_config: Any, mock_connection_factory: Any
+    ) -> None:
+        mocker.patch(target="pywebtransport._controller.controller.Waker", return_value=mock_waker)
+        resume_event = asyncio.Event()
+
+        async def mock_run_in_executor(executor: Any, func: Any) -> Any:
+            await resume_event.wait()
+            return mock_endpoint
+
+        loop = asyncio.get_running_loop()
+        mocker.patch.object(target=loop, attribute="run_in_executor", new=mock_run_in_executor)
+        controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
+        start_task = asyncio.create_task(coro=controller.start())
+        await asyncio.sleep(delay=0.01)
+
+        close_task = asyncio.create_task(coro=controller.close())
+        await asyncio.sleep(delay=0.01)
+        resume_event.set()
+
+        with pytest.raises(expected_exception=RuntimeError, match="rt validate failed"):
+            await start_task
+
+        await close_task
+        mock_endpoint.close.assert_called_once()
+        assert controller._endpoint is None
+        assert controller._read_socket is None
+        assert controller._write_socket is None
+        assert controller._waker_task is None
 
     async def test_start_idempotent(self, controller: EndpointController, mock_endpoint: Any) -> None:
         await controller.start()

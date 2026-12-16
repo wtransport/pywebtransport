@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use quinn_proto::ConnectionHandle as QuicConnectionHandle;
 
 use super::*;
-use crate::common::types::{ErrorCode, RequestId};
+use crate::common::types::{CommandId, ErrorCode};
 use crate::protocol::events::ProtocolEvent;
 use crate::transport::endpoint::TransportEvent;
 
@@ -40,18 +40,23 @@ fn test_runtime_channels_creation_and_messaging() {
 #[test]
 fn test_runtime_command_variants_debug() {
     let remote_address = create_dummy_socket_address();
+    let command_cancel = RuntimeCommand::CancelCreateConnectionCommand {
+        command_id: CommandId::from(1u64),
+    };
     let command_create = RuntimeCommand::CreateConnection {
-        request_id: RequestId::from(1u64),
-        remote_address,
+        authority: "localhost".into(),
+        command_id: CommandId::from(1u64),
+        remote_addresses: vec![remote_address],
         server_name: "localhost".into(),
     };
     let command_protocol = RuntimeCommand::ProtocolEvent {
-        request_id: RequestId::from(2u64),
-        handle: QuicConnectionHandle(0),
+        command_id: CommandId::from(2u64),
         event: ProtocolEvent::InternalPruneEarlyEvents,
+        handle: QuicConnectionHandle(0),
     };
     let command_shutdown = RuntimeCommand::ShutdownReactor;
 
+    assert!(!format!("{command_cancel:?}").is_empty());
     assert!(!format!("{command_create:?}").is_empty());
     assert!(!format!("{command_protocol:?}").is_empty());
     assert!(!format!("{command_shutdown:?}").is_empty());
@@ -61,18 +66,18 @@ fn test_runtime_command_variants_debug() {
 fn test_runtime_event_variants_debug() {
     let remote_address = create_dummy_socket_address();
     let event_failed = RuntimeEvent::TransportEvent(TransportEvent::CommandFailed {
-        request_id: RequestId::from(2u64),
+        command_id: CommandId::from(2u64),
         error_code: Some(ErrorCode::from(0u64)),
         reason: "error".into(),
     });
     let event_effects = RuntimeEvent::TransportEvent(TransportEvent::ConnectionEffects {
-        handle: QuicConnectionHandle(0),
         effects: vec![],
+        handle: QuicConnectionHandle(0),
     });
     let event_spawned = RuntimeEvent::TransportEvent(TransportEvent::ConnectionSpawned {
+        effects: vec![],
         handle: QuicConnectionHandle(1),
         remote_address,
-        effects: vec![],
     });
     let event_shutdown = RuntimeEvent::ReactorShutdown;
 

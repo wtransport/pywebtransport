@@ -9,7 +9,7 @@ use tracing::debug;
 
 use crate::common::constants::{
     ERR_WT_APPLICATION_ERROR_FIRST, ERR_WT_APPLICATION_ERROR_LAST, QUIC_STREAM_DIRECTION_MASK,
-    QUIC_STREAM_INITIATOR_MASK, QUIC_VARINT_LIMIT, WT_AVAILABLE_PROTOCOLS, WT_PROTOCOL,
+    QUIC_STREAM_INITIATOR_MASK, WT_AVAILABLE_PROTOCOLS, WT_PROTOCOL,
 };
 use crate::common::types::{ErrorCode, Headers, SessionId, StreamId};
 
@@ -119,11 +119,11 @@ pub(super) fn is_unidirectional_stream(stream_id: StreamId) -> bool {
 
 pub(super) fn is_valid_authority(authority: &[u8]) -> bool {
     let host_port = match authority.iter().position(|&byte| byte == b'@') {
+        None => authority,
         Some(index) => match authority.split_at(index) {
             (userinfo, [_, host_port @ ..]) if is_valid_uri_component(userinfo, b":") => host_port,
             _ => return false,
         },
-        None => authority,
     };
 
     parse_host_port(host_port).is_some()
@@ -134,7 +134,7 @@ pub(super) fn is_valid_header(key: &[u8], value: &[u8]) -> bool {
 
     is_valid_token(name)
         && !name.iter().any(u8::is_ascii_uppercase)
-        && !matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t'])
+        && !matches!(value, [.., b'\t' | b' '] | [b'\t' | b' ', ..])
         && value
             .iter()
             .all(|&byte| matches!(byte, b'\t' | b' '..=b'~' | 0x80..=0xFF))
@@ -193,7 +193,7 @@ pub(super) fn is_valid_user_headers(headers: &Headers, is_request: bool) -> bool
                 || (is_request && key == b"host")
                 || matches!(
                     key,
-                    b"content-length" | WT_AVAILABLE_PROTOCOLS | WT_PROTOCOL
+                    WT_AVAILABLE_PROTOCOLS | WT_PROTOCOL | b"content-length"
                 ))
     })
 }
@@ -234,7 +234,7 @@ pub(super) fn parse_wt_protocol_list(header: &[u8]) -> Option<Vec<String>> {
         let whitespace_length = cursor
             .chunk()
             .iter()
-            .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+            .take_while(|&&byte| matches!(byte, b'\t' | b' '))
             .count();
         cursor.advance(whitespace_length);
         if !cursor.has_remaining() {
@@ -247,7 +247,7 @@ pub(super) fn parse_wt_protocol_list(header: &[u8]) -> Option<Vec<String>> {
         let whitespace_length = cursor
             .chunk()
             .iter()
-            .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+            .take_while(|&&byte| matches!(byte, b'\t' | b' '))
             .count();
         cursor.advance(whitespace_length);
         if !cursor.has_remaining() {
@@ -306,19 +306,13 @@ pub(super) fn varint_length(value: u64) -> usize {
     }
 }
 
-pub(super) fn write_varint(buffer: &mut BytesMut, value: u64) -> Option<()> {
-    if value > QUIC_VARINT_LIMIT {
-        return None;
-    }
-
+pub(super) fn write_varint(buffer: &mut BytesMut, value: u64) {
     match varint_length(value) {
         1 => buffer.put_slice(&value.to_be_bytes()[7..]),
         2 => buffer.put_slice(&(value | 0x4000).to_be_bytes()[6..]),
         4 => buffer.put_slice(&(value | 0x8000_0000).to_be_bytes()[4..]),
         _ => buffer.put_slice(&(value | 0xC000_0000_0000_0000).to_be_bytes()),
     }
-
-    Some(())
 }
 
 fn discard_number(cursor: &mut Cursor<&[u8]>) -> Option<bool> {
@@ -372,7 +366,7 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
             .chunk()
             .iter()
             .take_while(
-                |&&byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'*'),
+                |&&byte| matches!(byte, b'*' | b'-' | b'.' | b'0'..=b'9' | b'_' | b'a'..=b'z'),
             )
             .count();
         cursor.advance(key_length);
@@ -383,11 +377,45 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
         cursor.advance(1);
 
         match cursor.chunk().first().copied()? {
-            b'-' | b'0'..=b'9' => {
-                discard_number(cursor)?;
-            }
             b'"' => {
                 parse_string(cursor)?;
+            }
+            b'%' => {
+                cursor.advance(1);
+                if cursor.chunk().first() != Some(&b'"') {
+                    return None;
+                }
+                cursor.advance(1);
+
+                let mut value = Vec::new();
+
+                loop {
+                    if !cursor.has_remaining() {
+                        return None;
+                    }
+                    match cursor.get_u8() {
+                        b'"' => break,
+                        b'%' => {
+                            let mut octet = 0;
+                            for _ in 0..2 {
+                                if !cursor.has_remaining() {
+                                    return None;
+                                }
+                                let digit = match cursor.get_u8() {
+                                    byte @ b'0'..=b'9' => byte - b'0',
+                                    byte @ b'a'..=b'f' => byte - b'a' + 10,
+                                    _ => return None,
+                                };
+                                octet = octet * 16 + digit;
+                            }
+                            value.push(octet);
+                        }
+                        byte @ 0x20..=0x7E => value.push(byte),
+                        _ => return None,
+                    }
+                }
+
+                str::from_utf8(&value).ok()?;
             }
             b'*' | b'A'..=b'Z' | b'a'..=b'z' => {
                 let token_length = cursor
@@ -398,6 +426,9 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
                     })
                     .count();
                 cursor.advance(token_length);
+            }
+            b'-' | b'0'..=b'9' => {
+                discard_number(cursor)?;
             }
             b':' => {
                 cursor.advance(1);
@@ -437,43 +468,6 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
                     return None;
                 }
             }
-            b'%' => {
-                cursor.advance(1);
-                if cursor.chunk().first() != Some(&b'"') {
-                    return None;
-                }
-                cursor.advance(1);
-
-                let mut value = Vec::new();
-
-                loop {
-                    if !cursor.has_remaining() {
-                        return None;
-                    }
-                    match cursor.get_u8() {
-                        b'%' => {
-                            let mut octet = 0;
-                            for _ in 0..2 {
-                                if !cursor.has_remaining() {
-                                    return None;
-                                }
-                                let digit = match cursor.get_u8() {
-                                    byte @ b'0'..=b'9' => byte - b'0',
-                                    byte @ b'a'..=b'f' => byte - b'a' + 10,
-                                    _ => return None,
-                                };
-                                octet = octet * 16 + digit;
-                            }
-                            value.push(octet);
-                        }
-                        b'"' => break,
-                        byte @ 0x20..=0x7E => value.push(byte),
-                        _ => return None,
-                    }
-                }
-
-                str::from_utf8(&value).ok()?;
-            }
             _ => return None,
         }
     }
@@ -483,7 +477,7 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
 
 fn is_valid_host(host: &[u8]) -> bool {
     match host {
-        [b'[', b'v' | b'V', rest @ .., b']'] => {
+        [b'[', b'V' | b'v', rest @ .., b']'] => {
             let version_length = rest
                 .iter()
                 .take_while(|byte| byte.is_ascii_hexdigit())
@@ -554,11 +548,11 @@ fn parse_string(cursor: &mut Cursor<&[u8]>) -> Option<String> {
 
     while cursor.has_remaining() {
         match cursor.get_u8() {
+            b'"' => return Some(value),
             b'\\' if cursor.has_remaining() => match cursor.get_u8() {
                 byte @ (b'"' | b'\\') => value.push(char::from(byte)),
                 _ => return None,
             },
-            b'"' => return Some(value),
             byte @ 0x20..=0x7E => value.push(char::from(byte)),
             _ => return None,
         }

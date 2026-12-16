@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-from enum import StrEnum
-
 __all__: list[str] = [
     "Address",
     "Buffer",
+    "CommandId",
     "ConnectionHandle",
     "ConnectionState",
     "ErrorCode",
-    "EventType",
     "Headers",
-    "RequestId",
     "SessionId",
     "SessionState",
     "StreamDirection",
@@ -21,14 +18,24 @@ __all__: list[str] = [
     "StreamSendState",
 ]
 
+from enum import StrEnum
+
 type Address = tuple[str, int] | tuple[str, int, int, int]
+"""Socket address of an endpoint."""
 type Buffer = bytes | bytearray | memoryview
+"""Bytes-like object."""
+type CommandId = int
+"""Identifier correlating a command with its result."""
 type ConnectionHandle = int
+"""Identifier of a connection within its endpoint."""
 type ErrorCode = int
+"""Numeric error code."""
 type Headers = dict[str | bytes, str | bytes] | list[tuple[str | bytes, str | bytes]]
-type RequestId = int
+"""HTTP fields as a mapping or a list of name-value pairs."""
 type SessionId = int
+"""WebTransport session ID."""
 type StreamId = int
+"""QUIC stream ID."""
 
 
 class ConnectionState(StrEnum):
@@ -38,29 +45,7 @@ class ConnectionState(StrEnum):
     CLOSING = "closing"
     CONNECTED = "connected"
     CONNECTING = "connecting"
-    IDLE = "idle"
-
-
-class EventType(StrEnum):
-    """Enumeration of event types."""
-
-    CONNECTION_CLOSED = "connection_closed"
-    CONNECTION_ESTABLISHED = "connection_established"
-    SESSION_CLOSED = "session_closed"
-    SESSION_DATA_BLOCKED = "session_data_blocked"
-    SESSION_DRAINING = "session_draining"
-    SESSION_MAX_DATA_UPDATED = "session_max_data_updated"
-    SESSION_MAX_STREAMS_BIDI_UPDATED = "session_max_streams_bidi_updated"
-    SESSION_MAX_STREAMS_UNI_UPDATED = "session_max_streams_uni_updated"
-    SESSION_PENDING = "session_pending"
-    SESSION_READY = "session_ready"
-    SESSION_REQUEST_RECEIVED = "session_request_received"
-    SESSION_STREAMS_BLOCKED = "session_streams_blocked"
-    STREAM_ALL_DATA_COMMITTED = "stream_all_data_committed"
-    STREAM_CLOSED = "stream_closed"
-    STREAM_OPENED = "stream_opened"
-    STREAM_RESET_RECEIVED = "stream_reset_received"
-    STREAM_STOP_SENDING_RECEIVED = "stream_stop_sending_received"
+    HANDSHAKING = "handshaking"
 
 
 class SessionState(StrEnum):

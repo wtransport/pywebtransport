@@ -83,10 +83,16 @@ impl Reactor {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         ];
         let sockets = Self::bind_sockets(&addresses)?;
+        let local_addresses = sockets
+            .iter()
+            .map(|(socket, _)| socket.local_addr())
+            .collect::<io::Result<Vec<_>>>()?;
         let may_fragment = sockets.iter().any(|(_, state)| state.may_fragment());
-        let endpoint = TransportEndpoint::new_client(config, may_fragment)?;
+        let endpoint =
+            TransportEndpoint::new_client(config, local_addresses.clone(), may_fragment)?;
+        let reactor_thread = Self::start(command_rx, endpoint, event_tx, sockets, waker)?;
 
-        Self::start(command_rx, endpoint, event_tx, sockets, waker)
+        Ok((reactor_thread, local_addresses))
     }
 
     pub(crate) fn start_server(
@@ -98,10 +104,16 @@ impl Reactor {
         let bind_address = (config.bind_host.as_str(), config.bind_port);
         let addresses: Vec<SocketAddr> = bind_address.to_socket_addrs()?.collect();
         let sockets = Self::bind_sockets(&addresses)?;
+        let local_addresses = sockets
+            .iter()
+            .map(|(socket, _)| socket.local_addr())
+            .collect::<io::Result<Vec<_>>>()?;
         let may_fragment = sockets.iter().any(|(_, state)| state.may_fragment());
-        let endpoint = TransportEndpoint::new_server(config, may_fragment)?;
+        let endpoint =
+            TransportEndpoint::new_server(config, local_addresses.clone(), may_fragment)?;
+        let reactor_thread = Self::start(command_rx, endpoint, event_tx, sockets, waker)?;
 
-        Self::start(command_rx, endpoint, event_tx, sockets, waker)
+        Ok((reactor_thread, local_addresses))
     }
 
     fn bind_sockets(addresses: &[SocketAddr]) -> io::Result<Vec<(UdpSocket, UdpSocketState)>> {
@@ -119,6 +131,10 @@ impl Reactor {
             }
 
             match UdpSocket::bind(address) {
+                Err(e) => {
+                    debug!("sys_socket create failed actual={address} err={e:?}");
+                    last_error = Some(e);
+                }
                 Ok(socket) => {
                     socket.set_nonblocking(true)?;
                     let state = UdpSocketState::new((&socket).into())?;
@@ -129,10 +145,6 @@ impl Reactor {
                     if address.is_ipv6() {
                         bound_v6 = true;
                     }
-                }
-                Err(e) => {
-                    debug!("sys_socket create failed actual={address} err={e:?}");
-                    last_error = Some(e);
                 }
             }
         }
@@ -176,34 +188,40 @@ impl Reactor {
         }
     }
 
-    fn handle_command(&mut self, command: RuntimeCommand) -> bool {
+    fn handle_command(&mut self, command: RuntimeCommand) {
         let (now, now_instant) = self.now_context();
 
         match command {
+            RuntimeCommand::CancelCreateConnectionCommand { command_id } => {
+                self.endpoint
+                    .cancel_create_connection_command(command_id, now, now_instant);
+            }
             RuntimeCommand::CreateConnection {
-                request_id,
-                remote_address,
+                authority,
+                command_id,
+                remote_addresses,
                 server_name,
             } => {
-                self.endpoint
-                    .connect(request_id, remote_address, &server_name, now_instant);
+                self.endpoint.create_connection(
+                    command_id,
+                    authority,
+                    remote_addresses,
+                    server_name,
+                    now_instant,
+                );
             }
             RuntimeCommand::ProtocolEvent {
-                request_id,
-                handle,
+                command_id,
                 event,
+                handle,
             } => {
                 self.endpoint
-                    .handle_protocol_event(handle, request_id, event, now, now_instant);
+                    .handle_protocol_event(handle, command_id, event, now, now_instant);
             }
             RuntimeCommand::ShutdownReactor => {
                 self.endpoint.shutdown(now, now_instant);
-
-                return false;
             }
         }
-
-        true
     }
 
     fn notify_shutdown(&self) {
@@ -282,7 +300,7 @@ impl Reactor {
     }
 
     async fn run(mut self) {
-        loop {
+        while !self.endpoint.is_shutdown() || self.endpoint.has_connections() {
             let timeout = self.endpoint.poll_timeout();
             let sleep_future = async {
                 if let Some(timeout) = timeout {
@@ -307,9 +325,7 @@ impl Reactor {
                 command = self.command_rx.recv() => {
                     let Some(command) = command else { break; };
 
-                    if !self.handle_command(command) {
-                        break;
-                    }
+                    self.handle_command(command);
                 }
                 () = readable_future => {
                     self.receive_datagrams().await;
@@ -325,9 +341,6 @@ impl Reactor {
             self.flush_transport_events();
         }
 
-        self.flush_transmits().await;
-        self.flush_transport_events();
-
         self.notify_shutdown();
     }
 
@@ -340,8 +353,7 @@ impl Reactor {
             let target_socket = self
                 .sockets
                 .iter()
-                .find(|bound_socket| bound_socket.is_ipv4 == is_ipv4)
-                .or_else(|| self.sockets.first());
+                .find(|bound_socket| bound_socket.is_ipv4 == is_ipv4);
 
             if let Some(bound_socket) = target_socket {
                 let udp_transmit = UdpTransmit {
@@ -376,12 +388,7 @@ impl Reactor {
         event_tx: RuntimeEventTx,
         sockets: Vec<(UdpSocket, UdpSocketState)>,
         waker: WakerCallback,
-    ) -> io::Result<(JoinHandle<()>, Vec<SocketAddr>)> {
-        let local_addresses = sockets
-            .iter()
-            .map(|(socket, _)| socket.local_addr())
-            .collect::<io::Result<Vec<_>>>()?;
-
+    ) -> io::Result<JoinHandle<()>> {
         let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(0);
 
         let reactor_thread =
@@ -389,23 +396,23 @@ impl Reactor {
                 .name("pywebtransport-reactor".into())
                 .spawn(move || {
                     let runtime = match TokioBuilder::new_current_thread().enable_all().build() {
-                        Ok(runtime) => runtime,
                         Err(e) => {
                             debug!("rt create failed err={e:?}");
                             tx.send(Err(e)).ok();
                             return;
                         }
+                        Ok(runtime) => runtime,
                     };
 
                     runtime.block_on(async move {
                         let reactor =
                             match Self::new(command_rx, endpoint, event_tx, sockets, waker) {
-                                Ok(reactor) => reactor,
                                 Err(e) => {
                                     debug!("rt_reactor create failed err={e:?}");
                                     tx.send(Err(e)).ok();
                                     return;
                                 }
+                                Ok(reactor) => reactor,
                             };
 
                         tx.send(Ok(())).ok();
@@ -416,7 +423,7 @@ impl Reactor {
 
         rx.recv().map_err(Error::other)??;
 
-        Ok((reactor_thread, local_addresses))
+        Ok(reactor_thread)
     }
 }
 

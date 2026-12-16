@@ -15,6 +15,7 @@ from pywebtransport import ClientConfig, WebTransportClient, WebTransportSession
 
 SERVER_URL_BASE: Final[str] = "https://127.0.0.1:4433"
 WARMUP_ROUNDS: Final[int] = 5
+MEASUREMENT_ROUNDS: Final[int] = 100
 PAYLOAD_64B: Final[bytes] = b"x" * 64
 PAYLOAD_1KB: Final[bytes] = b"x" * 1024
 
@@ -31,16 +32,27 @@ class TestLatency:
     def test_handshake_latency(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
         url = f"{SERVER_URL_BASE}/latency"
 
-        async def run_handshake() -> None:
-            async with WebTransportClient(config=client_config) as client:
-                async with await client.connect(url=url) as session:
-                    await session.wait_ready()
+        with self._sync_client(config=client_config) as (loop, client):
+            sessions: list[WebTransportSession] = []
 
-        for _ in range(WARMUP_ROUNDS):
-            asyncio.run(main=run_handshake())
-        gc.collect()
+            async def run_handshake() -> None:
+                session = await client.connect(url=url)
+                await session.wait_ready()
+                sessions.append(session)
 
-        benchmark(function_to_benchmark=lambda: asyncio.run(main=run_handshake()))
+            async def close_session() -> None:
+                await sessions.pop().close()
+
+            for _ in range(WARMUP_ROUNDS):
+                loop.run_until_complete(future=run_handshake())
+                loop.run_until_complete(future=close_session())
+            gc.collect()
+
+            benchmark.pedantic(
+                target=lambda: loop.run_until_complete(future=run_handshake()),
+                teardown=lambda: loop.run_until_complete(future=close_session()),
+                rounds=MEASUREMENT_ROUNDS,
+            )  # type: ignore[no-untyped-call]
 
         stats = cast(dict[str, Any], benchmark.stats)
         benchmark.extra_info["median_ms"] = stats["median"] * 1000
@@ -93,6 +105,20 @@ class TestLatency:
         benchmark.extra_info["datagram_rtt_median_ms"] = stats["median"] * 1000
         benchmark.extra_info["datagram_rtt_max_ms"] = stats["max"] * 1000
         benchmark.extra_info["datagram_rtt_min_ms"] = stats["min"] * 1000
+
+    @contextlib.contextmanager
+    def _sync_client(
+        self, *, config: ClientConfig
+    ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportClient], None, None]:
+        with asyncio.Runner() as runner:
+            loop = runner.get_loop()
+            stack = contextlib.AsyncExitStack()
+
+            try:
+                client = loop.run_until_complete(future=stack.enter_async_context(cm=WebTransportClient(config=config)))
+                yield loop, client
+            finally:
+                loop.run_until_complete(future=stack.aclose())
 
     @contextlib.contextmanager
     def _sync_session(

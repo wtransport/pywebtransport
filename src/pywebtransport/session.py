@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__: list[str] = ["SessionDiagnostics", "WebTransportSession"]
+
 import asyncio
 import http
 import logging
@@ -13,8 +15,10 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 from pywebtransport._controller.events import (
     UserAcceptSession,
+    UserCancelCreateStreamCommand,
     UserCloseSession,
     UserCreateStream,
+    UserDrainSession,
     UserGetKeyingMaterial,
     UserGetMaxDatagramSize,
     UserGetSessionDiagnostics,
@@ -36,8 +40,6 @@ from pywebtransport.types import Buffer, ErrorCode, Headers, SessionId, SessionS
 if TYPE_CHECKING:
     from pywebtransport.connection import WebTransportConnection
 
-__all__: list[str] = ["SessionDiagnostics", "WebTransportSession"]
-
 _logger = logging.getLogger(name=__name__)
 
 
@@ -53,7 +55,7 @@ class SessionDiagnostics:
     data_received: int
     data_sent: int
     flow_control_negotiated: bool
-    headers: Headers
+    headers: tuple[tuple[bytes, bytes], ...]
     is_client: bool
     local_max_data: int
     local_max_streams_bidi: int
@@ -69,11 +71,11 @@ class SessionDiagnostics:
     peer_streams_uni_closed: int
     peer_streams_uni_opened: int
     ready_at: float | None
-    response_headers: Headers | None
+    response_headers: tuple[tuple[bytes, bytes], ...] | None
     session_id: SessionId
     state: SessionState
     status_code: int | None
-    wt_available_protocols: list[str] | None
+    wt_available_protocols: tuple[str, ...] | None
     wt_protocol: str | None
 
 
@@ -88,8 +90,8 @@ class WebTransportSession:
         "_headers",
         "_wt_available_protocols",
         "_datagram_read_task",
-        "_incoming_streams_bidi",
-        "_incoming_streams_uni",
+        "_incoming_bidirectional_streams",
+        "_incoming_unidirectional_streams",
         "_is_closed",
         "_ready",
         "_response_headers",
@@ -104,8 +106,8 @@ class WebTransportSession:
         session_id: SessionId,
         connection: WebTransportConnection,
         path: str,
-        headers: Headers,
-        wt_available_protocols: list[str] | None = None,
+        headers: tuple[tuple[bytes, bytes], ...],
+        wt_available_protocols: tuple[str, ...] | None,
     ) -> None:
         """Initialize the instance."""
         self._session_id = session_id
@@ -115,11 +117,11 @@ class WebTransportSession:
         self._wt_available_protocols = wt_available_protocols
 
         self._datagram_read_task: asyncio.Task[bytes | Exception] | None = None
-        self._incoming_streams_bidi: asyncio.Queue[WebTransportBidirectionalStream | None] = asyncio.Queue()
-        self._incoming_streams_uni: asyncio.Queue[WebTransportReceiveStream | None] = asyncio.Queue()
+        self._incoming_bidirectional_streams: asyncio.Queue[WebTransportBidirectionalStream | None] = asyncio.Queue()
+        self._incoming_unidirectional_streams: asyncio.Queue[WebTransportReceiveStream | None] = asyncio.Queue()
         self._is_closed = False
         self._ready: asyncio.Future[SessionError | None] = asyncio.get_running_loop().create_future()
-        self._response_headers: Headers | None = None
+        self._response_headers: tuple[tuple[bytes, bytes], ...] | None = None
         self._status_code: int | None = None
         self._wt_protocol: str | None = None
         self.events = EventEmitter()
@@ -152,9 +154,9 @@ class WebTransportSession:
         return connection
 
     @property
-    def headers(self) -> Headers:
+    def headers(self) -> tuple[tuple[bytes, bytes], ...]:
         """Return the headers."""
-        return self._headers.copy()
+        return self._headers
 
     @property
     def is_closed(self) -> bool:
@@ -167,9 +169,9 @@ class WebTransportSession:
         return self._path
 
     @property
-    def response_headers(self) -> Headers | None:
+    def response_headers(self) -> tuple[tuple[bytes, bytes], ...] | None:
         """Return the response headers."""
-        return self._response_headers.copy() if self._response_headers is not None else None
+        return self._response_headers
 
     @property
     def session_id(self) -> SessionId:
@@ -182,7 +184,7 @@ class WebTransportSession:
         return self._status_code
 
     @property
-    def wt_available_protocols(self) -> list[str] | None:
+    def wt_available_protocols(self) -> tuple[str, ...] | None:
         """Return the wt_available_protocols."""
         return self._wt_available_protocols
 
@@ -201,11 +203,11 @@ class WebTransportSession:
         connection = self.connection
 
         try:
-            await connection._execute_request(
-                event_factory=lambda request_id: UserAcceptSession(
-                    request_id=request_id,
-                    session_id=self.session_id,
+            await connection._execute_command(
+                event_factory=lambda command_id: UserAcceptSession(
+                    command_id=command_id,
                     headers=headers if headers is not None else {},
+                    session_id=self.session_id,
                     wt_protocol=wt_protocol,
                 )
             )
@@ -226,9 +228,9 @@ class WebTransportSession:
         connection = self.connection
 
         try:
-            await connection._execute_request(
-                event_factory=lambda request_id: UserCloseSession(
-                    request_id=request_id, session_id=self.session_id, error_code=error_code, reason=reason
+            await connection._execute_command(
+                event_factory=lambda command_id: UserCloseSession(
+                    command_id=command_id, error_code=error_code, reason=reason, session_id=self.session_id
                 )
             )
         except (ConnectionError, SessionError) as e:
@@ -239,29 +241,11 @@ class WebTransportSession:
 
     async def create_bidirectional_stream(self) -> WebTransportBidirectionalStream:
         """Instantiate a bidirectional stream."""
-        stream = await self._create_stream(is_unidirectional=False)
-        if not isinstance(stream, WebTransportBidirectionalStream):
-            raise StreamError(
-                message=(
-                    f"wt_stream validate invalid actual={type(stream).__name__} expected=bidirectional "
-                    f"stream_id={stream.stream_id}"
-                ),
-                stream_id=stream.stream_id,
-            )
-        return stream
+        return cast(WebTransportBidirectionalStream, await self._create_stream(is_unidirectional=False))
 
     async def create_unidirectional_stream(self) -> WebTransportSendStream:
         """Instantiate a unidirectional stream."""
-        stream = await self._create_stream(is_unidirectional=True)
-        if not isinstance(stream, WebTransportSendStream):
-            raise StreamError(
-                message=(
-                    f"wt_stream validate invalid actual={type(stream).__name__} expected=send_only "
-                    f"stream_id={stream.stream_id}"
-                ),
-                stream_id=stream.stream_id,
-            )
-        return stream
+        return await self._create_stream(is_unidirectional=True)
 
     async def diagnose(self) -> SessionDiagnostics:
         """Diagnose the session."""
@@ -273,9 +257,9 @@ class WebTransportSession:
         connection = self.connection
 
         try:
-            diagnostic_data: dict[str, Any] = await connection._execute_request(
-                event_factory=lambda request_id: UserGetSessionDiagnostics(
-                    request_id=request_id, session_id=self.session_id
+            diagnostic_data: dict[str, Any] = await connection._execute_command(
+                event_factory=lambda command_id: UserGetSessionDiagnostics(
+                    command_id=command_id, session_id=self.session_id
                 )
             )
         except (ConnectionError, SessionError, asyncio.CancelledError):
@@ -286,6 +270,19 @@ class WebTransportSession:
             ) from e
 
         return SessionDiagnostics(**diagnostic_data)
+
+    async def drain(self) -> None:
+        """Drain the session."""
+        if self._is_closed:
+            raise SessionError(
+                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
+            )
+
+        connection = self.connection
+
+        await connection._execute_command(
+            event_factory=lambda command_id: UserDrainSession(command_id=command_id, session_id=self.session_id)
+        )
 
     async def export_keying_material(self, *, label: str, context: Buffer, length: int) -> bytes:
         """Export TLS keying material."""
@@ -299,9 +296,9 @@ class WebTransportSession:
         try:
             return cast(
                 bytes,
-                await connection._execute_request(
-                    event_factory=lambda request_id: UserGetKeyingMaterial(
-                        request_id=request_id, session_id=self.session_id, label=label, context=context, length=length
+                await connection._execute_command(
+                    event_factory=lambda command_id: UserGetKeyingMaterial(
+                        command_id=command_id, context=context, label=label, length=length, session_id=self.session_id
                     )
                 ),
             )
@@ -324,9 +321,9 @@ class WebTransportSession:
         try:
             return cast(
                 int,
-                await connection._execute_request(
-                    event_factory=lambda request_id: UserGetMaxDatagramSize(
-                        request_id=request_id, session_id=self.session_id
+                await connection._execute_command(
+                    event_factory=lambda command_id: UserGetMaxDatagramSize(
+                        command_id=command_id, session_id=self.session_id
                     )
                 ),
             )
@@ -340,18 +337,18 @@ class WebTransportSession:
     async def incoming_bidirectional_streams(self) -> AsyncGenerator[WebTransportBidirectionalStream, None]:
         """Yield incoming bidirectional streams until the session is closed."""
         while True:
-            stream = await self._incoming_streams_bidi.get()
+            stream = await self._incoming_bidirectional_streams.get()
             if stream is None:
-                self._incoming_streams_bidi.put_nowait(item=None)
+                self._incoming_bidirectional_streams.put_nowait(item=None)
                 return
             yield stream
 
     async def incoming_unidirectional_streams(self) -> AsyncGenerator[WebTransportReceiveStream, None]:
         """Yield incoming unidirectional streams until the session is closed."""
         while True:
-            stream = await self._incoming_streams_uni.get()
+            stream = await self._incoming_unidirectional_streams.get()
             if stream is None:
-                self._incoming_streams_uni.put_nowait(item=None)
+                self._incoming_unidirectional_streams.put_nowait(item=None)
                 return
             yield stream
 
@@ -367,17 +364,17 @@ class WebTransportSession:
 
                 connection = self.connection
 
-                async def receive(*, request: Awaitable[bytes]) -> bytes | Exception:
+                async def receive(*, command: Awaitable[bytes]) -> bytes | Exception:
                     try:
-                        return await request
+                        return await command
                     except Exception as e:
                         return e
 
                 datagram_read_task = asyncio.create_task(
                     coro=receive(
-                        request=connection._execute_request(
-                            event_factory=lambda request_id: UserReadDatagram(
-                                request_id=request_id, session_id=self.session_id
+                        command=connection._execute_command(
+                            event_factory=lambda command_id: UserReadDatagram(
+                                command_id=command_id, session_id=self.session_id
                             )
                         )
                     )
@@ -409,11 +406,11 @@ class WebTransportSession:
         connection = self.connection
 
         try:
-            await connection._execute_request(
-                event_factory=lambda request_id: UserRejectSession(
-                    request_id=request_id,
-                    session_id=self.session_id,
+            await connection._execute_command(
+                event_factory=lambda command_id: UserRejectSession(
+                    command_id=command_id,
                     headers=headers if headers is not None else {},
+                    session_id=self.session_id,
                     status_code=status_code,
                 )
             )
@@ -434,9 +431,9 @@ class WebTransportSession:
         connection = self.connection
 
         try:
-            await connection._execute_request(
-                event_factory=lambda request_id: UserSendDatagram(
-                    request_id=request_id, session_id=self.session_id, data=data
+            await connection._execute_command(
+                event_factory=lambda command_id: UserSendDatagram(
+                    command_id=command_id, data=data, session_id=self.session_id
                 )
             )
         except (ConnectionError, DatagramError, SessionError, asyncio.CancelledError):
@@ -452,9 +449,7 @@ class WebTransportSession:
         if error is not None:
             raise error
 
-    async def _create_stream(
-        self, *, is_unidirectional: bool
-    ) -> WebTransportBidirectionalStream | WebTransportSendStream:
+    async def _create_stream(self, *, is_unidirectional: bool) -> WebTransportSendStream:
         if self._is_closed:
             raise SessionError(
                 message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
@@ -465,11 +460,14 @@ class WebTransportSession:
         try:
             timeout = connection.config.stream_create_timeout
             async with asyncio.timeout(delay=timeout):
-                stream_handle = await connection._execute_request(
-                    event_factory=lambda request_id: UserCreateStream(
-                        request_id=request_id, session_id=self.session_id, is_unidirectional=is_unidirectional
+                stream_handle: WebTransportSendStream = await connection._execute_command(
+                    event_factory=lambda command_id: UserCreateStream(
+                        command_id=command_id, is_unidirectional=is_unidirectional, session_id=self.session_id
                     ),
                     resolver=connection._resolve_stream_handle,
+                    cancel_event_factory=lambda command_id: UserCancelCreateStreamCommand(
+                        command_id=command_id, session_id=self.session_id
+                    ),
                 )
         except (ConnectionError, SessionError, asyncio.CancelledError):
             raise
@@ -480,21 +478,18 @@ class WebTransportSession:
                 message=f"wt_stream create failed session_id={self.session_id}", cause=e
             ) from e
 
-        if not isinstance(stream_handle, (WebTransportBidirectionalStream, WebTransportSendStream)):
-            stream_id = stream_handle.stream_id
-            raise StreamError(
-                message=f"wt_stream validate invalid actual={type(stream_handle).__name__} stream_id={stream_id}",
-                stream_id=stream_id,
-            )
-
         return stream_handle
 
     def _handle_closed(
-        self, *, response_headers: Headers | None, status_code: int | None, error_code: ErrorCode | None
+        self,
+        *,
+        response_headers: tuple[tuple[bytes, bytes], ...] | None,
+        status_code: int | None,
+        error_code: ErrorCode | None,
     ) -> None:
         self._is_closed = True
-        self._incoming_streams_bidi.put_nowait(item=None)
-        self._incoming_streams_uni.put_nowait(item=None)
+        self._incoming_bidirectional_streams.put_nowait(item=None)
+        self._incoming_unidirectional_streams.put_nowait(item=None)
         if response_headers is not None:
             self._response_headers = response_headers
             self._status_code = status_code
@@ -511,7 +506,7 @@ class WebTransportSession:
         _logger.info("wt_session close session_id=%d", self.session_id)
 
     def _handle_ready(
-        self, *, response_headers: Headers | None, wt_protocol: str | None, status_code: int | None
+        self, *, response_headers: tuple[tuple[bytes, bytes], ...], wt_protocol: str | None, status_code: int
     ) -> None:
         self._response_headers = response_headers
         self._status_code = status_code
@@ -519,10 +514,8 @@ class WebTransportSession:
         self._ready.set_result(None)
 
     def _handle_stream_opened(self, *, stream: WebTransportStream) -> None:
-        if not stream.is_peer_initiated:
-            return
-
         if isinstance(stream, WebTransportBidirectionalStream):
-            self._incoming_streams_bidi.put_nowait(item=stream)
+            if stream.is_peer_initiated:
+                self._incoming_bidirectional_streams.put_nowait(item=stream)
         elif isinstance(stream, WebTransportReceiveStream):
-            self._incoming_streams_uni.put_nowait(item=stream)
+            self._incoming_unidirectional_streams.put_nowait(item=stream)

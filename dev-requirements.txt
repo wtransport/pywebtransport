@@ -6,7 +6,7 @@
 #
 ast-serialize==0.13.1
     # via mypy
-black==26.10.1
+black==26.12.0
     # via pywebtransport (pyproject.toml)
 click==8.4.2
     # via black
@@ -74,7 +74,7 @@ pytest-mock==3.17.0
     # via pywebtransport (pyproject.toml)
 pytokens==0.4.1
     # via black
-types-psutil==7.2.2.20261122
+types-psutil==7.2.2.20261216
     # via pywebtransport (pyproject.toml)
 typing-extensions==4.15.0
     # via mypy

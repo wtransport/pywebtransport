@@ -1,3 +1,0 @@
-# Connection API
-
-::: pywebtransport.connection

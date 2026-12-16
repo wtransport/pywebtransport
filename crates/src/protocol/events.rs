@@ -5,13 +5,32 @@ use std::borrow::Cow;
 use bytes::Bytes;
 
 use crate::common::types::{
-    ConnectionHandle, ErrorCode, ErrorSource, EventType, Headers, RequestId, SessionId,
-    StreamDirection, StreamId,
+    CommandId, ConnectionHandle, ErrorCode, ErrorSource, Headers, SessionId, StreamId,
 };
-use crate::protocol::connection::ConnectionDiagnostics;
-use crate::protocol::h3::H3Settings;
-use crate::protocol::session::SessionDiagnostics;
-use crate::protocol::stream::StreamDiagnostics;
+use crate::protocol::connection::{ConnectionDiagnostics, ConnectionEvent};
+use crate::protocol::h3::{H3Capsule, H3Settings};
+use crate::protocol::session::{SessionDiagnostics, SessionEvent};
+use crate::protocol::stream::{StreamDiagnostics, StreamEvent};
+
+#[allow(
+    variant_size_differences,
+    reason = "Optimized layout: 32B zero-copy hot-path vs 8B boxed cold-path."
+)]
+#[derive(Clone, Debug)]
+pub(crate) enum CommandResult {
+    ConnectionDiagnostics(Box<ConnectionDiagnostics>),
+    ConnectionHandle(ConnectionHandle),
+    Datagram(Bytes),
+    KeyingMaterial(Bytes),
+    MaxDatagramSize(u64),
+    None,
+    PeerCertificates(Vec<Bytes>),
+    SessionDiagnostics(Box<SessionDiagnostics>),
+    SessionId(SessionId),
+    StreamData(Bytes),
+    StreamDiagnostics(Box<StreamDiagnostics>),
+    StreamId(StreamId),
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum Effect {
@@ -21,178 +40,164 @@ pub(crate) enum Effect {
     CloseQuicConnection {
         error_code: ErrorCode,
         reason: Option<Cow<'static, str>>,
+        timeout: Option<f64>,
     },
-    CompleteUserRequest {
-        request_id: RequestId,
-        result: RequestResult,
+    CompleteUserCommand {
+        command_id: CommandId,
+        result: CommandResult,
     },
     CreateH3RequestStream {
-        request_id: RequestId,
+        command_id: CommandId,
     },
     CreateH3WebTransportStream {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         is_unidirectional: bool,
+        session_id: SessionId,
     },
     CreateQuicStream {
-        request_id: Option<RequestId>,
-        session_id: Option<SessionId>,
+        command_id: Option<CommandId>,
         is_unidirectional: bool,
+        session_id: Option<SessionId>,
     },
     EmitConnectionEvent {
         connection_handle: ConnectionHandle,
-        event_type: EventType,
-        error_code: Option<ErrorCode>,
-        reason: Option<Cow<'static, str>>,
+        event: ConnectionEvent,
     },
     EmitSessionEvent {
+        event: SessionEvent,
         session_id: SessionId,
-        event_type: EventType,
-        path: Option<String>,
-        headers: Option<Headers>,
-        wt_available_protocols: Option<Vec<String>>,
-        wt_protocol: Option<String>,
-        data: Option<Bytes>,
-        is_unidirectional: Option<bool>,
-        max_data: Option<u64>,
-        max_streams: Option<u64>,
-        ready_at: Option<f64>,
-        response_headers: Option<Headers>,
-        status_code: Option<u16>,
-        error_code: Option<ErrorCode>,
-        reason: Option<Cow<'static, str>>,
     },
     EmitStreamEvent {
+        event: StreamEvent,
         stream_id: StreamId,
-        event_type: EventType,
-        session_id: Option<SessionId>,
-        direction: Option<StreamDirection>,
-        is_peer_initiated: Option<bool>,
-        error_code: Option<ErrorCode>,
     },
-    FailUserRequest {
-        request_id: RequestId,
-        source: ErrorSource,
+    FailUserCommand {
+        command_id: CommandId,
         error_code: Option<ErrorCode>,
         reason: Cow<'static, str>,
+        source: ErrorSource,
     },
     GetH3MaxDatagramSize {
-        request_id: RequestId,
+        command_id: CommandId,
         session_id: SessionId,
     },
     GetQuicMaxDatagramSize {
-        request_id: RequestId,
+        command_id: CommandId,
         header_length: usize,
     },
     GetTlsKeyingMaterial {
-        request_id: RequestId,
-        label: String,
+        command_id: CommandId,
         context: Bytes,
+        label: String,
         length: u32,
+    },
+    GetTlsPeerCertificates {
+        command_id: CommandId,
     },
     ReceiveH3Capsule {
         stream_id: StreamId,
     },
-    ReceiveQuicStreamData {
+    ReceiveQuicStopSending {
         stream_id: StreamId,
+    },
+    ReceiveQuicStreamData {
         max_size: u64,
+        stream_id: StreamId,
     },
     ResetH3RequestStream {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     ResetQuicStream {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     SendH3Capsule {
-        stream_id: StreamId,
-        capsule_type: u64,
-        capsule_value: Bytes,
+        capsule: H3Capsule,
         end_stream: bool,
+        stream_id: StreamId,
     },
     SendH3Datagram {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         data: Bytes,
+        session_id: SessionId,
     },
     SendH3Goaway,
     SendH3Headers {
-        stream_id: StreamId,
-        headers: Headers,
         end_stream: bool,
+        headers: Headers,
+        stream_id: StreamId,
     },
     SendQuicDatagram {
-        request_id: RequestId,
+        command_id: CommandId,
         header: Bytes,
         payload: Bytes,
     },
     SendQuicStreamData {
-        stream_id: StreamId,
         data: Bytes,
         end_stream: bool,
+        stream_id: StreamId,
     },
     StopH3RequestStream {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     StopQuicStream {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum ProtocolEvent {
     H3CapsuleReceived {
+        capsule: H3Capsule,
         stream_id: StreamId,
-        capsule_type: u64,
-        capsule_value: Bytes,
     },
     H3DatagramReceived {
-        session_id: SessionId,
         data: Bytes,
+        session_id: SessionId,
     },
     H3GoawayReceived,
     H3HeadersReceived {
-        stream_id: StreamId,
         headers: Headers,
+        stream_id: StreamId,
     },
     H3RequestStreamBlocked {
-        request_id: RequestId,
+        command_id: CommandId,
     },
     H3RequestStreamClosed {
-        stream_id: StreamId,
         error_code: Option<ErrorCode>,
+        stream_id: StreamId,
     },
     H3RequestStreamCreated {
-        request_id: RequestId,
+        command_id: CommandId,
         stream_id: StreamId,
     },
     H3RequestStreamRejected {
         stream_id: StreamId,
     },
     H3ResetStreamReceived {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     H3SettingsReceived {
         settings: H3Settings,
     },
     H3StopSendingReceived {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     H3WebTransportStreamBlocked {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         is_unidirectional: bool,
+        session_id: SessionId,
     },
     H3WebTransportStreamCreated {
-        request_id: RequestId,
-        stream_id: StreamId,
-        session_id: SessionId,
+        command_id: CommandId,
         is_unidirectional: bool,
+        session_id: SessionId,
+        stream_id: StreamId,
     },
     H3WebTransportStreamReceived {
         session_id: SessionId,
@@ -204,7 +209,9 @@ pub(crate) enum ProtocolEvent {
         error_code: ErrorCode,
         reason: Cow<'static, str>,
     },
-    QuicConnectionEstablished,
+    QuicConnectionEstablished {
+        max_datagram_frame_size_received: bool,
+    },
     QuicDatagramReceived {
         data: Bytes,
     },
@@ -212,31 +219,31 @@ pub(crate) enum ProtocolEvent {
         is_unidirectional: bool,
     },
     QuicResetStreamReceived {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     QuicStopSendingReceived {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     QuicStreamBlocked {
-        request_id: Option<RequestId>,
-        session_id: Option<SessionId>,
+        command_id: Option<CommandId>,
         is_unidirectional: bool,
+        session_id: Option<SessionId>,
     },
     QuicStreamCreated {
-        request_id: Option<RequestId>,
-        stream_id: StreamId,
-        session_id: Option<SessionId>,
+        command_id: Option<CommandId>,
         is_unidirectional: bool,
+        session_id: Option<SessionId>,
+        stream_id: StreamId,
     },
     QuicStreamDataAcknowledged {
         stream_id: StreamId,
     },
     QuicStreamDataReceived {
-        stream_id: StreamId,
         data: Bytes,
         stream_ended: bool,
+        stream_id: StreamId,
     },
     QuicStreamDataSent {
         stream_id: StreamId,
@@ -245,114 +252,108 @@ pub(crate) enum ProtocolEvent {
         stream_id: StreamId,
     },
     UserAcceptSession {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         headers: Headers,
+        session_id: SessionId,
         wt_protocol: Option<String>,
     },
+    UserCancelCreateSessionCommand {
+        command_id: CommandId,
+    },
+    UserCancelCreateStreamCommand {
+        command_id: CommandId,
+        session_id: SessionId,
+    },
     UserCloseConnection {
-        request_id: RequestId,
+        command_id: CommandId,
         error_code: ErrorCode,
         reason: Option<Cow<'static, str>>,
     },
     UserCloseSession {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         error_code: ErrorCode,
         reason: Option<Cow<'static, str>>,
+        session_id: SessionId,
     },
     UserCreateSession {
-        request_id: RequestId,
-        authority: String,
-        path: String,
+        command_id: CommandId,
         headers: Headers,
+        path: String,
         wt_available_protocols: Option<Vec<String>>,
     },
     UserCreateStream {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         is_unidirectional: bool,
+        session_id: SessionId,
     },
     UserDrainConnection {
-        request_id: RequestId,
+        command_id: CommandId,
+    },
+    UserDrainSession {
+        command_id: CommandId,
+        session_id: SessionId,
     },
     UserGetConnectionDiagnostics {
-        request_id: RequestId,
+        command_id: CommandId,
     },
     UserGetKeyingMaterial {
-        request_id: RequestId,
-        session_id: SessionId,
-        label: String,
+        command_id: CommandId,
         context: Bytes,
+        label: String,
         length: u32,
+        session_id: SessionId,
     },
     UserGetMaxDatagramSize {
-        request_id: RequestId,
+        command_id: CommandId,
         session_id: SessionId,
     },
+    UserGetPeerCertificates {
+        command_id: CommandId,
+    },
     UserGetSessionDiagnostics {
-        request_id: RequestId,
+        command_id: CommandId,
         session_id: SessionId,
     },
     UserGetStreamDiagnostics {
-        request_id: RequestId,
+        command_id: CommandId,
         stream_id: StreamId,
     },
     UserReadDatagram {
-        request_id: RequestId,
+        command_id: CommandId,
         session_id: SessionId,
     },
     UserReadStream {
-        request_id: RequestId,
-        stream_id: StreamId,
+        command_id: CommandId,
         max_size: u64,
+        stream_id: StreamId,
     },
     UserRejectSession {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         headers: Headers,
+        session_id: SessionId,
         status_code: u16,
     },
     UserResetStream {
-        request_id: RequestId,
-        stream_id: StreamId,
+        command_id: CommandId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     UserSendDatagram {
-        request_id: RequestId,
-        session_id: SessionId,
+        command_id: CommandId,
         data: Bytes,
+        session_id: SessionId,
     },
     UserStopStream {
-        request_id: RequestId,
-        stream_id: StreamId,
+        command_id: CommandId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
     UserWriteStream {
-        request_id: RequestId,
-        stream_id: StreamId,
+        command_id: CommandId,
         data: Bytes,
         end_stream: bool,
+        stream_id: StreamId,
     },
-}
-
-#[allow(
-    variant_size_differences,
-    reason = "Optimized layout: 32B zero-copy hot-path vs 8B boxed cold-path."
-)]
-#[derive(Clone, Debug)]
-pub(crate) enum RequestResult {
-    ConnectionDiagnostics(Box<ConnectionDiagnostics>),
-    ConnectionHandle(ConnectionHandle),
-    Datagram(Bytes),
-    KeyingMaterial(Bytes),
-    MaxDatagramSize(u64),
-    None,
-    SessionDiagnostics(Box<SessionDiagnostics>),
-    SessionId(SessionId),
-    StreamData(Bytes),
-    StreamDiagnostics(Box<StreamDiagnostics>),
-    StreamId(StreamId),
 }
 
 #[cfg(test)]

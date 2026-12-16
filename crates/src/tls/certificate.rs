@@ -12,7 +12,7 @@ use std::str::FromStr;
 use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, SanType,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::hash::{Hash, HashAlgorithm};
@@ -26,25 +26,21 @@ use rustls::{
 use time::{Duration, OffsetDateTime};
 
 #[derive(Debug)]
-pub(crate) struct NoCertificateVerification;
+pub(crate) struct NoCertificateVerification {
+    signature_verification_algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl NoCertificateVerification {
+    pub(crate) fn new(provider: &CryptoProvider) -> Self {
+        Self {
+            signature_verification_algorithms: provider.signature_verification_algorithms,
+        }
+    }
+}
 
 impl ServerCertVerifier for NoCertificateVerification {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::ECDSA_SHA1_Legacy,
-            SignatureScheme::ED25519,
-            SignatureScheme::ED448,
-            SignatureScheme::RSA_PKCS1_SHA1,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-        ]
+        self.signature_verification_algorithms.supported_schemes()
     }
 
     fn verify_server_cert(
@@ -60,32 +56,32 @@ impl ServerCertVerifier for NoCertificateVerification {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        crypto::verify_tls12_signature(message, cert, dss, &self.signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        crypto::verify_tls13_signature(message, cert, dss, &self.signature_verification_algorithms)
     }
 }
 
-pub(crate) struct ServerCertHashVerification {
+pub(crate) struct ServerCertificateHashVerification {
     hash_provider: &'static dyn Hash,
-    server_cert_hashes: Vec<Vec<u8>>,
+    server_certificate_hashes: Vec<Vec<u8>>,
     signature_verification_algorithms: WebPkiSupportedAlgorithms,
 }
 
-impl ServerCertHashVerification {
+impl ServerCertificateHashVerification {
     pub(crate) fn new(
-        server_cert_hashes: Vec<Vec<u8>>,
+        server_certificate_hashes: Vec<Vec<u8>>,
         provider: &CryptoProvider,
     ) -> io::Result<Self> {
         let hash_provider = provider
@@ -98,16 +94,16 @@ impl ServerCertHashVerification {
 
         Ok(Self {
             hash_provider,
-            server_cert_hashes,
+            server_certificate_hashes,
             signature_verification_algorithms: provider.signature_verification_algorithms,
         })
     }
 }
 
-impl Debug for ServerCertHashVerification {
+impl Debug for ServerCertificateHashVerification {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServerCertHashVerification")
-            .field("server_cert_hashes", &self.server_cert_hashes)
+        f.debug_struct("ServerCertificateHashVerification")
+            .field("server_certificate_hashes", &self.server_certificate_hashes)
             .field(
                 "signature_verification_algorithms",
                 &self.signature_verification_algorithms,
@@ -116,7 +112,7 @@ impl Debug for ServerCertHashVerification {
     }
 }
 
-impl ServerCertVerifier for ServerCertHashVerification {
+impl ServerCertVerifier for ServerCertificateHashVerification {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.signature_verification_algorithms.supported_schemes()
     }
@@ -129,12 +125,14 @@ impl ServerCertVerifier for ServerCertHashVerification {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
-        let cert_hash = self.hash_provider.hash(end_entity);
+        let certificate_hash = self.hash_provider.hash(end_entity);
 
         if self
-            .server_cert_hashes
+            .server_certificate_hashes
             .iter()
-            .any(|server_cert_hash| server_cert_hash.as_slice() == cert_hash.as_ref())
+            .any(|server_certificate_hash| {
+                server_certificate_hash.as_slice() == certificate_hash.as_ref()
+            })
         {
             Ok(ServerCertVerified::assertion())
         } else {
@@ -163,11 +161,12 @@ impl ServerCertVerifier for ServerCertHashVerification {
     }
 }
 
-pub(crate) fn generate_server_cert(
+pub(crate) fn generate_certificate(
     host: &str,
-    ca_certs: &Path,
+    cafile: &Path,
     certfile: &Path,
     keyfile: &Path,
+    is_client: bool,
     validity_days: u32,
 ) -> io::Result<()> {
     let now = OffsetDateTime::now_utc();
@@ -177,21 +176,21 @@ pub(crate) fn generate_server_cert(
         .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
 
     let ca_parameters = build_ca_parameters(not_before, not_after);
-    let ca_key_pair = KeyPair::generate().map_err(Error::other)?;
-    let ca_cert = ca_parameters
+    let ca_key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(Error::other)?;
+    let ca_certificate = ca_parameters
         .self_signed(&ca_key_pair)
         .map_err(Error::other)?;
 
     let ca_issuer = Issuer::new(ca_parameters, &ca_key_pair);
 
-    let parameters = build_cert_parameters(host, not_before, not_after)?;
-    let key_pair = KeyPair::generate().map_err(Error::other)?;
-    let cert = parameters
+    let parameters = build_certificate_parameters(host, is_client, not_before, not_after)?;
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(Error::other)?;
+    let certificate = parameters
         .signed_by(&key_pair, &ca_issuer)
         .map_err(Error::other)?;
 
-    fs::write(ca_certs, ca_cert.pem())?;
-    fs::write(certfile, cert.pem())?;
+    fs::write(cafile, ca_certificate.pem())?;
+    fs::write(certfile, certificate.pem())?;
 
     let mut keyfile = File::create(keyfile)?;
 
@@ -207,7 +206,7 @@ pub(crate) fn generate_server_cert(
     Ok(())
 }
 
-pub(crate) fn load_certs(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
     CertificateDer::pem_file_iter(path)
         .and_then(Iterator::collect)
         .map_err(|e| match e {
@@ -243,8 +242,9 @@ fn build_ca_parameters(not_before: OffsetDateTime, not_after: OffsetDateTime) ->
     parameters
 }
 
-fn build_cert_parameters(
+fn build_certificate_parameters(
     host: &str,
+    is_client: bool,
     not_before: OffsetDateTime,
     not_after: OffsetDateTime,
 ) -> io::Result<CertificateParams> {
@@ -267,11 +267,14 @@ fn build_cert_parameters(
 
     parameters.subject_alt_names = vec![subject_alt_name];
 
-    parameters.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let extended_key_usage = if is_client {
+        ExtendedKeyUsagePurpose::ClientAuth
+    } else {
+        ExtendedKeyUsagePurpose::ServerAuth
+    };
+
+    parameters.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    parameters.extended_key_usages = vec![extended_key_usage];
 
     parameters.not_before = not_before;
     parameters.not_after = not_after;

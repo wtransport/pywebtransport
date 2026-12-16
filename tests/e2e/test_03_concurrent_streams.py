@@ -11,6 +11,7 @@ from typing import Final
 from pywebtransport import (
     ClientConfig,
     ConnectionError,
+    ConnectionMaxStreamsBidiUpdated,
     StreamError,
     TimeoutError,
     WebTransportClient,
@@ -196,6 +197,50 @@ async def test_stream_stress() -> bool:
         return False
 
 
+async def test_connection_stream_limit_update() -> bool:
+    """Test that the connection reports an increase of the bidirectional stream limit."""
+    logger.info("Test 03E: Connection Stream Limit Update")
+    logger.info("-" * 50)
+
+    stream_count = 13
+    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+
+    try:
+        async with WebTransportClient(config=config) as client:
+            limit_updated = asyncio.Event()
+
+            def mark_limit_updated(event: ConnectionMaxStreamsBidiUpdated) -> None:
+                limit_updated.set()
+
+            async with await client.connect(url=SERVER_URL) as session:
+                session.connection.events.on(event_type=ConnectionMaxStreamsBidiUpdated, handler=mark_limit_updated)
+
+                await session.wait_ready()
+                logger.info("Completing %d streams to release stream credit...", stream_count)
+
+                for index in range(stream_count):
+                    stream = await session.create_bidirectional_stream()
+                    test_message = f"Limit update {index + 1}".encode()
+                    await stream.write_all(data=test_message, end_stream=True)
+                    response = await stream.read_all()
+                    expected = b"ECHO: " + test_message
+                    if response != expected:
+                        logger.error("FAILURE: Stream %d echo mismatch", index + 1)
+                        return False
+
+                try:
+                    await asyncio.wait_for(fut=limit_updated.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    logger.error("FAILURE: Connection stream limit update was not reported")
+                    return False
+
+                logger.info("SUCCESS: Connection reported the raised bidirectional stream limit")
+                return True
+    except Exception as e:
+        logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
+        return False
+
+
 async def main() -> int:
     """Run the main entry point for the concurrent streams test."""
     logger.info("Starting Test 03: Concurrent Streams")
@@ -205,6 +250,7 @@ async def main() -> int:
         ("Concurrent Streams", test_concurrent_streams),
         ("Stream Lifecycle Management", test_stream_lifecycle),
         ("Stream Stress Test", test_stream_stress),
+        ("Connection Stream Limit Update", test_connection_stream_limit_update),
     ]
     passed = 0
     total = len(tests)

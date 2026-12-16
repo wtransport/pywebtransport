@@ -11,6 +11,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _(No planned changes for the next release yet.)_
 
+## [0.24.0] - 2026-12-16
+
+This release replaces the event type and data dictionary with typed event classes dispatched in emission order, adds session and connection draining and access to peer certificates, and closes client connections with their last session. It additionally switches the crypto backend to `aws-lc-rs` with post-quantum hybrid key exchange, moves connection racing into the Rust endpoint, and bounds the session state a connection retains.
+
+### Added
+
+- **Session and Connection Draining**: Introduced `WebTransportSession.drain()`, sending `WT_DRAIN_SESSION` for a single session, and `WebTransportConnection.drain()`, sending `GOAWAY` and draining every session (Draft-17, Sec. 4.7).
+- **Peer Certificates**: Introduced `WebTransportConnection.get_peer_certificates()`, returning the DER certificate chain presented by the peer, leaf first.
+- **Optional Client Certificates**: `ServerConfig` accepts `ssl.CERT_OPTIONAL`, verifying a client certificate without requiring one. `cafile` is required whenever client certificates are verified.
+- **Connection Stream Limit Events**: Introduced `ConnectionMaxStreamsBidiUpdated` and `ConnectionMaxStreamsUniUpdated`, emitted on the connection when the peer raises the QUIC stream limit of that direction (Overview-14, Sec. 4.3).
+- **Post-Quantum Key Exchange**: TLS handshakes offer the `X25519MLKEM768` hybrid key exchange.
+- **Connection Diagnostics**: Added `peer_enable_connect_protocol`, `peer_h3_datagram`, `peer_max_datagram_frame_size_received`, and `peer_wt_enabled` to `ConnectionDiagnostics`.
+
+### Changed
+
+- **Typed Events**: Replaced `EventType` and the `type` and `data` fields of `Event` with frozen event classes derived from `Event`, each carrying only its own fields and exported from the top-level package. `EventEmitter` registers and awaits handlers by event class, `wait_for()` accepts a tuple of classes, the session streams blocked event is split into `SessionStreamsBlockedBidi` and `SessionStreamsBlockedUni`, and `SessionPending` is emitted on the connection only.
+- **Event Dispatch**: Event handlers are synchronous callables invoked from event loop callbacks in emission order, and awaitable results are no longer awaited. Handlers of earlier events were previously cancelled after the final event, and the order in which handlers observed events depended on task scheduling.
+- **Bidirectional Streams**: `WebTransportBidirectionalStream` derives from `WebTransportSendStream` and `WebTransportReceiveStream` as a single handle with one event emitter, in place of two inner handles whose emitters never received events.
+- **Connection Closure**: Client connections close with `H3_NO_ERROR` once they have no session and no pending session request, instead of staying open until the client is closed. Closing a connection aborts its active sessions with `H3_REQUEST_CANCELLED` and, while sessions that are already closing remain, waits for the peer to close their CONNECT streams or for `close_timeout`, now applied by the Rust core and bounded to the QUIC duration range.
+- **Session Authority**: The authority of a client connection is fixed when the connection is created and used for every session request on it, and the `authority` parameter of `WebTransportConnection.create_session()` is removed. A connection could previously carry sessions for an origin other than the one verified during its handshake (RFC 9114, Sec. 3.3).
+- **Connection Racing**: Moved client connection racing into the Rust endpoint, which interleaves the address families, starts each further attempt after a fixed `connection_attempt_delay`, and closes the attempts that lose or are cancelled. `connection_attempt_delay` is restricted to 0.1 through 2.0 seconds (RFC 8305, Sec. 4 & 5).
+- **Configuration Scope**: Moved `early_event_ttl`, `max_connection_early_events`, and `max_session_early_events` to `ServerConfig` and `keep_alive_interval` to `ClientConfig`. Clients no longer buffer early events, and servers no longer send keep-alive packets.
+- **Certificate Naming**: Renamed `ca_certs` to `cafile` on `ClientConfig` and `ServerConfig`, and `ClientConfig.server_cert_hashes` to `server_certificate_hashes`.
+- **Certificate Generation**: Replaced `generate_server_cert()` with `generate_certificate()`, which renames `ca_certs` to `cafile`, adds `is_client` to issue a certificate for client or server authentication, signs it with an ECDSA P-384 certificate authority key in place of P-256, and no longer asserts `keyEncipherment`.
+- **Connection State**: Renamed `ConnectionState.IDLE` to `ConnectionState.HANDSHAKING`, reported as `handshaking`.
+- **Type and Constant Naming**: Renamed `RequestId` to `CommandId` and `H3_MIN_UNI_STREAM_COUNT` to `H3_MIN_UNIDIRECTIONAL_STREAM_COUNT`.
+- **Session Values**: Session headers, response headers, and available protocols are stored and returned as tuples.
+- **Crypto Backend**: Switched the crypto backend from `ring` to `aws-lc-rs`, raising the glibc requirement of Linux wheels from 2.34 to 2.38.
+- **FFI Contract**: Incremented `ABI_VERSION` to 10 to accommodate the added and renamed opcodes, the nested event payloads, and the single opcode table numbered in dictionary order.
+- **Documentation**: Migrated the documentation site from MkDocs to Sphinx and documented the public constants and type aliases.
+
+### Removed
+
+- **Graceful Close**: Removed `WebTransportConnection.close_gracefully()`, superseded by `drain()`.
+- **Event Emitter Methods**: Removed `EventEmitter.emit()`, `emit_nowait()`, and `close()`.
+
+### Fixed
+
+- **NAT64 Reachability**: Reached IPv4 servers from IPv6-only networks by replacing each resolved IPv4 address that has no route with the IPv6 addresses synthesized from the discovered NAT64 prefixes. `connect()` previously failed on timeout (RFC 8305, Sec. 7; RFC 7050, Sec. 3).
+- **Abandoned Commands**: Cancelled the connection attempts, session request, or stream request of a cancelled `connect()`, `create_session()`, or `create_*_stream()`, including a `connect_timeout` or `stream_create_timeout` expiry, and released a result the caller never received. The request could previously complete into a connection, session, or stream that nothing held.
+- **Endpoint Startup**: Held the endpoint controller before starting it, so closing or cancelling during startup no longer leaves a running endpoint that nothing can close. `connect()` and `listen()` are rejected once `close()` has been called, and `WebTransportClient.is_closed` is reported only after closing completes.
+- **Endpoint Shutdown**: Kept the reactor running after shutdown until all connections have drained, refusing new connections meanwhile, and released the GIL while the reactor thread is joined.
+- **Peer Requirements**: Validated the settings and transport parameter each role requires of its peer. Servers alone send `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_WT_ENABLED`, clients close the connection with `WT_REQUIREMENTS_NOT_MET` when the server lacks a requirement, and servers reset WebTransport requests with `H3_MESSAGE_ERROR` when the client does (Draft-17, Sec. 3.1).
+- **Server Settings Gating**: Deferred requests received before the client's `SETTINGS` until they arrive, instead of creating sessions without negotiated flow control (Draft-17, Sec. 3.1).
+- **Reserved Setting**: Included a reserved setting identifier in the `SETTINGS` frame (RFC 9114, Sec. 7.2.4.1).
+- **Request Rejection**: Rejected requests received while the server connection is not connected with `H3_REQUEST_REJECTED` instead of status 429, and rejected every request whose headers are not yet processed when sending `GOAWAY`, including those whose receive part has ended.
+- **Request Stream Termination**: Treated a request stream that ends before its headers as `H3_REQUEST_INCOMPLETE`, an empty server-initiated bidirectional stream as `H3_STREAM_CREATION_ERROR`, and a bidirectional stream that ends inside its first frame type or WebTransport stream header as `H3_FRAME_ERROR`. A peer bidirectional stream reset or stopped before it is identified is answered instead of left without an owner.
+- **Early Event Disposal**: Rejected early streams and dropped early datagrams once their session will not be established, including when its request stream terminates before its headers, instead of holding them until `early_event_ttl` expires.
+- **Early Stream Accounting**: Counted streams rejected before their session was created toward the stream limits of that session, which previously stayed below what the peer was owed (Draft-17, Sec. 5.6.2).
+- **Capsule Processing**: Reset the CONNECT stream with `H3_MESSAGE_ERROR` for every malformed capsule, including a `WT_DRAIN_SESSION` with a value and a flow control capsule with trailing bytes, in place of `H3_GENERAL_PROTOCOL_ERROR` and `H3_FRAME_UNEXPECTED`. DATAGRAM capsules are delivered as datagrams, and DATAGRAM and unknown capsules larger than `max_capsule_size` are skipped instead of failing the stream.
+- **Initial Data Credit**: Sent `WT_MAX_DATA` as soon as a session can send capsules, so a peer of a session with a zero `initial_max_data` no longer has to send `WT_DATA_BLOCKED` first (Draft-17, Sec. 5.6).
+- **Credit Limits**: Clamped the limits sent in `WT_MAX_DATA` to 2^62-1 and in `WT_MAX_STREAMS` to 2^60, instead of exceeding the stream limit or ceasing to send `WT_MAX_DATA` near the data limit.
+- **Blocked Capsules**: Ignored `WT_DATA_BLOCKED` and `WT_STREAMS_BLOCKED` that do not report the current limit, instead of replenishing credit regardless of the threshold or reporting the peer as blocked (Draft-17, Sec. 5.6.3 & 5.6.5).
+- **Session Close After STOP_SENDING**: Delivered `SessionClosed` when the application closes a session whose CONNECT stream received `STOP_SENDING`.
+- **Terminated Session Retention**: Bounded the sessions waiting for the peer to end their CONNECT stream by `max_sessions`, stopping and removing the terminated session with the lowest ID once the limit is reached. A peer that never ended the stream could make a connection retain sessions up to the QUIC bidirectional stream limit.
+- **Closed Session Records**: Bounded the session IDs recorded after sessions close by `max_streams_bidi`. They were previously kept for the lifetime of the connection.
+- **Handshake Signatures**: Verified handshake signatures when server certificate verification is disabled, instead of accepting any signature.
+
 ## [0.23.1] - 2026-12-01
 
 This release adds the stream event reporting that all data sent on a stream has been acknowledged, drains sessions established after `GOAWAY`, and limits `WT_DATA_BLOCKED` to sessions with a stream waiting for credit. It additionally raises the Rust version required to build from source to 1.100.1.
@@ -1273,7 +1331,8 @@ This is a major release focused on enhancing runtime safety and modernizing the 
 - cryptography (>=45.0.4,<46.0.0) for SSL/TLS operations
 - typing-extensions (>=4.14.0,<5.0.0) for Python <3.10 support
 
-[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/wtransport/pywebtransport/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/wtransport/pywebtransport/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/wtransport/pywebtransport/compare/v0.22.1...v0.23.0
 [0.22.1]: https://github.com/wtransport/pywebtransport/compare/v0.22.0...v0.22.1

@@ -27,8 +27,6 @@ pub(super) struct Decoder {
     inner: Pin<Box<InnerDecoder>>,
 }
 
-unsafe impl Send for Decoder {}
-
 impl Decoder {
     pub(super) fn new() -> Self {
         let mut decoder = Self {
@@ -116,11 +114,11 @@ impl Decoder {
     }
 }
 
+unsafe impl Send for Decoder {}
+
 pub(super) struct Encoder {
     inner: Pin<Box<InnerEncoder>>,
 }
-
-unsafe impl Send for Encoder {}
 
 impl Encoder {
     pub(super) fn new() -> Self {
@@ -216,6 +214,8 @@ impl Encoder {
     }
 }
 
+unsafe impl Send for Encoder {}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum QpackError {
     DecoderError,
@@ -307,13 +307,6 @@ struct InnerEncoder {
     header_buffer: Vec<u8>,
 }
 
-impl Drop for InnerEncoder {
-    fn drop(&mut self) {
-        // SAFETY: lsqpack_enc_cleanup exclusively frees encoder-internal memory and invokes no callbacks.
-        unsafe { sys::lsqpack_enc_cleanup(&raw mut self.encoder) };
-    }
-}
-
 impl InnerEncoder {
     fn encode_single_header(&mut self, header: &mut lsxpack_header) -> Result<(), QpackError> {
         let header_offset = self.header_buffer.len();
@@ -347,6 +340,13 @@ impl InnerEncoder {
         }
 
         Ok(())
+    }
+}
+
+impl Drop for InnerEncoder {
+    fn drop(&mut self) {
+        // SAFETY: lsqpack_enc_cleanup exclusively frees encoder-internal memory and invokes no callbacks.
+        unsafe { sys::lsqpack_enc_cleanup(&raw mut self.encoder) };
     }
 }
 

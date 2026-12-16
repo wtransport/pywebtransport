@@ -20,12 +20,12 @@ from pywebtransport import (
     WebTransportServer,
     WebTransportSession,
 )
-from pywebtransport.utils import generate_server_cert, init_tracing
+from pywebtransport.utils import generate_certificate, init_tracing
 
-CERT_HOST: Final[str] = "localhost"
-CA_PATH: Final[Path] = Path(f"{CERT_HOST}_ca.crt")
-CERT_PATH: Final[Path] = Path(f"{CERT_HOST}.crt")
-KEY_PATH: Final[Path] = Path(f"{CERT_HOST}.key")
+CERTIFICATE_HOST: Final[str] = "localhost"
+CA_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}_ca.crt")
+CERTIFICATE_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}.crt")
+KEY_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}.key")
 
 SERVER_HOST: Final[str] = "::"
 SERVER_PORT: Final[int] = 4433
@@ -131,7 +131,7 @@ async def serve_session(*, session: WebTransportSession) -> None:
                         async for stream in session.incoming_bidirectional_streams():
                             task_group.create_task(coro=export_keying_material(stream=stream))
                 case "/protocol-negotiation":
-                    wt_available_protocols = session.wt_available_protocols or []
+                    wt_available_protocols = session.wt_available_protocols or ()
                     wt_protocol = next(
                         (protocol for protocol in ("chat-v2", "chat-v1") if protocol in wt_available_protocols), None
                     )
@@ -156,14 +156,16 @@ async def main() -> None:
     """Configure and start the WebTransport E2E test server."""
     logger.info("Starting WebTransport E2E Test Server...")
 
-    if not CERT_PATH.exists() or not KEY_PATH.exists():
-        logger.info("Generating server certificate for %s...", CERT_HOST)
-        generate_server_cert(host=CERT_HOST, ca_certs=str(CA_PATH), certfile=str(CERT_PATH), keyfile=str(KEY_PATH))
+    if not CERTIFICATE_PATH.exists() or not KEY_PATH.exists():
+        logger.info("Generating server certificate for %s...", CERTIFICATE_HOST)
+        generate_certificate(
+            host=CERTIFICATE_HOST, cafile=str(CA_PATH), certfile=str(CERTIFICATE_PATH), keyfile=str(KEY_PATH)
+        )
 
     config = ServerConfig(
         bind_host=SERVER_HOST,
         bind_port=SERVER_PORT,
-        certfile=str(CERT_PATH),
+        certfile=str(CERTIFICATE_PATH),
         keyfile=str(KEY_PATH),
     )
 

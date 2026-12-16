@@ -1,3 +1,0 @@
-# Utils API
-
-::: pywebtransport.utils

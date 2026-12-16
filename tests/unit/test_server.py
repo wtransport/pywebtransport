@@ -23,6 +23,7 @@ class TestWebTransportServer:
     def mock_controller(self, mocker: MockerFixture) -> Any:
         controller = mocker.create_autospec(spec=EndpointController, instance=True)
         controller.get_local_addresses.return_value = [("127.0.0.1", 4433)]
+        controller.is_running = True
         return controller
 
     @pytest.fixture
@@ -32,12 +33,12 @@ class TestWebTransportServer:
     @pytest.fixture
     def mock_server_config(self) -> ServerConfig:
         return ServerConfig(
+            max_connections=10,
+            max_idle_timeout=60.0,
             bind_host="127.0.0.1",
             bind_port=4433,
             certfile="cert.pem",
             keyfile="key.pem",
-            max_connections=10,
-            max_idle_timeout=60.0,
         )
 
     @pytest.fixture
@@ -85,7 +86,6 @@ class TestWebTransportServer:
 
         real_task = asyncio.create_task(coro=dummy_task())
         server._close_task = real_task
-        server._serving = True
 
         try:
             await server.close()
@@ -96,16 +96,7 @@ class TestWebTransportServer:
             except asyncio.CancelledError:
                 pass
 
-        assert server._serving is True
-
-    async def test_close_defensive_check_no_controller(self, server: WebTransportServer) -> None:
-        server._serving = True
-        server._controller = None
-
-        await server.close()
-
-        assert server.is_serving is False
-        assert server.is_closed
+        assert not server.is_closed
 
     async def test_close_idempotency(
         self, server: WebTransportServer, mock_endpoint_controller_class: Any, mock_controller: Any
@@ -131,13 +122,11 @@ class TestWebTransportServer:
             await server.close()
 
         assert server.is_closed
-        assert server._closing is False
         assert server._incoming_connections.get_nowait() is None
 
     async def test_close_with_finished_previous_close_task(
         self, server: WebTransportServer, mock_controller: Any, mocker: MockerFixture
     ) -> None:
-        server._serving = True
         server._controller = mock_controller
         done_task = mocker.create_autospec(spec=asyncio.Task, instance=True)
         done_task.done.return_value = True
@@ -147,6 +136,13 @@ class TestWebTransportServer:
 
         assert server._close_task is not done_task
         mock_controller.close.assert_awaited_once()
+
+    async def test_close_without_listen(self, server: WebTransportServer) -> None:
+        await server.close()
+
+        assert server.is_closed
+        assert not server.is_serving
+        assert server._incoming_connections.get_nowait() is None
 
     def test_create_connection_success(
         self, server: WebTransportServer, mock_connection_class: Any, mock_controller: Any
@@ -175,8 +171,20 @@ class TestWebTransportServer:
     def test_is_closed_default(self, server: WebTransportServer) -> None:
         assert not server.is_closed
 
+    async def test_listen_after_close_called_raises_error(
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any
+    ) -> None:
+        close_task = asyncio.create_task(coro=server.close())
+        await asyncio.sleep(delay=0)
+
+        with pytest.raises(expected_exception=ServerError, match="app_server validate failed"):
+            await server.listen()
+
+        await close_task
+        mock_endpoint_controller_class.assert_not_called()
+
     async def test_listen_after_close_raises_error(
-        self, server: WebTransportServer, mock_endpoint_controller_class: Any, mock_controller: Any
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any
     ) -> None:
         await server.listen()
         await server.close()
@@ -184,47 +192,94 @@ class TestWebTransportServer:
         with pytest.raises(expected_exception=ServerError, match="app_server validate failed"):
             await server.listen()
 
-    async def test_listen_cert_file_not_found(
-        self, server: WebTransportServer, mock_endpoint_controller_class: Any, mocker: MockerFixture
+    async def test_listen_cancelled_while_starting(
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any, mock_controller: Any
     ) -> None:
-        mock_endpoint_controller_class.side_effect = FileNotFoundError("cert missing")
+        async def mock_start() -> None:
+            await asyncio.Event().wait()
+
+        mock_controller.start.side_effect = mock_start
+        listen_task = asyncio.create_task(coro=server.listen())
+        await asyncio.sleep(delay=0)
+
+        listen_task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await listen_task
+
+        mock_controller.close.assert_awaited_once()
+        assert server._controller is None
+        assert not server.is_serving
+
+    async def test_listen_cert_file_not_found(
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any, mock_controller: Any
+    ) -> None:
+        mock_controller.start.side_effect = FileNotFoundError("cert missing")
 
         with pytest.raises(expected_exception=ServerError, match="sys_file open failed"):
             await server.listen()
 
     async def test_listen_generic_exception(
-        self, server: WebTransportServer, mock_endpoint_controller_class: Any, mocker: MockerFixture
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any, mock_controller: Any
     ) -> None:
-        mock_endpoint_controller_class.side_effect = Exception("generic error")
+        mock_controller.start.side_effect = Exception("generic error")
 
         with pytest.raises(expected_exception=ServerError, match="app_server open failed"):
             await server.listen()
 
-    async def test_listen_raises_error_if_already_closed(self, server: WebTransportServer) -> None:
-        server._closed = True
+        mock_controller.close.assert_awaited_once()
+        assert server._controller is None
+        assert not server.is_serving
+
+    async def test_listen_raises_error_if_already_closing(
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any, mock_controller: Any
+    ) -> None:
+        closing_event = asyncio.Event()
+        resume_event = asyncio.Event()
+
+        async def mock_start() -> None:
+            await closing_event.wait()
+            raise RuntimeError("rt validate failed")
+
+        async def mock_close() -> None:
+            if not closing_event.is_set():
+                closing_event.set()
+                await resume_event.wait()
+
+        mock_controller.start.side_effect = mock_start
+        mock_controller.close.side_effect = mock_close
+        listen_task = asyncio.create_task(coro=server.listen())
+        await asyncio.sleep(delay=0)
+        close_task = asyncio.create_task(coro=server.close())
+
+        with pytest.raises(expected_exception=ServerError, match="app_server open failed"):
+            await listen_task
 
         with pytest.raises(expected_exception=ServerError, match="app_server validate failed"):
             await server.listen()
 
-    async def test_listen_raises_error_if_already_closing(self, server: WebTransportServer) -> None:
-        server._closing = True
+        assert not server.is_closed
+        resume_event.set()
+        await close_task
+
+        mock_endpoint_controller_class.assert_called_once()
+        assert server.is_closed
+
+    async def test_listen_raises_error_if_already_serving(
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any
+    ) -> None:
+        await server.listen()
 
         with pytest.raises(expected_exception=ServerError, match="app_server validate failed"):
             await server.listen()
 
-    async def test_listen_raises_error_if_already_serving(self, server: WebTransportServer) -> None:
-        server._serving = True
-
-        with pytest.raises(expected_exception=ServerError, match="app_server validate failed"):
-            await server.listen()
+        mock_endpoint_controller_class.assert_called_once()
+        assert server.is_serving
 
     async def test_listen_success(
         self, server: WebTransportServer, mock_endpoint_controller_class: Any, mock_controller: Any
     ) -> None:
         await server.listen()
-
-        assert server.is_serving
-        assert server.local_addresses == [("127.0.0.1", 4433)]
 
         mock_endpoint_controller_class.assert_called_once()
         call_kwargs = mock_endpoint_controller_class.call_args.kwargs
@@ -232,6 +287,11 @@ class TestWebTransportServer:
         assert call_kwargs["is_client"] is False
 
         assert call_kwargs["connection_factory"] == server._create_connection
+
+        mock_controller.start.assert_awaited_once_with()
+        mock_controller.close.assert_not_awaited()
+        assert server.is_serving
+        assert server.local_addresses == [("127.0.0.1", 4433)]
 
     async def test_listen_success_no_addresses(
         self,
@@ -250,11 +310,7 @@ class TestWebTransportServer:
         spy_logger.assert_any_call("app_server open")
 
     async def test_listen_with_explicit_host_port(
-        self,
-        server: WebTransportServer,
-        mock_endpoint_controller_class: Any,
-        mock_controller: Any,
-        mocker: MockerFixture,
+        self, server: WebTransportServer, mock_endpoint_controller_class: Any
     ) -> None:
         await server.listen(host="1.2.3.4", port=9999)
 
@@ -269,12 +325,6 @@ class TestWebTransportServer:
         assert server.config.bind_host == "1.2.3.4"
         assert server.config.bind_port == 9999
         assert call_kwargs["connection_factory"] == server._create_connection
-
-    def test_local_addresses_empty(self, server: WebTransportServer, mock_controller: Any) -> None:
-        server._controller = mock_controller
-        mock_controller.get_local_addresses.return_value = []
-
-        assert server.local_addresses == []
 
     def test_local_addresses_no_controller(self, server: WebTransportServer) -> None:
         server._controller = None

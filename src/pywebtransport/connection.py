@@ -2,25 +2,40 @@
 
 from __future__ import annotations
 
+__all__: list[str] = ["ConnectionDiagnostics", "WebTransportConnection"]
+
 import asyncio
 import logging
-import weakref
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Self, cast
+from typing import Any, Final, Self, cast
 
 from pywebtransport._controller.controller import EndpointController
 from pywebtransport._controller.events import (
+    ConnectionEvent,
     ProtocolEvent,
+    SessionEvent,
+    StreamEvent,
+    UserCancelCreateSessionCommand,
     UserCloseConnection,
     UserCreateSession,
     UserDrainConnection,
     UserGetConnectionDiagnostics,
+    UserGetPeerCertificates,
 )
 from pywebtransport.config import ClientConfig, ServerConfig
 from pywebtransport.constants import ErrorCodes
-from pywebtransport.events import EventEmitter
+from pywebtransport.events import (
+    ConnectionClosed,
+    EventEmitter,
+    SessionClosed,
+    SessionPending,
+    SessionReady,
+    SessionRequestReceived,
+    StreamClosed,
+    StreamOpened,
+)
 from pywebtransport.exceptions import ConnectionError, SessionError, StreamError, TimeoutError
 from pywebtransport.session import WebTransportSession
 from pywebtransport.stream import (
@@ -31,17 +46,21 @@ from pywebtransport.stream import (
 )
 from pywebtransport.types import (
     Address,
+    CommandId,
     ConnectionHandle,
     ConnectionState,
     ErrorCode,
-    EventType,
     Headers,
     SessionId,
     StreamDirection,
     StreamId,
 )
 
-__all__: list[str] = ["ConnectionDiagnostics", "WebTransportConnection"]
+_STREAM_HANDLE_CLASSES: Final[Mapping[StreamDirection, type[WebTransportStream]]] = {
+    StreamDirection.BIDIRECTIONAL: WebTransportBidirectionalStream,
+    StreamDirection.RECEIVE_ONLY: WebTransportReceiveStream,
+    StreamDirection.SEND_ONLY: WebTransportSendStream,
+}
 
 _logger = logging.getLogger(name=__name__)
 
@@ -57,12 +76,16 @@ class ConnectionDiagnostics:
     connection_handle: ConnectionHandle
     is_client: bool
     local_goaway_sent: bool
+    peer_enable_connect_protocol: int
     peer_goaway_received: bool
+    peer_h3_datagram: int
     peer_initial_max_data: int
     peer_initial_max_streams_bidi: int
     peer_initial_max_streams_uni: int
+    peer_max_datagram_frame_size_received: bool
     peer_max_field_section_size: int | None
     peer_settings_received: bool
+    peer_wt_enabled: int
     state: ConnectionState
 
 
@@ -157,56 +180,21 @@ class WebTransportConnection:
         _logger.debug("wt_connection close connection_handle=%d", self.handle)
 
         try:
-            async with asyncio.timeout(delay=self.config.close_timeout):
-                await self._execute_request(
-                    event_factory=lambda request_id: UserCloseConnection(
-                        request_id=request_id, error_code=error_code, reason=reason
-                    )
+            await self._execute_command(
+                event_factory=lambda command_id: UserCloseConnection(
+                    command_id=command_id, error_code=error_code, reason=reason
                 )
-        except asyncio.TimeoutError:
-            pass
+            )
         except ConnectionError as e:
             if "channel closed" not in str(e):
                 _logger.warning("wt_connection close failed connection_handle=%d err=%s", self.handle, e)
         except Exception as e:
             _logger.warning("wt_connection close failed connection_handle=%d err=%s", self.handle, e)
 
-    async def close_gracefully(self) -> None:
-        """Terminate the connection gracefully."""
-        if self._is_closed:
-            return
-
-        _logger.debug("wt_connection drain connection_handle=%d", self.handle)
-
-        try:
-            async with asyncio.timeout(delay=self.config.close_timeout):
-                await self._execute_request(event_factory=lambda request_id: UserDrainConnection(request_id=request_id))
-
-                for session in self.sessions:
-                    if not session.is_closed:
-                        await session.events.wait_for(event_type=EventType.SESSION_CLOSED)
-        except asyncio.TimeoutError:
-            _logger.warning("wt_connection drain failed connection_handle=%d", self.handle)
-        except ConnectionError as e:
-            if "channel closed" not in str(e):
-                _logger.warning("wt_connection drain failed connection_handle=%d err=%s", self.handle, e)
-        except Exception as e:
-            _logger.warning("wt_connection drain failed connection_handle=%d err=%s", self.handle, e)
-        finally:
-            await self.close()
-
     async def create_session(
-        self,
-        *,
-        authority: str,
-        path: str,
-        headers: Headers | None = None,
-        wt_available_protocols: list[str] | None = None,
+        self, *, path: str, headers: Headers | None = None, wt_available_protocols: list[str] | None = None
     ) -> WebTransportSession:
         """Instantiate a session."""
-        if not self.is_client:
-            raise ConnectionError(message=f"wt_connection validate failed actual={self.is_client} expected=true")
-
         if self._is_closed:
             raise ConnectionError(
                 message=f"wt_connection resolve failed connection_handle={self.handle}", connection_handle=self.handle
@@ -215,15 +203,15 @@ class WebTransportConnection:
         try:
             return cast(
                 WebTransportSession,
-                await self._execute_request(
-                    event_factory=lambda request_id: UserCreateSession(
-                        request_id=request_id,
-                        authority=authority,
-                        path=path,
+                await self._execute_command(
+                    event_factory=lambda command_id: UserCreateSession(
+                        command_id=command_id,
                         headers=headers if headers is not None else {},
+                        path=path,
                         wt_available_protocols=wt_available_protocols,
                     ),
-                    resolver=self._resolve_session_handle,
+                    resolver=lambda session_id: self._session_handles[session_id],
+                    cancel_event_factory=lambda command_id: UserCancelCreateSessionCommand(command_id=command_id),
                 ),
             )
         except (ConnectionError, asyncio.CancelledError):
@@ -243,8 +231,8 @@ class WebTransportConnection:
             )
 
         try:
-            diagnostic_data: dict[str, Any] = await self._execute_request(
-                event_factory=lambda request_id: UserGetConnectionDiagnostics(request_id=request_id)
+            diagnostic_data: dict[str, Any] = await self._execute_command(
+                event_factory=lambda command_id: UserGetConnectionDiagnostics(command_id=command_id)
             )
         except (ConnectionError, asyncio.CancelledError):
             raise
@@ -257,6 +245,29 @@ class WebTransportConnection:
 
         return ConnectionDiagnostics(**diagnostic_data)
 
+    async def drain(self) -> None:
+        """Drain the connection."""
+        if self._is_closed:
+            raise ConnectionError(
+                message=f"wt_connection resolve failed connection_handle={self.handle}", connection_handle=self.handle
+            )
+
+        await self._execute_command(event_factory=lambda command_id: UserDrainConnection(command_id=command_id))
+
+    async def get_peer_certificates(self) -> list[bytes]:
+        """Return the peer certificates."""
+        if self._is_closed:
+            raise ConnectionError(
+                message=f"wt_connection resolve failed connection_handle={self.handle}", connection_handle=self.handle
+            )
+
+        return cast(
+            list[bytes],
+            await self._execute_command(
+                event_factory=lambda command_id: UserGetPeerCertificates(command_id=command_id)
+            ),
+        )
+
     async def incoming_sessions(self) -> AsyncGenerator[WebTransportSession, None]:
         """Yield incoming sessions until the connection is closed."""
         while True:
@@ -266,21 +277,90 @@ class WebTransportConnection:
                 return
             yield session
 
-    async def _dispatch_final_event(
-        self, *, emitter: EventEmitter, event_type: EventType, data: dict[str, Any]
-    ) -> None:
-        await emitter.emit(event_type=event_type, data=data)
-        await emitter.close()
+    def _emit_connection_event(self, *, event: ConnectionEvent) -> None:
+        if isinstance(event, ConnectionClosed):
+            self._handle_closed()
 
-    async def _execute_request(
-        self, *, event_factory: Callable[[int], ProtocolEvent], resolver: Callable[[Any], Any] | None = None
+        self.events._emit(event=event)
+
+    def _emit_session_event(self, *, event: SessionEvent) -> None:
+        if isinstance(event, (SessionPending, SessionRequestReceived)):
+            session = WebTransportSession(
+                session_id=event.session_id,
+                connection=self,
+                path=event.path,
+                headers=event.headers,
+                wt_available_protocols=event.wt_available_protocols,
+            )
+            self._session_handles[event.session_id] = session
+
+            if isinstance(event, SessionRequestReceived):
+                self._incoming_sessions.put_nowait(item=session)
+        else:
+            session = self._session_handles[event.session_id]
+
+            if isinstance(event, SessionClosed):
+                del self._session_handles[event.session_id]
+                session._handle_closed(
+                    response_headers=event.response_headers, status_code=event.status_code, error_code=event.error_code
+                )
+            elif isinstance(event, SessionReady):
+                session._handle_ready(
+                    response_headers=event.response_headers,
+                    wt_protocol=event.wt_protocol,
+                    status_code=event.status_code,
+                )
+
+            session.events._emit(event=event)
+
+        self.events._emit(event=event)
+
+    def _emit_stream_event(self, *, event: StreamEvent) -> None:
+        if isinstance(event, StreamOpened):
+            session = self._session_handles[event.session_id]
+            handle_class = _STREAM_HANDLE_CLASSES[event.direction]
+            stream = handle_class(stream_id=event.stream_id, session=session, is_peer_initiated=event.is_peer_initiated)
+            self._stream_handles[event.stream_id] = stream
+
+            session._handle_stream_opened(stream=stream)
+            session.events._emit(event=event)
+        else:
+            stream = self._stream_handles[event.stream_id]
+
+            if isinstance(event, StreamClosed):
+                del self._stream_handles[event.stream_id]
+                stream._handle_closed()
+
+            stream.events._emit(event=event)
+
+        self.events._emit(event=event)
+
+    async def _execute_command(
+        self,
+        *,
+        event_factory: Callable[[CommandId], ProtocolEvent],
+        resolver: Callable[[Any], Any] | None = None,
+        cancel_event_factory: Callable[[CommandId], ProtocolEvent] | None = None,
     ) -> Any:
-        def dispatch(request_id: int) -> None:
+        def dispatch(command_id: CommandId) -> None:
             self._controller.send_protocol_event(
-                handle=self.handle, request_id=request_id, event=event_factory(request_id)
+                handle=self.handle, command_id=command_id, event=event_factory(command_id)
             )
 
-        return await self._controller.execute_request(dispatcher=dispatch, resolver=resolver)
+        if cancel_event_factory is None:
+            return await self._controller.execute_command(dispatcher=dispatch, resolver=resolver)
+
+        def cancel(command_id: CommandId) -> None:
+            self._controller.send_protocol_event(
+                handle=self.handle, command_id=command_id, event=cancel_event_factory(command_id)
+            )
+
+        def release(handle: WebTransportSession | WebTransportSendStream) -> None:
+            self._controller.create_task(coro=self._release_handle(handle=handle))
+
+        return await self._controller.execute_command(
+            dispatcher=dispatch, resolver=resolver, canceller=cancel, releaser=release
+        )
 
     def _handle_closed(self) -> None:
         self._is_closed = True
@@ -293,174 +373,15 @@ class WebTransportConnection:
         self._incoming_sessions.put_nowait(item=None)
         _logger.info("wt_connection close connection_handle=%d", self.handle)
 
-    def _handle_event(self, *, event_type: EventType, data: dict[str, Any]) -> None:
+    async def _release_handle(self, *, handle: WebTransportSession | WebTransportSendStream) -> None:
+        if isinstance(handle, WebTransportSession):
+            await handle.close()
+            return
+
         try:
-            if "connection" not in data:
-                data["connection"] = weakref.proxy(self)
-
-            if "connection_handle" in data:
-                data["connection_handle"] = self.handle
-
-            if event_type == EventType.CONNECTION_CLOSED:
-                self._handle_closed()
-
-            if event_type in (EventType.SESSION_PENDING, EventType.SESSION_REQUEST_RECEIVED):
-                self._handle_session_event(event_type=event_type, data=data)
-
-            if event_type in (
-                EventType.SESSION_CLOSED,
-                EventType.SESSION_DATA_BLOCKED,
-                EventType.SESSION_DRAINING,
-                EventType.SESSION_MAX_DATA_UPDATED,
-                EventType.SESSION_MAX_STREAMS_BIDI_UPDATED,
-                EventType.SESSION_MAX_STREAMS_UNI_UPDATED,
-                EventType.SESSION_PENDING,
-                EventType.SESSION_READY,
-                EventType.SESSION_STREAMS_BLOCKED,
-            ):
-                self._route_session_event(event_type=event_type, data=data)
-            elif event_type == EventType.STREAM_OPENED:
-                self._handle_stream_event(event_type=event_type, data=data)
-            elif event_type in (
-                EventType.STREAM_ALL_DATA_COMMITTED,
-                EventType.STREAM_CLOSED,
-                EventType.STREAM_RESET_RECEIVED,
-                EventType.STREAM_STOP_SENDING_RECEIVED,
-            ):
-                self._route_stream_event(event_type=event_type, data=data)
-
-            if event_type == EventType.CONNECTION_CLOSED:
-                self._controller.create_task(
-                    coro=self._dispatch_final_event(emitter=self.events, event_type=event_type, data=data)
-                )
-            else:
-                self.events.emit_nowait(event_type=event_type, data=data)
-
-        except Exception as e:
-            raise ConnectionError.from_cause(
-                message=f"wt_connection receive failed connection_handle={self.handle}",
-                cause=e,
-                connection_handle=self.handle,
-            ) from e
-
-    def _handle_session_event(self, *, event_type: EventType, data: dict[str, Any]) -> None:
-        session_id = data.get("session_id")
-        if session_id is None:
-            return
-
-        if session_id not in self._session_handles:
-            path = data.get("path")
-            headers = data.get("headers")
-            wt_available_protocols = data.get("wt_available_protocols")
-
-            if path is not None and headers is not None:
-                session = WebTransportSession(
-                    session_id=session_id,
-                    connection=self,
-                    path=path,
-                    headers=headers,
-                    wt_available_protocols=wt_available_protocols,
-                )
-                self._session_handles[session_id] = session
-                data["session"] = session
-
-                if event_type == EventType.SESSION_REQUEST_RECEIVED:
-                    self._incoming_sessions.put_nowait(item=session)
-            else:
-                _logger.warning("wt_session validate failed session_id=%d", session_id)
-
-    def _handle_stream_event(self, *, event_type: EventType, data: dict[str, Any]) -> None:
-        stream_id = data.get("stream_id")
-        if stream_id is None:
-            return
-
-        session_id = data.get("session_id")
-        direction = data.get("direction")
-        is_peer_initiated = data.get("is_peer_initiated", False)
-
-        if session_id is not None and direction is not None and stream_id not in self._stream_handles:
-            session = self._session_handles.get(session_id)
-            if session is not None:
-                handle_class: type[WebTransportStream]
-                match direction:
-                    case StreamDirection.BIDIRECTIONAL:
-                        handle_class = WebTransportBidirectionalStream
-                    case StreamDirection.SEND_ONLY:
-                        handle_class = WebTransportSendStream
-                    case StreamDirection.RECEIVE_ONLY:
-                        handle_class = WebTransportReceiveStream
-                    case _:
-                        _logger.warning("wt_stream validate invalid actual=%s stream_id=%d", direction, stream_id)
-                        return
-
-                new_stream = handle_class(stream_id=stream_id, session=session, is_peer_initiated=is_peer_initiated)
-                self._stream_handles[stream_id] = new_stream
-                data["stream"] = new_stream
-
-                session._handle_stream_opened(stream=new_stream)
-                session.events.emit_nowait(event_type=event_type, data=data)
-            else:
-                _logger.warning("wt_session resolve failed session_id=%d stream_id=%d", session_id, stream_id)
-
-    def _resolve_session_handle(self, session_id: SessionId) -> WebTransportSession:
-        session_handle = self._session_handles.get(session_id)
-        if session_handle is None:
-            raise SessionError(message=f"wt_session resolve failed session_id={session_id}", session_id=session_id)
-        return session_handle
+            await handle.close(error_code=ErrorCodes.APP_NO_ERROR)
+        except (ConnectionError, StreamError) as e:
+            _logger.warning("wt_stream abort failed stream_id=%d err=%s", handle.stream_id, e, exc_info=True)
 
     def _resolve_stream_handle(self, stream_id: StreamId) -> WebTransportStream:
-        stream_handle = self._stream_handles.get(stream_id)
-        if stream_handle is None:
-            raise StreamError(message=f"wt_stream resolve failed stream_id={stream_id}", stream_id=stream_id)
-        return stream_handle
-
-    def _route_session_event(self, *, event_type: EventType, data: dict[str, Any]) -> None:
-        session_id = data.get("session_id")
-        if session_id is None:
-            return
-
-        session = self._session_handles.get(session_id)
-        if session is not None:
-            data["session"] = session
-
-            if event_type == EventType.SESSION_READY:
-                session._handle_ready(
-                    response_headers=data.get("response_headers"),
-                    wt_protocol=data.get("wt_protocol"),
-                    status_code=data.get("status_code"),
-                )
-
-            if event_type == EventType.SESSION_CLOSED:
-                self._session_handles.pop(session_id, None)
-                session._handle_closed(
-                    response_headers=data.get("response_headers"),
-                    status_code=data.get("status_code"),
-                    error_code=data.get("error_code"),
-                )
-                self._controller.create_task(
-                    coro=self._dispatch_final_event(emitter=session.events, event_type=event_type, data=data)
-                )
-            else:
-                session.events.emit_nowait(event_type=event_type, data=data)
-        else:
-            _logger.debug("wt_session resolve failed event=%s session_id=%d", event_type, session_id)
-
-    def _route_stream_event(self, *, event_type: EventType, data: dict[str, Any]) -> None:
-        stream_id = data.get("stream_id")
-        if stream_id is None:
-            return
-
-        stream = self._stream_handles.get(stream_id)
-        if stream is not None:
-            data["stream"] = stream
-
-            if event_type == EventType.STREAM_CLOSED:
-                self._stream_handles.pop(stream_id, None)
-                stream._handle_closed()
-                self._controller.create_task(
-                    coro=self._dispatch_final_event(emitter=stream.events, event_type=event_type, data=data)
-                )
-            else:
-                stream.events.emit_nowait(event_type=event_type, data=data)
-        else:
-            _logger.debug("wt_stream resolve failed event=%s stream_id=%d", event_type, stream_id)
+        return self._stream_handles[stream_id]

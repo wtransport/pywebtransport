@@ -11,27 +11,57 @@ use crate::common::constants::{
     ERR_H3_CLOSED_CRITICAL_STREAM, ERR_H3_DATAGRAM_ERROR, ERR_H3_EXCESSIVE_LOAD,
     ERR_H3_FRAME_ERROR, ERR_H3_FRAME_UNEXPECTED, ERR_H3_GENERAL_PROTOCOL_ERROR, ERR_H3_ID_ERROR,
     ERR_H3_INTERNAL_ERROR, ERR_H3_MESSAGE_ERROR, ERR_H3_MISSING_SETTINGS, ERR_H3_REQUEST_CANCELLED,
-    ERR_H3_REQUEST_REJECTED, ERR_H3_SETTINGS_ERROR, ERR_H3_STREAM_CREATION_ERROR,
-    ERR_QPACK_DECODER_STREAM_ERROR, ERR_QPACK_DECOMPRESSION_FAILED, ERR_QPACK_ENCODER_STREAM_ERROR,
-    ERR_WT_REQUIREMENTS_NOT_MET, H3_FRAME_TYPE_CANCEL_PUSH, H3_FRAME_TYPE_DATA,
+    ERR_H3_REQUEST_INCOMPLETE, ERR_H3_REQUEST_REJECTED, ERR_H3_SETTINGS_ERROR,
+    ERR_H3_STREAM_CREATION_ERROR, ERR_QPACK_DECODER_STREAM_ERROR, ERR_QPACK_DECOMPRESSION_FAILED,
+    ERR_QPACK_ENCODER_STREAM_ERROR, H3_FRAME_TYPE_CANCEL_PUSH, H3_FRAME_TYPE_DATA,
     H3_FRAME_TYPE_GOAWAY, H3_FRAME_TYPE_HEADERS, H3_FRAME_TYPE_MAX_PUSH_ID,
     H3_FRAME_TYPE_PUSH_PROMISE, H3_FRAME_TYPE_RESERVED_CONTINUATION, H3_FRAME_TYPE_RESERVED_PING,
     H3_FRAME_TYPE_RESERVED_PRIORITY, H3_FRAME_TYPE_RESERVED_WINDOW_UPDATE, H3_FRAME_TYPE_SETTINGS,
     H3_FRAME_TYPE_WT_STREAM, H3_STREAM_TYPE_CONTROL, H3_STREAM_TYPE_PUSH,
     H3_STREAM_TYPE_QPACK_DECODER, H3_STREAM_TYPE_QPACK_ENCODER, H3_STREAM_TYPE_WEBTRANSPORT,
-    QUIC_STREAM_TYPE_COUNT, QUIC_VARINT_LIMIT, SETTINGS_ENABLE_CONNECT_PROTOCOL,
-    SETTINGS_H3_DATAGRAM, SETTINGS_MAX_FIELD_SECTION_SIZE, SETTINGS_QPACK_BLOCKED_STREAMS,
+    HTTP_CAPSULE_TYPE_DATAGRAM, HTTP_CAPSULE_TYPE_WT_CLOSE_SESSION,
+    HTTP_CAPSULE_TYPE_WT_DATA_BLOCKED, HTTP_CAPSULE_TYPE_WT_DRAIN_SESSION,
+    HTTP_CAPSULE_TYPE_WT_MAX_DATA, HTTP_CAPSULE_TYPE_WT_MAX_STREAM_DATA,
+    HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_UNI,
+    HTTP_CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI,
+    HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI, QUIC_STREAM_TYPE_COUNT, QUIC_VARINT_LIMIT,
+    SETTINGS_ENABLE_CONNECT_PROTOCOL, SETTINGS_GREASE, SETTINGS_H3_DATAGRAM,
+    SETTINGS_MAX_FIELD_SECTION_SIZE, SETTINGS_QPACK_BLOCKED_STREAMS,
     SETTINGS_QPACK_MAX_TABLE_CAPACITY, SETTINGS_RESERVED_ENABLE_PUSH,
     SETTINGS_RESERVED_INITIAL_WINDOW_SIZE, SETTINGS_RESERVED_MAX_CONCURRENT_STREAMS,
     SETTINGS_RESERVED_MAX_FRAME_SIZE, SETTINGS_WT_ENABLED, SETTINGS_WT_INITIAL_MAX_DATA,
-    SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI, SETTINGS_WT_INITIAL_MAX_STREAMS_UNI, WT_UPGRADE_TOKEN,
+    SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI, SETTINGS_WT_INITIAL_MAX_STREAMS_UNI,
+    WT_CLOSE_REASON_SIZE_LIMIT, WT_UPGRADE_TOKEN,
 };
-use crate::common::types::{ErrorCode, Headers, RequestId, SessionId, StreamId};
+use crate::common::types::{CommandId, ErrorCode, Headers, SessionId, StreamId};
 use crate::protocol::events::{Effect, ProtocolEvent};
 use crate::protocol::qpack::{Decoder, Encoder, QpackError};
 use crate::protocol::utils;
 
 const SETTINGS_ENTRIES_LIMIT: usize = 64;
+
+#[derive(Clone, Debug)]
+pub(crate) enum H3Capsule {
+    CloseSession {
+        error_code: u32,
+        reason: String,
+    },
+    DataBlocked {
+        max_data: u64,
+    },
+    DrainSession,
+    MaxData {
+        max_data: u64,
+    },
+    MaxStreams {
+        is_unidirectional: bool,
+        max_streams: u64,
+    },
+    StreamsBlocked {
+        is_unidirectional: bool,
+        max_streams: u64,
+    },
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct H3Settings {
@@ -40,7 +70,6 @@ pub(crate) struct H3Settings {
     pub(crate) max_field_section_size: Option<u64>,
     pub(crate) qpack_blocked_streams: Option<u64>,
     pub(crate) qpack_max_table_capacity: Option<u64>,
-    pub(crate) unknown: Vec<(u64, u64)>,
     pub(crate) wt_enabled: Option<u64>,
     pub(crate) wt_initial_max_data: Option<u64>,
     pub(crate) wt_initial_max_streams_bidi: Option<u64>,
@@ -98,38 +127,38 @@ impl H3 {
 
     pub(super) fn close_request_stream(stream_id: StreamId) -> Vec<Effect> {
         vec![Effect::SendQuicStreamData {
-            stream_id,
             data: Bytes::new(),
             end_stream: true,
+            stream_id,
         }]
     }
 
-    pub(super) fn create_request_stream(request_id: RequestId) -> Vec<Effect> {
+    pub(super) fn create_request_stream(command_id: CommandId) -> Vec<Effect> {
         vec![Effect::CreateQuicStream {
-            request_id: Some(request_id),
-            session_id: None,
+            command_id: Some(command_id),
             is_unidirectional: false,
+            session_id: None,
         }]
     }
 
     pub(super) fn create_webtransport_stream(
         session_id: SessionId,
-        request_id: RequestId,
+        command_id: CommandId,
         is_unidirectional: bool,
     ) -> Vec<Effect> {
         vec![Effect::CreateQuicStream {
-            request_id: Some(request_id),
-            session_id: Some(session_id),
+            command_id: Some(command_id),
             is_unidirectional,
+            session_id: Some(session_id),
         }]
     }
 
     pub(super) fn get_max_datagram_size(
         session_id: SessionId,
-        request_id: RequestId,
+        command_id: CommandId,
     ) -> Vec<Effect> {
         vec![Effect::GetQuicMaxDatagramSize {
-            request_id,
+            command_id,
             header_length: utils::varint_length(session_id / 4),
         }]
     }
@@ -137,9 +166,9 @@ impl H3 {
     pub(super) fn handle_connection_established() -> Vec<Effect> {
         vec![
             Effect::CreateQuicStream {
-                request_id: None,
-                session_id: None,
+                command_id: None,
                 is_unidirectional: true,
+                session_id: None,
             };
             3
         ]
@@ -156,46 +185,44 @@ impl H3 {
                 Self::receive_datagram(data.clone(), &mut events).map(|()| Vec::new())
             }
             ProtocolEvent::QuicResetStreamReceived {
-                stream_id,
                 error_code,
-            } => self
-                .receive_reset_stream(*stream_id, *error_code, &mut events)
-                .map(|()| Vec::new()),
+                stream_id,
+            } => self.receive_reset_stream(*stream_id, *error_code, &mut events),
             ProtocolEvent::QuicStopSendingReceived {
-                stream_id,
                 error_code,
+                stream_id,
             } => self.receive_stop_sending(*stream_id, *error_code, &mut events),
             ProtocolEvent::QuicStreamBlocked {
-                request_id,
-                session_id,
+                command_id,
                 is_unidirectional,
+                session_id,
             } => Self::handle_stream_blocked(
-                *request_id,
+                *command_id,
                 *session_id,
                 *is_unidirectional,
                 &mut events,
             )
             .map(|()| Vec::new()),
             ProtocolEvent::QuicStreamCreated {
-                request_id,
-                stream_id,
-                session_id,
+                command_id,
                 is_unidirectional,
-            } => self.handle_stream_created(
-                *request_id,
+                session_id,
+                stream_id,
+            } => Ok(self.handle_stream_created(
+                *command_id,
                 *stream_id,
                 *session_id,
                 *is_unidirectional,
                 &mut events,
-            ),
+            )),
             ProtocolEvent::QuicStreamDataAcknowledged { stream_id } => {
                 self.handle_stream_data_acknowledged(*stream_id);
                 Ok(Vec::new())
             }
             ProtocolEvent::QuicStreamDataReceived {
-                stream_id,
                 data,
                 stream_ended,
+                stream_id,
             } => {
                 if utils::is_unidirectional_stream(*stream_id) {
                     self.receive_unidirectional_stream_data(
@@ -217,24 +244,32 @@ impl H3 {
             _ => Ok(Vec::new()),
         };
 
-        (
-            events,
-            result.unwrap_or_else(|error| match error {
-                H3Error::Connection { error_code, reason } => vec![Effect::CloseQuicConnection {
-                    error_code,
-                    reason: Some(reason.into()),
-                }],
-                H3Error::Stream {
-                    stream_id,
-                    error_code,
-                } => {
-                    debug!("h3_request_stream abort stream_id={stream_id}");
-                    let mut effects = self.reset_request_stream(stream_id, error_code);
-                    effects.extend(self.stop_request_stream(stream_id, error_code));
-                    effects
+        let effects = result.unwrap_or_else(|error| match error {
+            H3Error::Connection { error_code, reason } => vec![Effect::CloseQuicConnection {
+                error_code,
+                reason: Some(reason.into()),
+                timeout: None,
+            }],
+            H3Error::Stream {
+                error_code,
+                stream_id,
+            } => {
+                debug!("h3_request_stream abort stream_id={stream_id}");
+                if self.streams.get(&stream_id).is_some_and(|stream| {
+                    stream.is_connect_stream || (!self.is_client && !stream.headers_processed)
+                }) {
+                    events.push(ProtocolEvent::H3RequestStreamClosed {
+                        error_code: Some(error_code),
+                        stream_id,
+                    });
                 }
-            }),
-        )
+                let mut effects = self.reset_request_stream(stream_id, error_code);
+                effects.extend(self.stop_request_stream(stream_id, error_code));
+                effects
+            }
+        });
+
+        (events, effects)
     }
 
     pub(super) fn receive_capsule(&self, stream_id: StreamId) -> Vec<Effect> {
@@ -247,8 +282,8 @@ impl H3 {
         }
 
         vec![Effect::ReceiveQuicStreamData {
-            stream_id,
             max_size: 1,
+            stream_id,
         }]
     }
 
@@ -271,72 +306,43 @@ impl H3 {
         }
 
         vec![Effect::ResetQuicStream {
-            stream_id,
             error_code,
+            stream_id,
         }]
     }
 
     pub(super) fn send_capsule(
         stream_id: StreamId,
-        capsule_type: u64,
-        capsule_value: Bytes,
+        capsule: &H3Capsule,
         end_stream: bool,
     ) -> Vec<Effect> {
-        let mut capsule_header = BytesMut::with_capacity(16);
-
-        let frame_header = utils::write_varint(&mut capsule_header, capsule_type)
-            .and_then(|()| utils::write_varint(&mut capsule_header, capsule_value.len() as u64))
-            .and_then(|()| {
-                encode_frame_header(
-                    H3_FRAME_TYPE_DATA,
-                    capsule_header.len() + capsule_value.len(),
-                )
-            });
-
-        let Some(frame_header) = frame_header else {
-            debug!("wt_capsule encode failed stream_id={stream_id}");
-            return vec![Effect::CloseQuicConnection {
-                error_code: ERR_H3_INTERNAL_ERROR,
-                reason: Some("wt_capsule encode failed".into()),
-            }];
-        };
+        let frame_payload = encode_capsule(capsule);
+        let frame_header = encode_frame_header(H3_FRAME_TYPE_DATA, frame_payload.len());
 
         vec![
             Effect::SendQuicStreamData {
-                stream_id,
                 data: frame_header,
                 end_stream: false,
+                stream_id,
             },
             Effect::SendQuicStreamData {
-                stream_id,
-                data: capsule_header.freeze(),
-                end_stream: false,
-            },
-            Effect::SendQuicStreamData {
-                stream_id,
-                data: capsule_value,
+                data: frame_payload,
                 end_stream,
+                stream_id,
             },
         ]
     }
 
     pub(super) fn send_datagram(
         session_id: SessionId,
-        request_id: RequestId,
+        command_id: CommandId,
         data: Bytes,
     ) -> Vec<Effect> {
         let mut header = BytesMut::new();
-
-        if utils::write_varint(&mut header, session_id / 4).is_none() {
-            debug!("wt_datagram encode failed session_id={session_id}");
-            return vec![Effect::CloseQuicConnection {
-                error_code: ERR_H3_INTERNAL_ERROR,
-                reason: Some("wt_datagram encode failed".into()),
-            }];
-        }
+        utils::write_varint(&mut header, session_id / 4);
 
         vec![Effect::SendQuicDatagram {
-            request_id,
+            command_id,
             header: header.freeze(),
             payload: data,
         }]
@@ -355,11 +361,7 @@ impl H3 {
             let mut rejected_stream_ids: Vec<StreamId> = self
                 .streams
                 .iter()
-                .filter(|(_, stream)| {
-                    stream.is_request_stream
-                        && !stream.headers_processed
-                        && !stream.is_receive_terminal
-                })
+                .filter(|(_, stream)| stream.is_request_stream && !stream.headers_processed)
                 .map(|(&stream_id, _)| stream_id)
                 .collect();
             rejected_stream_ids.sort_unstable();
@@ -380,17 +382,8 @@ impl H3 {
         }
 
         let mut payload = BytesMut::with_capacity(8);
-
-        let header = utils::write_varint(&mut payload, self.local_goaway_identifier)
-            .and_then(|()| encode_frame_header(H3_FRAME_TYPE_GOAWAY, payload.len()));
-
-        let Some(header) = header else {
-            debug!("h3_goaway encode failed stream_id={control_stream_id}");
-            return vec![Effect::CloseQuicConnection {
-                error_code: ERR_H3_INTERNAL_ERROR,
-                reason: Some("h3_goaway encode failed".into()),
-            }];
-        };
+        utils::write_varint(&mut payload, self.local_goaway_identifier);
+        let header = encode_frame_header(H3_FRAME_TYPE_GOAWAY, payload.len());
 
         let mut frame = BytesMut::with_capacity(header.len() + payload.len());
         frame.put(header);
@@ -398,9 +391,9 @@ impl H3 {
 
         debug!("h3_goaway send");
         effects.push(Effect::SendQuicStreamData {
-            stream_id: control_stream_id,
             data: frame.freeze(),
             end_stream: false,
+            stream_id: control_stream_id,
         });
 
         effects
@@ -413,35 +406,29 @@ impl H3 {
         end_stream: bool,
     ) -> Vec<Effect> {
         let frame_payload = match self.encoder.encode(stream_id, headers) {
-            Ok(frame_payload) => Bytes::from(frame_payload),
             Err(e) => {
                 debug!("qpack_encoder encode failed stream_id={stream_id} err={e:?}");
                 return vec![Effect::CloseQuicConnection {
                     error_code: ERR_H3_INTERNAL_ERROR,
                     reason: Some("qpack_encoder encode failed".into()),
+                    timeout: None,
                 }];
             }
+            Ok(frame_payload) => Bytes::from(frame_payload),
         };
 
-        let Some(frame_header) = encode_frame_header(H3_FRAME_TYPE_HEADERS, frame_payload.len())
-        else {
-            debug!("h3_headers encode failed stream_id={stream_id}");
-            return vec![Effect::CloseQuicConnection {
-                error_code: ERR_H3_INTERNAL_ERROR,
-                reason: Some("h3_headers encode failed".into()),
-            }];
-        };
+        let frame_header = encode_frame_header(H3_FRAME_TYPE_HEADERS, frame_payload.len());
 
         vec![
             Effect::SendQuicStreamData {
-                stream_id,
                 data: frame_header,
                 end_stream: false,
+                stream_id,
             },
             Effect::SendQuicStreamData {
-                stream_id,
                 data: frame_payload,
                 end_stream,
+                stream_id,
             },
         ]
     }
@@ -465,8 +452,8 @@ impl H3 {
         }
 
         vec![Effect::StopQuicStream {
-            stream_id,
             error_code,
+            stream_id,
         }]
     }
 
@@ -593,11 +580,11 @@ impl H3 {
                             debug!(
                                 "h3_field_section validate exceeded limit={max_field_section_size} stream_id={stream_id}"
                             );
-                            return H3Error::Stream { stream_id, error_code: ERR_H3_MESSAGE_ERROR };
+                            return H3Error::Stream { error_code: ERR_H3_MESSAGE_ERROR, stream_id };
                         }
                         debug!("h3_headers decode invalid stream_id={stream_id} err={e:?}");
                         if matches!(e, QpackError::HeaderTooLong) {
-                            H3Error::Stream { stream_id, error_code: ERR_QPACK_DECOMPRESSION_FAILED }
+                            H3Error::Stream { error_code: ERR_QPACK_DECOMPRESSION_FAILED, stream_id }
                         } else {
                             H3Error::Connection { error_code: ERR_QPACK_DECOMPRESSION_FAILED, reason: "h3_headers decode invalid" }
                         }
@@ -639,7 +626,7 @@ impl H3 {
                 }
                 stream.headers_processed = true;
 
-                events.push(ProtocolEvent::H3HeadersReceived { stream_id, headers });
+                events.push(ProtocolEvent::H3HeadersReceived { headers, stream_id });
             }
             _ => {}
         }
@@ -648,12 +635,12 @@ impl H3 {
     }
 
     fn handle_stream_blocked(
-        request_id: Option<RequestId>,
+        command_id: Option<CommandId>,
         session_id: Option<SessionId>,
         is_unidirectional: bool,
         events: &mut Vec<ProtocolEvent>,
     ) -> Result<(), H3Error> {
-        let Some(request_id) = request_id else {
+        let Some(command_id) = command_id else {
             debug!("h3_stream create failed");
             return Err(H3Error::Connection {
                 error_code: ERR_H3_GENERAL_PROTOCOL_ERROR,
@@ -662,12 +649,12 @@ impl H3 {
         };
 
         events.push(match session_id {
+            None => ProtocolEvent::H3RequestStreamBlocked { command_id },
             Some(session_id) => ProtocolEvent::H3WebTransportStreamBlocked {
-                request_id,
-                session_id,
+                command_id,
                 is_unidirectional,
+                session_id,
             },
-            None => ProtocolEvent::H3RequestStreamBlocked { request_id },
         });
 
         Ok(())
@@ -675,25 +662,25 @@ impl H3 {
 
     fn handle_stream_created(
         &mut self,
-        request_id: Option<RequestId>,
+        command_id: Option<CommandId>,
         stream_id: StreamId,
         session_id: Option<SessionId>,
         is_unidirectional: bool,
         events: &mut Vec<ProtocolEvent>,
-    ) -> Result<Vec<Effect>, H3Error> {
-        match (request_id, session_id) {
+    ) -> Vec<Effect> {
+        match (command_id, session_id) {
             (None, _) => {
                 let (control_stream_id, encoder_stream_id) =
                     match (self.local_control_stream_id, self.local_encoder_stream_id) {
                         (None, _) => {
                             self.local_control_stream_id = Some(stream_id);
                             debug!("h3_control_stream create stream_id={stream_id}");
-                            return Ok(Vec::new());
+                            return Vec::new();
                         }
                         (Some(_), None) => {
                             self.local_encoder_stream_id = Some(stream_id);
                             debug!("qpack_encoder_stream create stream_id={stream_id}");
-                            return Ok(Vec::new());
+                            return Vec::new();
                         }
                         (Some(control_stream_id), Some(encoder_stream_id)) => {
                             (control_stream_id, encoder_stream_id)
@@ -703,43 +690,29 @@ impl H3 {
                 self.local_decoder_stream_id = Some(stream_id);
                 debug!("qpack_decoder_stream create stream_id={stream_id}");
 
-                let Some(settings_frame) = self.initialize_settings() else {
-                    debug!("h3_settings encode failed");
-                    return Err(H3Error::Connection {
-                        error_code: ERR_H3_INTERNAL_ERROR,
-                        reason: "h3_settings encode failed",
-                    });
-                };
+                let settings_frame = self.initialize_settings();
+                let [control_data, encoder_data, decoder_data] =
+                    Self::initialize_local_streams(&settings_frame);
 
-                let Some([control_data, encoder_data, decoder_data]) =
-                    Self::initialize_local_streams(&settings_frame)
-                else {
-                    debug!("h3_stream encode failed");
-                    return Err(H3Error::Connection {
-                        error_code: ERR_H3_INTERNAL_ERROR,
-                        reason: "h3_stream encode failed",
-                    });
-                };
-
-                Ok(vec![
+                vec![
                     Effect::SendQuicStreamData {
-                        stream_id: control_stream_id,
                         data: control_data,
                         end_stream: false,
+                        stream_id: control_stream_id,
                     },
                     Effect::SendQuicStreamData {
-                        stream_id: encoder_stream_id,
                         data: encoder_data,
                         end_stream: false,
+                        stream_id: encoder_stream_id,
                     },
                     Effect::SendQuicStreamData {
-                        stream_id,
                         data: decoder_data,
                         end_stream: false,
+                        stream_id,
                     },
-                ])
+                ]
             }
-            (Some(request_id), None) => {
+            (Some(command_id), None) => {
                 self.streams.insert(
                     stream_id,
                     H3Stream {
@@ -749,7 +722,7 @@ impl H3 {
                     },
                 );
                 events.push(ProtocolEvent::H3RequestStreamCreated {
-                    request_id,
+                    command_id,
                     stream_id,
                 });
 
@@ -758,46 +731,37 @@ impl H3 {
                     .is_some_and(|peer_goaway_identifier| stream_id >= peer_goaway_identifier)
                 {
                     events.push(ProtocolEvent::H3RequestStreamRejected { stream_id });
-                    return Ok(Vec::new());
+                    return Vec::new();
                 }
 
-                Ok(vec![Effect::ReceiveQuicStreamData {
-                    stream_id,
+                vec![Effect::ReceiveQuicStreamData {
                     max_size: 1,
-                }])
+                    stream_id,
+                }]
             }
-            (Some(request_id), Some(session_id)) => {
-                let mut buffer = BytesMut::with_capacity(16);
-
+            (Some(command_id), Some(session_id)) => {
                 let stream_type = if is_unidirectional {
                     H3_STREAM_TYPE_WEBTRANSPORT
                 } else {
                     H3_FRAME_TYPE_WT_STREAM
                 };
 
-                if utils::write_varint(&mut buffer, stream_type)
-                    .and_then(|()| utils::write_varint(&mut buffer, session_id))
-                    .is_none()
-                {
-                    debug!("wt_stream encode failed stream_id={stream_id}");
-                    return Err(H3Error::Connection {
-                        error_code: ERR_H3_INTERNAL_ERROR,
-                        reason: "wt_stream encode failed",
-                    });
-                }
+                let mut buffer = BytesMut::with_capacity(16);
+                utils::write_varint(&mut buffer, stream_type);
+                utils::write_varint(&mut buffer, session_id);
 
                 events.push(ProtocolEvent::H3WebTransportStreamCreated {
-                    request_id,
-                    stream_id,
-                    session_id,
+                    command_id,
                     is_unidirectional,
+                    session_id,
+                    stream_id,
                 });
 
-                Ok(vec![Effect::SendQuicStreamData {
-                    stream_id,
+                vec![Effect::SendQuicStreamData {
                     data: buffer.freeze(),
                     end_stream: false,
-                }])
+                    stream_id,
+                }]
             }
         }
     }
@@ -813,45 +777,44 @@ impl H3 {
         }
     }
 
-    fn initialize_local_streams(settings_frame: &Bytes) -> Option<[Bytes; 3]> {
+    fn initialize_local_streams(settings_frame: &Bytes) -> [Bytes; 3] {
         let mut control_data = BytesMut::new();
-        utils::write_varint(&mut control_data, H3_STREAM_TYPE_CONTROL)?;
+        utils::write_varint(&mut control_data, H3_STREAM_TYPE_CONTROL);
         control_data.extend_from_slice(settings_frame);
 
         let mut encoder_data = BytesMut::new();
-        utils::write_varint(&mut encoder_data, H3_STREAM_TYPE_QPACK_ENCODER)?;
+        utils::write_varint(&mut encoder_data, H3_STREAM_TYPE_QPACK_ENCODER);
 
         let mut decoder_data = BytesMut::new();
-        utils::write_varint(&mut decoder_data, H3_STREAM_TYPE_QPACK_DECODER)?;
+        utils::write_varint(&mut decoder_data, H3_STREAM_TYPE_QPACK_DECODER);
 
-        Some([
+        [
             control_data.freeze(),
             encoder_data.freeze(),
             decoder_data.freeze(),
-        ])
+        ]
     }
 
-    fn initialize_settings(&self) -> Option<Bytes> {
+    fn initialize_settings(&self) -> Bytes {
         let settings = H3Settings {
-            enable_connect_protocol: Some(1),
+            enable_connect_protocol: (!self.is_client).then_some(1),
             h3_datagram: Some(1),
             max_field_section_size: Some(self.max_field_section_size),
             qpack_blocked_streams: Some(0),
             qpack_max_table_capacity: Some(0),
-            wt_enabled: Some(1),
+            wt_enabled: (!self.is_client).then_some(1),
             wt_initial_max_data: Some(self.initial_max_data),
             wt_initial_max_streams_bidi: Some(self.initial_max_streams_bidi),
             wt_initial_max_streams_uni: Some(self.initial_max_streams_uni),
-            ..Default::default()
         };
-        let payload = encode_settings(&settings)?;
-        let header = encode_frame_header(H3_FRAME_TYPE_SETTINGS, payload.len())?;
+        let payload = encode_settings(&settings);
+        let header = encode_frame_header(H3_FRAME_TYPE_SETTINGS, payload.len());
 
         let mut frame = BytesMut::with_capacity(header.len() + payload.len());
         frame.put(header);
         frame.put(payload);
 
-        Some(frame.freeze())
+        frame.freeze()
     }
 
     fn parse_capsule(
@@ -861,6 +824,14 @@ impl H3 {
         events: &mut Vec<ProtocolEvent>,
     ) -> Result<(), H3Error> {
         let max_capsule_size = self.max_capsule_size;
+        let max_close_session_size = 4 + WT_CLOSE_REASON_SIZE_LIMIT;
+
+        let discarded = cmp::min(
+            usize::try_from(stream.capsule_discard_length).unwrap_or(usize::MAX),
+            stream.capsule_buffer.len(),
+        );
+        stream.capsule_buffer.advance(discarded);
+        stream.capsule_discard_length -= discarded as u64;
 
         let mut cursor = Cursor::new(&stream.capsule_buffer[..]);
         let Some(capsule_type) = utils::read_varint(&mut cursor) else {
@@ -869,26 +840,73 @@ impl H3 {
         let Some(capsule_length) = utils::read_varint(&mut cursor) else {
             return Ok(());
         };
+        let header_length = stream.capsule_buffer.len() - cursor.remaining();
 
-        if capsule_length > max_capsule_size {
-            debug!(
-                "wt_capsule validate exceeded actual={capsule_length} limit={max_capsule_size} stream_id={stream_id}"
-            );
-            return Err(H3Error::Stream {
-                stream_id,
-                error_code: ERR_H3_MESSAGE_ERROR,
-            });
+        match capsule_type {
+            HTTP_CAPSULE_TYPE_WT_CLOSE_SESSION => {
+                if capsule_length > max_close_session_size {
+                    debug!(
+                        "wt_capsule validate exceeded actual={capsule_length} limit={max_close_session_size} stream_id={stream_id}"
+                    );
+                    return Err(H3Error::Stream {
+                        error_code: ERR_H3_MESSAGE_ERROR,
+                        stream_id,
+                    });
+                }
+            }
+            HTTP_CAPSULE_TYPE_WT_DATA_BLOCKED
+            | HTTP_CAPSULE_TYPE_WT_MAX_DATA
+            | HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_BIDI
+            | HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_UNI
+            | HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI
+            | HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => {
+                if capsule_length > utils::varint_length(QUIC_VARINT_LIMIT) as u64 {
+                    debug!(
+                        "wt_capsule validate invalid actual={capsule_length} stream_id={stream_id}"
+                    );
+                    return Err(H3Error::Stream {
+                        error_code: ERR_H3_MESSAGE_ERROR,
+                        stream_id,
+                    });
+                }
+            }
+            HTTP_CAPSULE_TYPE_WT_DRAIN_SESSION => {
+                if capsule_length > 0 {
+                    debug!(
+                        "wt_capsule validate invalid actual={capsule_length} stream_id={stream_id}"
+                    );
+                    return Err(H3Error::Stream {
+                        error_code: ERR_H3_MESSAGE_ERROR,
+                        stream_id,
+                    });
+                }
+            }
+            HTTP_CAPSULE_TYPE_WT_MAX_STREAM_DATA | HTTP_CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED => {
+                debug!("wt_capsule validate invalid actual={capsule_type} stream_id={stream_id}");
+                return Err(H3Error::Stream {
+                    error_code: ERR_H3_MESSAGE_ERROR,
+                    stream_id,
+                });
+            }
+            _ => {
+                if capsule_length > max_capsule_size {
+                    debug!(
+                        "wt_capsule validate exceeded actual={capsule_length} limit={max_capsule_size} stream_id={stream_id}"
+                    );
+                    stream.capsule_buffer.advance(header_length);
+                    stream.capsule_discard_length = capsule_length;
+                    return Ok(());
+                }
+            }
         }
 
         let capsule_length = usize::try_from(capsule_length).map_err(|e| {
             debug!("wt_capsule convert failed expected=usize stream_id={stream_id} err={e:?}");
             H3Error::Stream {
-                stream_id,
                 error_code: ERR_H3_MESSAGE_ERROR,
+                stream_id,
             }
         })?;
-
-        let header_length = stream.capsule_buffer.len() - cursor.remaining();
 
         if stream.capsule_buffer.len() < header_length + capsule_length {
             return Ok(());
@@ -897,11 +915,15 @@ impl H3 {
         stream.capsule_buffer.advance(header_length);
         let capsule_value = stream.capsule_buffer.split_to(capsule_length).freeze();
 
-        events.push(ProtocolEvent::H3CapsuleReceived {
-            stream_id,
-            capsule_type,
-            capsule_value,
-        });
+        if capsule_type == HTTP_CAPSULE_TYPE_DATAGRAM {
+            events.push(ProtocolEvent::H3DatagramReceived {
+                data: capsule_value,
+                session_id: stream_id,
+            });
+        } else if let Some(capsule) = parse_capsule_value(stream_id, capsule_type, &capsule_value)?
+        {
+            events.push(ProtocolEvent::H3CapsuleReceived { capsule, stream_id });
+        }
 
         Ok(())
     }
@@ -1049,8 +1071,8 @@ impl H3 {
                             "h3_headers validate exceeded actual={payload_length} limit={max_field_section_size} stream_id={stream_id}"
                         );
                         return Err(H3Error::Stream {
-                            stream_id,
                             error_code: ERR_H3_MESSAGE_ERROR,
+                            stream_id,
                         });
                     }
                     H3_FRAME_TYPE_PUSH_PROMISE => {
@@ -1127,21 +1149,28 @@ impl H3 {
             });
         }
 
-        if stream_ended && stream.is_connect_stream {
-            if !stream.headers_processed {
-                debug!("h3_headers validate invalid stream_id={stream_id}");
-                return Err(H3Error::Stream {
-                    stream_id,
-                    error_code: ERR_H3_MESSAGE_ERROR,
-                });
-            }
-            if !stream.capsule_buffer.is_empty() {
-                debug!("wt_capsule validate invalid stream_id={stream_id}");
-                return Err(H3Error::Stream {
-                    stream_id,
-                    error_code: ERR_H3_MESSAGE_ERROR,
-                });
-            }
+        if stream_ended && !stream.headers_processed {
+            let error_code = if self.is_client {
+                ERR_H3_MESSAGE_ERROR
+            } else {
+                ERR_H3_REQUEST_INCOMPLETE
+            };
+            debug!("h3_headers validate invalid stream_id={stream_id}");
+            return Err(H3Error::Stream {
+                error_code,
+                stream_id,
+            });
+        }
+
+        if stream_ended
+            && stream.is_connect_stream
+            && (!stream.capsule_buffer.is_empty() || stream.capsule_discard_length > 0)
+        {
+            debug!("wt_capsule validate invalid stream_id={stream_id}");
+            return Err(H3Error::Stream {
+                error_code: ERR_H3_MESSAGE_ERROR,
+                stream_id,
+            });
         }
 
         Ok(())
@@ -1157,16 +1186,24 @@ impl H3 {
         let mut cursor = Cursor::new(&stream.buffer[..]);
 
         let Some(session_id) = utils::read_varint(&mut cursor) else {
-            if stream_ended {
+            if !stream_ended {
+                self.streams.insert(stream_id, stream);
+
+                return Ok(vec![Effect::ReceiveQuicStreamData {
+                    max_size: 1,
+                    stream_id,
+                }]);
+            }
+
+            if utils::is_unidirectional_stream(stream_id) {
                 return Ok(Vec::new());
             }
 
-            self.streams.insert(stream_id, stream);
-
-            return Ok(vec![Effect::ReceiveQuicStreamData {
-                stream_id,
-                max_size: 1,
-            }]);
+            debug!("h3_frame validate invalid stream_id={stream_id}");
+            return Err(H3Error::Connection {
+                error_code: ERR_H3_FRAME_ERROR,
+                reason: "h3_frame validate invalid",
+            });
         };
 
         if !utils::is_valid_session_id(session_id) {
@@ -1199,15 +1236,32 @@ impl H3 {
         stream.buffer.extend_from_slice(data);
         stream.is_receive_terminal = stream_ended;
 
+        let mut effects = Vec::new();
+
         if !stream.is_request_stream && stream.stream_type.is_none() {
             let mut cursor = Cursor::new(&stream.buffer[..]);
 
             match utils::read_varint(&mut cursor) {
+                None if !stream_ended => {
+                    self.streams.insert(stream_id, stream);
+
+                    return Ok(vec![Effect::ReceiveQuicStreamData {
+                        max_size: 1,
+                        stream_id,
+                    }]);
+                }
+                None if !stream.buffer.is_empty() => {
+                    debug!("h3_frame validate invalid stream_id={stream_id}");
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_ERROR,
+                        reason: "h3_frame validate invalid",
+                    });
+                }
                 Some(H3_FRAME_TYPE_WT_STREAM) => {
                     stream.buffer.clear();
                     stream.stream_type = Some(H3_STREAM_TYPE_WEBTRANSPORT);
                 }
-                Some(_) => {
+                _ => {
                     if self.is_client {
                         debug!("h3_stream validate invalid stream_id={stream_id}");
                         return Err(H3Error::Connection {
@@ -1222,24 +1276,14 @@ impl H3 {
                         debug!("h3_request_stream reject stream_id={stream_id}");
                         self.streams.insert(stream_id, stream);
 
-                        let mut effects =
-                            self.reset_request_stream(stream_id, ERR_H3_REQUEST_REJECTED);
+                        effects
+                            .extend(self.reset_request_stream(stream_id, ERR_H3_REQUEST_REJECTED));
                         effects
                             .extend(self.stop_request_stream(stream_id, ERR_H3_REQUEST_REJECTED));
                         return Ok(effects);
                     }
-                }
-                None => {
-                    if stream_ended {
-                        return Ok(Vec::new());
-                    }
 
-                    self.streams.insert(stream_id, stream);
-
-                    return Ok(vec![Effect::ReceiveQuicStreamData {
-                        stream_id,
-                        max_size: 1,
-                    }]);
+                    effects.push(Effect::ReceiveQuicStopSending { stream_id });
                 }
             }
         }
@@ -1250,13 +1294,7 @@ impl H3 {
 
         let event_count = events.len();
         if let Err(error) = self.parse_stream_data(stream_id, &mut stream, events, stream_ended) {
-            if let H3Error::Stream { error_code, .. } = error {
-                if stream.is_connect_stream {
-                    events.push(ProtocolEvent::H3RequestStreamClosed {
-                        stream_id,
-                        error_code: Some(error_code),
-                    });
-                }
+            if matches!(error, H3Error::Stream { .. }) {
                 self.streams.insert(stream_id, stream);
             }
             return Err(error);
@@ -1266,7 +1304,7 @@ impl H3 {
             debug!("h3_request_stream abort stream_id={stream_id}");
             self.streams.insert(stream_id, stream);
 
-            let mut effects = self.reset_request_stream(stream_id, ERR_H3_REQUEST_CANCELLED);
+            effects.extend(self.reset_request_stream(stream_id, ERR_H3_REQUEST_CANCELLED));
             effects.extend(self.stop_request_stream(stream_id, ERR_H3_REQUEST_CANCELLED));
             return Ok(effects);
         }
@@ -1275,18 +1313,24 @@ impl H3 {
             if stream.is_connect_stream {
                 debug!("wt_stream close stream_id={stream_id}");
                 events.push(ProtocolEvent::H3RequestStreamClosed {
-                    stream_id,
                     error_code: None,
+                    stream_id,
                 });
             }
             if !stream.is_send_terminal {
                 self.streams.insert(stream_id, stream);
             }
 
-            return Ok(Vec::new());
+            return Ok(effects);
         }
 
         let max_size = match stream.partial_frame {
+            None => 1,
+            Some((H3_FRAME_TYPE_DATA, remaining_length))
+                if stream.is_connect_stream && stream.capsule_discard_length > 0 =>
+            {
+                cmp::min(remaining_length as u64, stream.capsule_discard_length)
+            }
             Some((H3_FRAME_TYPE_DATA, remaining_length)) if stream.is_connect_stream => {
                 let mut cursor = Cursor::new(&stream.capsule_buffer[..]);
 
@@ -1300,18 +1344,23 @@ impl H3 {
                     })
             }
             Some((_, remaining_length)) => (remaining_length - stream.buffer.len()) as u64,
-            None => 1,
         };
         self.streams.insert(stream_id, stream);
 
-        if events.len() > event_count {
-            return Ok(Vec::new());
+        if events
+            .iter()
+            .skip(event_count)
+            .any(|event| !matches!(event, ProtocolEvent::H3DatagramReceived { .. }))
+        {
+            return Ok(effects);
         }
 
-        Ok(vec![Effect::ReceiveQuicStreamData {
-            stream_id,
+        effects.push(Effect::ReceiveQuicStreamData {
             max_size,
-        }])
+            stream_id,
+        });
+
+        Ok(effects)
     }
 
     fn receive_datagram(mut data: Bytes, events: &mut Vec<ProtocolEvent>) -> Result<(), H3Error> {
@@ -1337,7 +1386,7 @@ impl H3 {
         let header_length = data.len() - cursor.remaining();
 
         data.advance(header_length);
-        events.push(ProtocolEvent::H3DatagramReceived { session_id, data });
+        events.push(ProtocolEvent::H3DatagramReceived { data, session_id });
 
         Ok(())
     }
@@ -1347,7 +1396,7 @@ impl H3 {
         stream_id: StreamId,
         error_code: ErrorCode,
         events: &mut Vec<ProtocolEvent>,
-    ) -> Result<(), H3Error> {
+    ) -> Result<Vec<Effect>, H3Error> {
         let is_critical_stream = [
             self.peer_control_stream_id,
             self.peer_decoder_stream_id,
@@ -1364,25 +1413,42 @@ impl H3 {
         }
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
-            return Ok(());
+            return Ok(Vec::new());
         };
 
-        if !stream.is_request_stream {
+        if utils::is_unidirectional_stream(stream_id) {
             self.streams.remove(&stream_id);
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         stream.is_receive_terminal = true;
+
+        if !self.is_client && stream.stream_type.is_none() && !stream.headers_processed {
+            return Err(H3Error::Stream {
+                error_code: ERR_H3_REQUEST_INCOMPLETE,
+                stream_id,
+            });
+        }
+
+        if !stream.is_request_stream {
+            debug!("h3_stream abort stream_id={stream_id}");
+            self.streams.remove(&stream_id);
+            return Ok(vec![Effect::ResetQuicStream {
+                error_code: ERR_H3_STREAM_CREATION_ERROR,
+                stream_id,
+            }]);
+        }
+
         if stream.is_send_terminal {
             self.streams.remove(&stream_id);
         }
 
         events.push(ProtocolEvent::H3ResetStreamReceived {
-            stream_id,
             error_code,
+            stream_id,
         });
 
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn receive_stop_sending(
@@ -1414,14 +1480,25 @@ impl H3 {
             return Ok(Vec::new());
         };
 
+        if !self.is_client && !stream.headers_processed {
+            debug!("h3_request_stream reject stream_id={stream_id}");
+            events.push(ProtocolEvent::H3RequestStreamClosed {
+                error_code: Some(ERR_H3_REQUEST_REJECTED),
+                stream_id,
+            });
+            let mut effects = self.reset_request_stream(stream_id, error_code);
+            effects.extend(self.stop_request_stream(stream_id, ERR_H3_REQUEST_REJECTED));
+            return Ok(effects);
+        }
+
         if stream.is_receive_terminal {
             debug!("h3_request_stream abort stream_id={stream_id}");
             return Ok(self.reset_request_stream(stream_id, error_code));
         }
 
         events.push(ProtocolEvent::H3StopSendingReceived {
-            stream_id,
             error_code,
+            stream_id,
         });
 
         Ok(Vec::new())
@@ -1431,8 +1508,8 @@ impl H3 {
         self.streams.insert(stream_id, H3Stream::default());
 
         vec![Effect::ReceiveQuicStreamData {
-            stream_id,
             max_size: 1,
+            stream_id,
         }]
     }
 
@@ -1461,8 +1538,8 @@ impl H3 {
                 self.streams.insert(stream_id, stream);
 
                 return Ok(vec![Effect::ReceiveQuicStreamData {
-                    stream_id,
                     max_size: 1,
+                    stream_id,
                 }]);
             };
             stream.buffer.clear();
@@ -1489,8 +1566,8 @@ impl H3 {
                 _ => {
                     debug!("h3_stream validate invalid actual={stream_type} stream_id={stream_id}");
                     return Ok(vec![Effect::StopQuicStream {
-                        stream_id,
                         error_code: ERR_H3_STREAM_CREATION_ERROR,
+                        stream_id,
                     }]);
                 }
             }
@@ -1556,8 +1633,8 @@ impl H3 {
         self.streams.insert(stream_id, stream);
 
         Ok(vec![Effect::ReceiveQuicStreamData {
-            stream_id,
             max_size: u64::MAX,
+            stream_id,
         }])
     }
 
@@ -1608,8 +1685,8 @@ enum H3Error {
         reason: &'static str,
     },
     Stream {
-        stream_id: StreamId,
         error_code: ErrorCode,
+        stream_id: StreamId,
     },
 }
 
@@ -1617,6 +1694,7 @@ enum H3Error {
 struct H3Stream {
     buffer: BytesMut,
     capsule_buffer: BytesMut,
+    capsule_discard_length: u64,
     headers_processed: bool,
     is_connect_stream: bool,
     is_receive_terminal: bool,
@@ -1626,17 +1704,66 @@ struct H3Stream {
     stream_type: Option<u64>,
 }
 
-fn encode_frame_header(frame_type: u64, payload_length: usize) -> Option<Bytes> {
-    let mut buffer = BytesMut::with_capacity(16);
+fn encode_capsule(capsule: &H3Capsule) -> Bytes {
+    let mut capsule_value = BytesMut::new();
 
-    utils::write_varint(&mut buffer, frame_type)?;
+    let capsule_type = match capsule {
+        H3Capsule::CloseSession { error_code, reason } => {
+            capsule_value.reserve(4 + reason.len());
+            capsule_value.put_u32(*error_code);
+            capsule_value.put_slice(reason.as_bytes());
+            HTTP_CAPSULE_TYPE_WT_CLOSE_SESSION
+        }
+        H3Capsule::DataBlocked { max_data } => {
+            utils::write_varint(&mut capsule_value, *max_data);
+            HTTP_CAPSULE_TYPE_WT_DATA_BLOCKED
+        }
+        H3Capsule::DrainSession => HTTP_CAPSULE_TYPE_WT_DRAIN_SESSION,
+        H3Capsule::MaxData { max_data } => {
+            utils::write_varint(&mut capsule_value, *max_data);
+            HTTP_CAPSULE_TYPE_WT_MAX_DATA
+        }
+        H3Capsule::MaxStreams {
+            is_unidirectional,
+            max_streams,
+        } => {
+            utils::write_varint(&mut capsule_value, *max_streams);
+            if *is_unidirectional {
+                HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_UNI
+            } else {
+                HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_BIDI
+            }
+        }
+        H3Capsule::StreamsBlocked {
+            is_unidirectional,
+            max_streams,
+        } => {
+            utils::write_varint(&mut capsule_value, *max_streams);
+            if *is_unidirectional {
+                HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI
+            } else {
+                HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI
+            }
+        }
+    };
 
-    utils::write_varint(&mut buffer, payload_length as u64)?;
+    let mut buffer = BytesMut::with_capacity(16 + capsule_value.len());
+    utils::write_varint(&mut buffer, capsule_type);
+    utils::write_varint(&mut buffer, capsule_value.len() as u64);
+    buffer.put(capsule_value);
 
-    Some(buffer.freeze())
+    buffer.freeze()
 }
 
-fn encode_settings(settings: &H3Settings) -> Option<Bytes> {
+fn encode_frame_header(frame_type: u64, payload_length: usize) -> Bytes {
+    let mut buffer = BytesMut::with_capacity(16);
+    utils::write_varint(&mut buffer, frame_type);
+    utils::write_varint(&mut buffer, payload_length as u64);
+
+    buffer.freeze()
+}
+
+fn encode_settings(settings: &H3Settings) -> Bytes {
     let known: &[(u64, Option<u64>)] = &[
         (
             SETTINGS_QPACK_MAX_TABLE_CAPACITY,
@@ -1668,23 +1795,80 @@ fn encode_settings(settings: &H3Settings) -> Option<Bytes> {
     ];
 
     let mut buffer = BytesMut::with_capacity(128);
+    utils::write_varint(&mut buffer, SETTINGS_GREASE);
+    utils::write_varint(&mut buffer, 0);
 
     for &(identifier, value) in known {
         let Some(value) = value else { continue };
-        utils::write_varint(&mut buffer, identifier)?;
-        utils::write_varint(&mut buffer, value)?;
+        utils::write_varint(&mut buffer, identifier);
+        utils::write_varint(&mut buffer, value);
     }
 
-    for &(identifier, value) in &settings.unknown {
-        utils::write_varint(&mut buffer, identifier)?;
-        utils::write_varint(&mut buffer, value)?;
-    }
+    buffer.freeze()
+}
 
-    Some(buffer.freeze())
+fn parse_capsule_value(
+    stream_id: StreamId,
+    capsule_type: u64,
+    capsule_value: &[u8],
+) -> Result<Option<H3Capsule>, H3Error> {
+    let capsule = match capsule_type {
+        HTTP_CAPSULE_TYPE_WT_CLOSE_SESSION => {
+            let Some((error_code, reason)) = capsule_value.split_first_chunk() else {
+                debug!(
+                    "wt_capsule validate invalid actual={} stream_id={stream_id}",
+                    capsule_value.len()
+                );
+                return Err(H3Error::Stream {
+                    error_code: ERR_H3_MESSAGE_ERROR,
+                    stream_id,
+                });
+            };
+
+            let Ok(reason) = str::from_utf8(reason) else {
+                debug!(
+                    "wt_capsule validate invalid size={} stream_id={stream_id}",
+                    reason.len()
+                );
+                return Err(H3Error::Stream {
+                    error_code: ERR_H3_MESSAGE_ERROR,
+                    stream_id,
+                });
+            };
+
+            H3Capsule::CloseSession {
+                error_code: u32::from_be_bytes(*error_code),
+                reason: reason.to_owned(),
+            }
+        }
+        HTTP_CAPSULE_TYPE_WT_DATA_BLOCKED => H3Capsule::DataBlocked {
+            max_data: parse_varint_capsule_value(stream_id, capsule_value)?,
+        },
+        HTTP_CAPSULE_TYPE_WT_DRAIN_SESSION => H3Capsule::DrainSession,
+        HTTP_CAPSULE_TYPE_WT_MAX_DATA => H3Capsule::MaxData {
+            max_data: parse_varint_capsule_value(stream_id, capsule_value)?,
+        },
+        HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_BIDI | HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_UNI => {
+            H3Capsule::MaxStreams {
+                is_unidirectional: capsule_type == HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_UNI,
+                max_streams: parse_varint_capsule_value(stream_id, capsule_value)?,
+            }
+        }
+        HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI | HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI => {
+            H3Capsule::StreamsBlocked {
+                is_unidirectional: capsule_type == HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI,
+                max_streams: parse_varint_capsule_value(stream_id, capsule_value)?,
+            }
+        }
+        _ => return Ok(None),
+    };
+
+    Ok(Some(capsule))
 }
 
 fn parse_settings(data: &[u8]) -> Result<H3Settings, H3Error> {
     let mut settings = H3Settings::default();
+    let mut unknown_identifiers = Vec::new();
     let mut cursor = Cursor::new(data);
     let mut count = 0usize;
 
@@ -1736,18 +1920,14 @@ fn parse_settings(data: &[u8]) -> Result<H3Settings, H3Error> {
             SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI => &mut settings.wt_initial_max_streams_bidi,
             SETTINGS_WT_INITIAL_MAX_STREAMS_UNI => &mut settings.wt_initial_max_streams_uni,
             _ => {
-                if settings
-                    .unknown
-                    .iter()
-                    .any(|&(unknown_identifier, _)| unknown_identifier == identifier)
-                {
+                if unknown_identifiers.contains(&identifier) {
                     debug!("h3_settings validate invalid actual={identifier}");
                     return Err(H3Error::Connection {
                         error_code: ERR_H3_SETTINGS_ERROR,
                         reason: "h3_settings validate invalid",
                     });
                 }
-                settings.unknown.push((identifier, value));
+                unknown_identifiers.push(identifier);
                 count += 1;
                 continue;
             }
@@ -1765,6 +1945,31 @@ fn parse_settings(data: &[u8]) -> Result<H3Settings, H3Error> {
     }
 
     Ok(settings)
+}
+
+fn parse_varint_capsule_value(stream_id: StreamId, capsule_value: &[u8]) -> Result<u64, H3Error> {
+    let mut cursor = Cursor::new(capsule_value);
+
+    let varint = utils::read_varint(&mut cursor).ok_or_else(|| {
+        debug!("varint decode invalid stream_id={stream_id}");
+        H3Error::Stream {
+            error_code: ERR_H3_MESSAGE_ERROR,
+            stream_id,
+        }
+    })?;
+
+    if cursor.has_remaining() {
+        debug!(
+            "wt_capsule validate invalid actual={} stream_id={stream_id}",
+            capsule_value.len()
+        );
+        return Err(H3Error::Stream {
+            error_code: ERR_H3_MESSAGE_ERROR,
+            stream_id,
+        });
+    }
+
+    Ok(varint)
 }
 
 fn parse_varint_payload(data: &[u8]) -> Result<u64, H3Error> {
@@ -1807,31 +2012,31 @@ fn validate_request_headers(stream_id: StreamId, headers: &Headers) -> Result<()
         {
             debug!("h3_headers validate invalid stream_id={stream_id}");
             return Err(H3Error::Stream {
-                stream_id,
                 error_code: ERR_H3_MESSAGE_ERROR,
+                stream_id,
             });
         }
 
         if key.starts_with(b":") {
             let pseudo_header = match key {
-                b":method" => &mut method,
-                b":scheme" => &mut scheme,
                 b":authority" => &mut authority,
+                b":method" => &mut method,
                 b":path" => &mut path,
                 b":protocol" => &mut protocol,
+                b":scheme" => &mut scheme,
                 _ => {
                     debug!("h3_headers validate invalid stream_id={stream_id}");
                     return Err(H3Error::Stream {
-                        stream_id,
                         error_code: ERR_H3_MESSAGE_ERROR,
+                        stream_id,
                     });
                 }
             };
             if after_pseudo || pseudo_header.replace(value).is_some() {
                 debug!("h3_headers validate invalid stream_id={stream_id}");
                 return Err(H3Error::Stream {
-                    stream_id,
                     error_code: ERR_H3_MESSAGE_ERROR,
+                    stream_id,
                 });
             }
         } else {
@@ -1854,9 +2059,9 @@ fn validate_request_headers(stream_id: StreamId, headers: &Headers) -> Result<()
                 scheme.eq_ignore_ascii_case(b"http") || scheme.eq_ignore_ascii_case(b"https");
             let is_valid_authority = if is_http_uri {
                 let target_authority = match (authority, hosts.as_slice()) {
+                    (None, [host]) => Some(*host),
                     (Some(authority), []) => Some(authority),
                     (Some(authority), [host]) if *host == authority => Some(authority),
-                    (None, [host]) => Some(*host),
                     _ => None,
                 };
                 target_authority
@@ -1877,8 +2082,8 @@ fn validate_request_headers(stream_id: StreamId, headers: &Headers) -> Result<()
     if !is_valid_target || !method.is_some_and(utils::is_valid_token) {
         debug!("h3_headers validate invalid stream_id={stream_id}");
         return Err(H3Error::Stream {
-            stream_id,
             error_code: ERR_H3_MESSAGE_ERROR,
+            stream_id,
         });
     }
 
@@ -1898,8 +2103,8 @@ fn validate_response_headers(stream_id: StreamId, headers: &Headers) -> Result<(
         {
             debug!("h3_headers validate invalid stream_id={stream_id}");
             return Err(H3Error::Stream {
-                stream_id,
                 error_code: ERR_H3_MESSAGE_ERROR,
+                stream_id,
             });
         }
 
@@ -1907,8 +2112,8 @@ fn validate_response_headers(stream_id: StreamId, headers: &Headers) -> Result<(
             if after_pseudo || key != b":status" || status.replace(value).is_some() {
                 debug!("h3_headers validate invalid stream_id={stream_id}");
                 return Err(H3Error::Stream {
-                    stream_id,
                     error_code: ERR_H3_MESSAGE_ERROR,
+                    stream_id,
                 });
             }
         } else {
@@ -1922,8 +2127,8 @@ fn validate_response_headers(stream_id: StreamId, headers: &Headers) -> Result<(
     if !is_valid_status {
         debug!("h3_headers validate invalid stream_id={stream_id}");
         return Err(H3Error::Stream {
-            stream_id,
             error_code: ERR_H3_MESSAGE_ERROR,
+            stream_id,
         });
     }
 
@@ -1931,17 +2136,6 @@ fn validate_response_headers(stream_id: StreamId, headers: &Headers) -> Result<(
 }
 
 fn validate_settings(settings: &H3Settings, is_client: bool) -> Result<(), H3Error> {
-    if settings
-        .enable_connect_protocol
-        .is_some_and(|value| value != 1)
-    {
-        debug!("h3_settings validate invalid expected=enable_connect_protocol");
-        return Err(H3Error::Connection {
-            error_code: ERR_H3_SETTINGS_ERROR,
-            reason: "h3_settings validate invalid",
-        });
-    }
-
     if let Some(h3_datagram) = settings.h3_datagram
         && h3_datagram > 1
     {
@@ -1956,14 +2150,6 @@ fn validate_settings(settings: &H3Settings, is_client: bool) -> Result<(), H3Err
         debug!("h3_settings validate invalid expected=wt_enabled");
         return Err(H3Error::Connection {
             error_code: ERR_H3_SETTINGS_ERROR,
-            reason: "h3_settings validate invalid",
-        });
-    }
-
-    if settings.wt_enabled.unwrap_or(0) == 0 {
-        debug!("h3_settings validate invalid expected=wt_enabled");
-        return Err(H3Error::Connection {
-            error_code: ERR_WT_REQUIREMENTS_NOT_MET,
             reason: "h3_settings validate invalid",
         });
     }

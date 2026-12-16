@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__: list[str] = ["WebTransportServer"]
+
 import asyncio
 import dataclasses
 import logging
@@ -15,8 +17,6 @@ from pywebtransport.connection import WebTransportConnection
 from pywebtransport.exceptions import ServerError
 from pywebtransport.types import Address, ConnectionHandle
 
-__all__: list[str] = ["WebTransportServer"]
-
 _logger = logging.getLogger(name=__name__)
 
 
@@ -28,9 +28,7 @@ class WebTransportServer:
         self._config = config
 
         self._closed = False
-        self._closing = False
         self._incoming_connections: asyncio.Queue[WebTransportConnection | None] = asyncio.Queue()
-        self._serving = False
 
         self._close_task: asyncio.Task[None] | None = None
         self._controller: EndpointController | None = None
@@ -60,7 +58,7 @@ class WebTransportServer:
     @property
     def is_serving(self) -> bool:
         """Return True if the server is serving."""
-        return self._serving
+        return self._controller is not None and self._controller.is_running
 
     @property
     def local_addresses(self) -> list[Address]:
@@ -92,7 +90,7 @@ class WebTransportServer:
 
     async def listen(self, *, host: str | None = None, port: int | None = None) -> None:
         """Start listening for connections."""
-        if self._closed or self._closing or self._serving:
+        if self._close_task is not None or self._controller is not None:
             raise ServerError(message="app_server validate failed")
 
         if host is not None or port is not None:
@@ -100,14 +98,16 @@ class WebTransportServer:
             bind_port = port if port is not None else self._config.bind_port
             self._config = dataclasses.replace(self._config, bind_host=bind_host, bind_port=bind_port)
 
+        controller = EndpointController(
+            connection_factory=self._create_connection, config=self._config, is_client=False
+        )
+        self._controller = controller
+        success = False
+
         try:
-            controller = EndpointController(
-                connection_factory=self._create_connection, config=self._config, is_client=False
-            )
             await controller.start()
 
-            self._controller = controller
-            self._serving = True
+            success = True
 
             _logger.info("app_server open")
 
@@ -115,18 +115,18 @@ class WebTransportServer:
             raise ServerError(message="sys_file open failed") from e
         except Exception as e:
             raise ServerError.from_cause(message="app_server open failed", cause=e) from e
+        finally:
+            if not success:
+                self._controller = None
+                await controller.close()
 
     async def _close(self) -> None:
-        self._serving = False
-        self._closing = True
-
         try:
             if self._controller is not None:
                 await self._controller.close()
                 self._controller = None
         finally:
             self._incoming_connections.put_nowait(item=None)
-            self._closing = False
             self._closed = True
 
             _logger.info("app_server close")

@@ -103,7 +103,7 @@ ERR_WT_BUFFERED_STREAM_REJECTED: int
 ERR_WT_FLOW_CONTROL_ERROR: int
 ERR_WT_REQUIREMENTS_NOT_MET: int
 ERR_WT_SESSION_GONE: int
-H3_MIN_UNI_STREAM_COUNT: int
+H3_MIN_UNIDIRECTIONAL_STREAM_COUNT: int
 QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT: int
 QUIC_UDP_PAYLOAD_SIZE_LIMIT: int
 QUIC_VARINT_LIMIT: int
@@ -114,12 +114,18 @@ WT_STREAMS_LIMIT: int
 @final
 class Endpoint:
     def __new__(cls, *, config: ClientConfig | ServerConfig, is_client: bool, waker: Waker) -> Self: ...
+    def cancel_create_connection_command(self, *, command_id: int) -> None: ...
     def close(self) -> None: ...
-    def connect(
-        self, *, request_id: int, remote_address: tuple[str, int] | tuple[str, int, int, int], server_name: str
+    def create_connection(
+        self,
+        *,
+        command_id: int,
+        authority: str,
+        remote_addresses: list[tuple[str, int] | tuple[str, int, int, int]],
+        server_name: str,
     ) -> None: ...
     def get_local_addresses(self) -> list[tuple[str, int] | tuple[str, int, int, int]]: ...
-    def handle_protocol_event(self, *, handle: int, request_id: int, event: tuple[int, Any]) -> None: ...
+    def handle_protocol_event(self, *, handle: int, command_id: int, event: tuple[int, Any]) -> None: ...
     def poll_runtime_events(self) -> list[tuple[int, Any]]: ...
 
 @final
@@ -127,7 +133,7 @@ class Waker:
     def __new__(cls, *, fd: int) -> Self: ...
     def clear(self) -> None: ...
 
-def generate_server_cert(
-    *, host: str, ca_certs: str, certfile: str, keyfile: str, validity_days: int = 365
+def generate_certificate(
+    *, host: str, cafile: str, certfile: str, keyfile: str, is_client: bool, validity_days: int
 ) -> None: ...
 def init_tracing() -> None: ...

@@ -38,7 +38,7 @@ async def test_connection_timeout() -> bool:
     logger.info("-" * 50)
 
     unreachable_url = f"https://{SERVER_HOST}:9999/"
-    config = ClientConfig(verify_mode=ssl.CERT_NONE, connect_timeout=2.0)
+    config = ClientConfig(connect_timeout=2.0, verify_mode=ssl.CERT_NONE)
 
     logger.info("Attempting connection to unreachable server: %s", unreachable_url)
     start_time = time.time()
@@ -62,7 +62,7 @@ async def test_invalid_server_address() -> bool:
     logger.info("-" * 50)
 
     invalid_urls = ["https://invalid-hostname-for-testing.local/", "http://127.0.0.1:4433/"]
-    config = ClientConfig(verify_mode=ssl.CERT_NONE, connect_timeout=2.0)
+    config = ClientConfig(connect_timeout=2.0, verify_mode=ssl.CERT_NONE)
 
     try:
         async with WebTransportClient(config=config) as client:

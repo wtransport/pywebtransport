@@ -2,6 +2,161 @@
 
 ## Active
 
+### [KI-009] Protocol Compliance Gap due to Lack of Peer Transport Parameter Value Support
+
+- **Status**: Confirmed
+- **Component**: quinn-proto
+- **Version**: All
+- **Date Discovered**: 2026-12-04
+
+**Summary**
+
+The library does not detect a peer that advertises the `max_datagram_frame_size` transport parameter with a value of zero. This limitation originates from the underlying `quinn-proto` library, which does not expose the values of the transport parameters of the peer.
+
+**Symptoms**
+
+This issue does not produce direct error logs or crashes. A session is established with a peer that advertises the parameter with a value of zero, and every datagram sent on that session fails with `DatagramError`.
+
+**Root Cause Analysis**
+
+The WebTransport specification requires both endpoints to send the `max_datagram_frame_size` transport parameter with a value greater than zero, and forbids establishing sessions with a peer that does not. The underlying QUIC implementation keeps the transport parameters of the peer in internal state without an accessor. It reports only the maximum datagram size that can currently be sent, which is absent when the parameter was not advertised and is zero for every advertised value that does not exceed the frame overhead. A value of zero cannot be distinguished at the application layer.
+
+**Impact Assessment**
+
+- **Functionality**: A peer that does not advertise the parameter is detected: a client closes the connection with `WT_REQUIREMENTS_NOT_MET`, and a server rejects session requests with `H3_MESSAGE_ERROR`. Only a peer that advertises a value of zero is affected.
+- **Compliance**: Prevents complete alignment with the latest IETF WebTransport drafts.
+
+**Current Status & Resolution**
+
+- **Tracking**: Internal
+- **Strategy**: Monitoring upstream support for exposing the transport parameters of the peer. No application-layer workaround is available.
+
+---
+
+### [KI-008] Protocol Compliance Gap due to Lack of Stream Limit Query Support
+
+- **Status**: Confirmed
+- **Component**: quinn-proto
+- **Version**: All
+- **Date Discovered**: 2026-12-04
+
+**Summary**
+
+The library does not expose the QUIC connection-level stream limit. This limitation originates from the underlying `quinn-proto` library, which does not provide the cumulative number of streams the local endpoint is permitted to open.
+
+**Symptoms**
+
+This issue does not produce direct error logs or crashes. The symptom is a functional gap where applications cannot determine in advance whether creating a stream would succeed. A stream creation request that exceeds the limit waits until the peer raises it or `stream_create_timeout` elapses.
+
+**Root Cause Analysis**
+
+The WebTransport specification requires an implementation to expose the stream creation flow control state so that an application can determine whether creating a stream would succeed. The underlying QUIC implementation keeps the limit in internal state without an accessor, reports a limit increase without its value, and does not expose the transport parameters of the peer. This state cannot be derived at the application layer.
+
+**Impact Assessment**
+
+- **Functionality**: Stream creation functions correctly, and a limit increase is reported through the `ConnectionMaxStreamsBidiUpdated` and `ConnectionMaxStreamsUniUpdated` events. Scenarios requiring knowledge of the remaining stream credit before creating a stream are affected.
+- **Compliance**: Prevents complete alignment with the latest IETF WebTransport drafts.
+
+**Current Status & Resolution**
+
+- **Tracking**: Internal
+- **Strategy**: Monitoring upstream support for querying the stream limit. No application-layer workaround is available.
+
+---
+
+### [KI-007] Session Flow Control Credit Loss due to Lack of Stream Final Size Support
+
+- **Status**: Confirmed
+- **Component**: quinn-proto
+- **Version**: All
+- **Date Discovered**: 2026-10-19
+
+**Summary**
+
+Session flow control credit is permanently lost when a stream is terminated with unread data. This limitation originates from the underlying `quinn-proto` library, which does not expose the final size of a stream.
+
+**Symptoms**
+
+This issue does not produce direct error logs or crashes. On a session with negotiated flow control, the amount of data the peer is permitted to send decreases each time a stream is reset by the peer or stopped locally while data sent by the peer remains unread. Repeated occurrences can stall the session.
+
+**Root Cause Analysis**
+
+For streams that were reset, the WebTransport specification requires the QUIC stack to provide the final size of the stream, so that both endpoints agree on the session flow control credit it consumed. The underlying QUIC implementation reports a stream reset with its error code only and reports nothing for a stream that has been stopped. The bytes that were never read cannot be counted at the application layer.
+
+**Impact Assessment**
+
+- **Functionality**: Streams that are read to completion are unaffected. Sessions that frequently reset streams or stop receiving with unread data are affected.
+- **Compliance**: Prevents complete alignment with the latest IETF WebTransport drafts.
+
+**Current Status & Resolution**
+
+- **Tracking**: Internal
+- **Strategy**: Monitoring upstream support for exposing the final size of a stream. No application-layer workaround is available.
+
+---
+
+### [KI-006] Functional Gap due to Lack of Outgoing Datagram Expiration Support
+
+- **Status**: Confirmed
+- **Component**: quinn-proto
+- **Version**: All
+- **Date Discovered**: 2026-11-14
+
+**Summary**
+
+The library does not support dropping outgoing datagrams by age. This limitation originates from the underlying `quinn-proto` library, which bounds its datagram send buffer by size only.
+
+**Symptoms**
+
+This issue does not produce direct error logs or crashes. A datagram accepted for sending is transmitted regardless of how long it has been queued, so stale datagrams are still sent under congestion.
+
+**Root Cause Analysis**
+
+The WebTransport specification permits a sender to drop datagrams that have been queued for longer than a limit. Outgoing datagrams are queued inside the underlying QUIC implementation, which does not record when a datagram was queued and provides no interface to expire it. This queue is not visible to the application layer.
+
+**Impact Assessment**
+
+- **Functionality**: Datagram transmission functions correctly, and incoming datagrams can be expired through the `pending_datagram_ttl` configuration. Scenarios requiring time-bounded delivery of outgoing datagrams are affected.
+- **Compliance**: The capability is optional. Interoperability is unaffected.
+
+**Current Status & Resolution**
+
+- **Tracking**: Internal
+- **Strategy**: Monitoring upstream support for expiring queued datagrams. No application-layer workaround is available.
+
+---
+
+### [KI-005] Missing `errno` on Operating System Errors due to PyO3 Error Conversion
+
+- **Status**: Confirmed
+- **Component**: PyO3
+- **Version**: All
+- **Date Discovered**: 2026-11-28
+
+**Summary**
+
+Operating system errors raised from the native layer do not carry an error number. This limitation originates from the underlying `PyO3` library, which converts a Rust I/O error into a Python exception from its display text only.
+
+**Symptoms**
+
+An `OSError` raised by the library has its `errno` attribute set to `None`. The error number is present only within the message text.
+
+**Root Cause Analysis**
+
+The conversion provided by `PyO3` selects the Python exception class from the kind of the I/O error and constructs the exception with a single argument, the display text. The raw operating system error code is not passed.
+
+**Impact Assessment**
+
+- **Functionality**: The exception class and message are correct. Error handling that inspects `errno` is affected.
+- **Compliance**: None. Protocol behavior is unaffected.
+
+**Current Status & Resolution**
+
+- **Tracking**: Internal
+- **Strategy**: Monitoring upstream support for propagating the raw operating system error code. Error handling can match on the exception class.
+
+---
+
 ### [KI-004] Protocol Compliance Gap due to Lack of `RESET_STREAM_AT` Support
 
 - **Status**: Confirmed
@@ -15,16 +170,16 @@ The library does not support the `RESET_STREAM_AT` frame. This limitation origin
 
 **Symptoms**
 
-This issue does not produce direct error logs or crashes. The symptom is a functional gap in protocol compliance where applications cannot utilize reliable reset semantics to ensure delivery of specific bytes before stream termination.
+This issue does not produce direct error logs or crashes. The symptom is a functional gap in protocol compliance where applications cannot utilize reliable reset semantics to ensure delivery of specific bytes before stream termination. On a session with negotiated flow control, the number of streams the peer is permitted to open decreases each time the peer resets a stream intended for that session before its WebTransport stream header is read. Repeated occurrences can prevent the peer from opening further streams in the session.
 
 **Root Cause Analysis**
 
-The WebTransport specification mandates support for `RESET_STREAM_AT` to ensure predictable data delivery prior to stream reset. The underlying QUIC implementation adheres strictly to RFC 9000 and lacks support for this draft extension at the transport layer. This behavior cannot be emulated at the application layer.
+The WebTransport specification mandates support for `RESET_STREAM_AT` to ensure predictable data delivery prior to stream reset, and requires both endpoints to indicate that support by sending the `reset_stream_at` transport parameter. The underlying QUIC implementation adheres strictly to RFC 9000 and lacks support for this draft extension at the transport layer. The library therefore neither sends the transport parameter nor verifies that the peer sent it. This behavior cannot be emulated at the application layer. Because the library does not send the transport parameter, a peer can reset a stream only with `RESET_STREAM`, which can discard the WebTransport stream header that associates the stream with its session, so such a stream cannot be counted toward the stream limit of that session.
 
 **Impact Assessment**
 
-- **Functionality**: Standard stream termination (`RESET_STREAM`) functions correctly. Scenarios requiring at-least-once delivery semantics during abrupt stream termination are affected.
-- **Compliance**: Prevents complete alignment with the latest IETF WebTransport drafts.
+- **Functionality**: Standard stream termination (`RESET_STREAM`) functions correctly. Scenarios requiring at-least-once delivery semantics during abrupt stream termination, and sessions with negotiated flow control whose peer resets streams before their WebTransport stream header is read, are affected.
+- **Compliance**: Prevents complete alignment with the latest IETF WebTransport drafts. A peer that enforces the `reset_stream_at` transport parameter requirement does not establish sessions with the library.
 
 **Current Status & Resolution**
 

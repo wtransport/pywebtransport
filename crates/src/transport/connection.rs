@@ -10,24 +10,26 @@ use quinn_proto::{
     Connection as QuicConnection, ConnectionError as QuicConnectionError,
     ConnectionEvent as QuicConnectionEvent, Dir as QuicDir, EndpointEvent as QuicEndpointEvent,
     Event as QuicEvent, ReadError as QuicReadError, SendDatagramError as QuicSendDatagramError,
-    StreamEvent as QuicStreamEvent, StreamId as QuicStreamId, Transmit as QuicTransmit,
-    VarInt as QuicVarInt, WriteError as QuicWriteError,
+    Side as QuicSide, StreamEvent as QuicStreamEvent, StreamId as QuicStreamId,
+    Transmit as QuicTransmit, VarInt as QuicVarInt, WriteError as QuicWriteError,
 };
 use rustc_hash::FxHashMap;
+use rustls::pki_types::CertificateDer;
 use tracing::debug;
 
 use crate::common::constants::{
-    ERR_LIB_CONNECTION_STATE_ERROR, ERR_LIB_INTERNAL_ERROR, UDP_IPV4_PAYLOAD_SIZE_LIMIT,
+    ERR_LIB_CONNECTION_STATE_ERROR, ERR_LIB_INTERNAL_ERROR, QUIC_STREAM_DIRECTION_MASK,
+    QUIC_STREAM_INITIATOR_MASK, QUIC_STREAM_TYPE_COUNT, UDP_IPV4_PAYLOAD_SIZE_LIMIT,
 };
-use crate::common::types::{ErrorCode, ErrorSource};
+use crate::common::types::{ErrorCode, ErrorSource, StreamId};
 use crate::protocol::engine::WebTransportEngine;
-use crate::protocol::events::{Effect, ProtocolEvent, RequestResult};
+use crate::protocol::events::{CommandResult, Effect, ProtocolEvent};
 
 pub(super) struct TransportConnection {
     connection: QuicConnection,
-    early_event_ttl: Duration,
+    early_event_prune: Option<(Instant, Duration)>,
     engine: WebTransportEngine,
-    next_early_event_prune_time: Instant,
+    pending_close: Option<(Instant, Effect)>,
     pending_effects: VecDeque<Effect>,
     pending_receives: FxHashMap<QuicStreamId, u64>,
     send_buffers: FxHashMap<QuicStreamId, SendBuffer>,
@@ -37,14 +39,15 @@ impl TransportConnection {
     pub(super) fn new(
         connection: QuicConnection,
         engine: WebTransportEngine,
-        early_event_ttl: Duration,
+        early_event_ttl: Option<Duration>,
         now_instant: Instant,
     ) -> Self {
         Self {
             connection,
-            early_event_ttl,
+            early_event_prune: early_event_ttl
+                .map(|early_event_ttl| (now_instant + early_event_ttl, early_event_ttl)),
             engine,
-            next_early_event_prune_time: now_instant + early_event_ttl,
+            pending_close: None,
             pending_effects: VecDeque::new(),
             pending_receives: FxHashMap::default(),
             send_buffers: FxHashMap::default(),
@@ -74,15 +77,32 @@ impl TransportConnection {
     }
 
     pub(super) fn handle_timeout(&mut self, now: f64, now_instant: Instant) {
-        if now_instant >= self.next_early_event_prune_time {
+        if let Some((prune_time, early_event_ttl)) = self.early_event_prune
+            && now_instant >= prune_time
+        {
             self.dispatch_protocol_event(ProtocolEvent::InternalPruneEarlyEvents, now, now_instant);
 
-            self.next_early_event_prune_time = now_instant + self.early_event_ttl;
+            self.early_event_prune = Some((now_instant + early_event_ttl, early_event_ttl));
+        }
+
+        if let Some((_, effect)) = self
+            .pending_close
+            .take_if(|(close_time, _)| now_instant >= *close_time)
+        {
+            self.dispatch_effects(vec![effect], now, now_instant);
         }
 
         self.connection.handle_timeout(now_instant);
 
         self.process_quic_events(now, now_instant);
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.connection.is_closed()
+    }
+
+    pub(super) fn is_handshaking(&self) -> bool {
+        self.connection.is_handshaking()
     }
 
     pub(super) fn poll_effect(&mut self) -> Option<Effect> {
@@ -93,12 +113,19 @@ impl TransportConnection {
         self.connection.poll_endpoint_events()
     }
 
-    pub(super) fn poll_timeout(&mut self) -> Instant {
+    pub(super) fn poll_timeout(&mut self) -> Option<Instant> {
+        let close_time = self
+            .pending_close
+            .as_ref()
+            .map(|(close_time, _)| *close_time);
+        let prune_time = self.early_event_prune.map(|(prune_time, _)| prune_time);
+
         self.connection
             .poll_timeout()
-            .map_or(self.next_early_event_prune_time, |timeout| {
-                timeout.min(self.next_early_event_prune_time)
-            })
+            .into_iter()
+            .chain(close_time)
+            .chain(prune_time)
+            .min()
     }
 
     pub(super) fn poll_transmit(
@@ -139,18 +166,18 @@ impl TransportConnection {
 
         while let Some(chunk) = buffer.chunks.front_mut() {
             match stream.write(chunk) {
+                Err(QuicWriteError::Blocked) => {
+                    return None;
+                }
+                Err(QuicWriteError::ClosedStream | QuicWriteError::Stopped(_)) => {
+                    self.send_buffers.remove(&stream_id);
+                    return None;
+                }
                 Ok(written) if written == chunk.len() => {
                     buffer.chunks.pop_front();
                 }
                 Ok(written) => {
                     chunk.advance(written);
-                }
-                Err(QuicWriteError::Blocked) => {
-                    return None;
-                }
-                Err(QuicWriteError::Stopped(_) | QuicWriteError::ClosedStream) => {
-                    self.send_buffers.remove(&stream_id);
-                    return None;
                 }
             }
         }
@@ -173,18 +200,35 @@ impl TransportConnection {
     ) {
         for effect in effects {
             match effect {
-                Effect::CloseQuicConnection { error_code, reason } => {
+                Effect::CloseQuicConnection {
+                    error_code,
+                    reason,
+                    timeout,
+                } => {
                     if self.connection.is_closed() {
                         continue;
                     }
 
+                    if let Some(timeout) = timeout {
+                        self.pending_close = Some((
+                            now_instant + Duration::from_secs_f64(timeout),
+                            Effect::CloseQuicConnection {
+                                error_code,
+                                reason,
+                                timeout: None,
+                            },
+                        ));
+                        continue;
+                    }
+
+                    self.pending_close = None;
                     self.connection.close(
                         now_instant,
                         QuicVarInt::try_from(error_code).unwrap_or(QuicVarInt::from(0u32)),
                         match &reason {
+                            None => Bytes::new(),
                             Some(Cow::Borrowed(reason)) => Bytes::from_static(reason.as_bytes()),
                             Some(Cow::Owned(reason)) => Bytes::from(reason.clone()),
-                            None => Bytes::new(),
                         },
                     );
 
@@ -194,9 +238,9 @@ impl TransportConnection {
                     });
                 }
                 Effect::CreateQuicStream {
-                    request_id,
-                    session_id,
+                    command_id,
                     is_unidirectional,
+                    session_id,
                 } => {
                     let direction = if is_unidirectional {
                         QuicDir::Uni
@@ -206,56 +250,56 @@ impl TransportConnection {
 
                     if let Some(stream_id) = self.connection.streams().open(direction) {
                         event_queue.push_back(ProtocolEvent::QuicStreamCreated {
-                            request_id,
-                            stream_id: u64::from(stream_id),
-                            session_id,
+                            command_id,
                             is_unidirectional,
+                            session_id,
+                            stream_id: u64::from(stream_id),
                         });
                     } else {
                         event_queue.push_back(ProtocolEvent::QuicStreamBlocked {
-                            request_id,
-                            session_id,
+                            command_id,
                             is_unidirectional,
+                            session_id,
                         });
                     }
                 }
                 Effect::GetQuicMaxDatagramSize {
-                    request_id,
+                    command_id,
                     header_length,
                 } => {
                     let Some(max_size) = self.connection.datagrams().max_size() else {
-                        debug!("quic_datagram resolve failed request_id={request_id}");
-                        self.pending_effects.push_back(Effect::FailUserRequest {
-                            request_id,
-                            source: ErrorSource::Datagram,
+                        debug!("quic_datagram resolve failed command_id={command_id}");
+                        self.pending_effects.push_back(Effect::FailUserCommand {
+                            command_id,
                             error_code: None,
                             reason: "quic_datagram resolve failed".into(),
+                            source: ErrorSource::Datagram,
                         });
                         continue;
                     };
 
                     let Some(max_datagram_size) = max_size.checked_sub(header_length) else {
                         debug!(
-                            "quic_datagram resolve exceeded actual={header_length} limit={max_size} request_id={request_id}"
+                            "quic_datagram resolve exceeded actual={header_length} command_id={command_id} limit={max_size}"
                         );
-                        self.pending_effects.push_back(Effect::FailUserRequest {
-                            request_id,
-                            source: ErrorSource::Datagram,
+                        self.pending_effects.push_back(Effect::FailUserCommand {
+                            command_id,
                             error_code: None,
                             reason: "quic_datagram resolve exceeded".into(),
+                            source: ErrorSource::Datagram,
                         });
                         continue;
                     };
 
-                    self.pending_effects.push_back(Effect::CompleteUserRequest {
-                        request_id,
-                        result: RequestResult::MaxDatagramSize(max_datagram_size as u64),
+                    self.pending_effects.push_back(Effect::CompleteUserCommand {
+                        command_id,
+                        result: CommandResult::MaxDatagramSize(max_datagram_size as u64),
                     });
                 }
                 Effect::GetTlsKeyingMaterial {
-                    request_id,
-                    label,
+                    command_id,
                     context,
+                    label,
                     length,
                 } => {
                     let mut buffer = vec![0u8; length as usize];
@@ -264,32 +308,63 @@ impl TransportConnection {
                         label.as_bytes(),
                         &context,
                     ) {
-                        Ok(()) => {
-                            self.pending_effects.push_back(Effect::CompleteUserRequest {
-                                request_id,
-                                result: RequestResult::KeyingMaterial(Bytes::from(buffer)),
-                            });
-                        }
                         Err(e) => {
                             debug!("tls_keying_material resolve failed err={e:?}");
-                            self.pending_effects.push_back(Effect::FailUserRequest {
-                                request_id,
-                                source: ErrorSource::Session,
+                            self.pending_effects.push_back(Effect::FailUserCommand {
+                                command_id,
                                 error_code: Some(ERR_LIB_INTERNAL_ERROR),
                                 reason: "tls_keying_material resolve failed".into(),
+                                source: ErrorSource::Session,
+                            });
+                        }
+                        Ok(()) => {
+                            self.pending_effects.push_back(Effect::CompleteUserCommand {
+                                command_id,
+                                result: CommandResult::KeyingMaterial(Bytes::from(buffer)),
                             });
                         }
                     }
                 }
-                Effect::ReceiveQuicStreamData {
-                    stream_id,
-                    max_size,
-                } => {
-                    let Ok(stream_id) = QuicVarInt::try_from(stream_id) else {
-                        continue;
-                    };
+                Effect::GetTlsPeerCertificates { command_id } => {
+                    let peer_certificates = self
+                        .connection
+                        .crypto_session()
+                        .peer_identity()
+                        .and_then(|peer_identity| {
+                            peer_identity
+                                .downcast::<Vec<CertificateDer<'static>>>()
+                                .ok()
+                        })
+                        .map(|peer_certificates| {
+                            peer_certificates
+                                .iter()
+                                .map(|certificate| Bytes::copy_from_slice(certificate))
+                                .collect()
+                        })
+                        .unwrap_or_default();
 
-                    let stream_id = QuicStreamId::from(stream_id);
+                    self.pending_effects.push_back(Effect::CompleteUserCommand {
+                        command_id,
+                        result: CommandResult::PeerCertificates(peer_certificates),
+                    });
+                }
+                Effect::ReceiveQuicStopSending { stream_id } => {
+                    if let Ok(Some(error_code)) = self
+                        .connection
+                        .send_stream(quic_stream_id(stream_id))
+                        .stopped()
+                    {
+                        event_queue.push_back(ProtocolEvent::QuicStopSendingReceived {
+                            error_code: error_code.into_inner(),
+                            stream_id,
+                        });
+                    }
+                }
+                Effect::ReceiveQuicStreamData {
+                    max_size,
+                    stream_id,
+                } => {
+                    let stream_id = quic_stream_id(stream_id);
                     self.pending_receives.insert(stream_id, max_size);
 
                     if let Some(event) = self.receive_stream_data(stream_id) {
@@ -297,14 +372,10 @@ impl TransportConnection {
                     }
                 }
                 Effect::ResetQuicStream {
-                    stream_id,
                     error_code,
+                    stream_id,
                 } => {
-                    let Ok(stream_id) = QuicVarInt::try_from(stream_id) else {
-                        continue;
-                    };
-
-                    let stream_id = QuicStreamId::from(stream_id);
+                    let stream_id = quic_stream_id(stream_id);
                     let error_code =
                         QuicVarInt::try_from(error_code).unwrap_or(QuicVarInt::from(0u32));
                     let mut stream = self.connection.send_stream(stream_id);
@@ -313,16 +384,59 @@ impl TransportConnection {
 
                     self.send_buffers.remove(&stream_id);
                 }
+                Effect::SendQuicDatagram {
+                    command_id,
+                    header,
+                    payload,
+                } => {
+                    let mut buffer = BytesMut::with_capacity(header.len() + payload.len());
+                    buffer.put(header);
+                    buffer.put(payload);
+                    match self.connection.datagrams().send(buffer.freeze(), false) {
+                        Err(e) => {
+                            let reason = match e {
+                                QuicSendDatagramError::Blocked(_) => {
+                                    debug!(
+                                        "quic_datagram send exhausted command_id={command_id} err={e:?}"
+                                    );
+                                    "quic_datagram send exhausted"
+                                }
+                                QuicSendDatagramError::Disabled
+                                | QuicSendDatagramError::UnsupportedByPeer => {
+                                    debug!(
+                                        "quic_datagram send failed command_id={command_id} err={e:?}"
+                                    );
+                                    "quic_datagram send failed"
+                                }
+                                QuicSendDatagramError::TooLarge => {
+                                    debug!(
+                                        "quic_datagram send exceeded command_id={command_id} err={e:?}"
+                                    );
+                                    "quic_datagram send exceeded"
+                                }
+                            };
+
+                            self.pending_effects.push_back(Effect::FailUserCommand {
+                                command_id,
+                                error_code: None,
+                                reason: reason.into(),
+                                source: ErrorSource::Datagram,
+                            });
+                        }
+                        Ok(()) => {
+                            self.pending_effects.push_back(Effect::CompleteUserCommand {
+                                command_id,
+                                result: CommandResult::None,
+                            });
+                        }
+                    }
+                }
                 Effect::SendQuicStreamData {
-                    stream_id,
                     data,
                     end_stream,
+                    stream_id,
                 } => {
-                    let Ok(stream_id) = QuicVarInt::try_from(stream_id) else {
-                        continue;
-                    };
-
-                    let stream_id = QuicStreamId::from(stream_id);
+                    let stream_id = quic_stream_id(stream_id);
                     let buffer = self.send_buffers.entry(stream_id).or_default();
 
                     if !data.is_empty() {
@@ -337,62 +451,11 @@ impl TransportConnection {
                         event_queue.push_back(event);
                     }
                 }
-                Effect::SendQuicDatagram {
-                    request_id,
-                    header,
-                    payload,
-                } => {
-                    let mut buffer = BytesMut::with_capacity(header.len() + payload.len());
-                    buffer.put(header);
-                    buffer.put(payload);
-                    match self.connection.datagrams().send(buffer.freeze(), false) {
-                        Ok(()) => {
-                            self.pending_effects.push_back(Effect::CompleteUserRequest {
-                                request_id,
-                                result: RequestResult::None,
-                            });
-                        }
-                        Err(e) => {
-                            let reason = match e {
-                                QuicSendDatagramError::Blocked(_) => {
-                                    debug!(
-                                        "quic_datagram send exhausted request_id={request_id} err={e:?}"
-                                    );
-                                    "quic_datagram send exhausted"
-                                }
-                                QuicSendDatagramError::Disabled
-                                | QuicSendDatagramError::UnsupportedByPeer => {
-                                    debug!(
-                                        "quic_datagram send failed request_id={request_id} err={e:?}"
-                                    );
-                                    "quic_datagram send failed"
-                                }
-                                QuicSendDatagramError::TooLarge => {
-                                    debug!(
-                                        "quic_datagram send exceeded request_id={request_id} err={e:?}"
-                                    );
-                                    "quic_datagram send exceeded"
-                                }
-                            };
-
-                            self.pending_effects.push_back(Effect::FailUserRequest {
-                                request_id,
-                                source: ErrorSource::Datagram,
-                                error_code: None,
-                                reason: reason.into(),
-                            });
-                        }
-                    }
-                }
                 Effect::StopQuicStream {
-                    stream_id,
                     error_code,
+                    stream_id,
                 } => {
-                    let Ok(stream_id) = QuicVarInt::try_from(stream_id) else {
-                        continue;
-                    };
-
-                    let stream_id = QuicStreamId::from(stream_id);
+                    let stream_id = quic_stream_id(stream_id);
                     let error_code =
                         QuicVarInt::try_from(error_code).unwrap_or(QuicVarInt::from(0u32));
                     self.pending_receives.remove(&stream_id);
@@ -409,8 +472,13 @@ impl TransportConnection {
         while let Some(event) = self.connection.poll() {
             match event {
                 QuicEvent::Connected => {
+                    let max_datagram_frame_size_received =
+                        self.connection.datagrams().max_size().is_some();
+
                     self.dispatch_protocol_event(
-                        ProtocolEvent::QuicConnectionEstablished,
+                        ProtocolEvent::QuicConnectionEstablished {
+                            max_datagram_frame_size_received,
+                        },
                         now,
                         now_instant,
                     );
@@ -427,6 +495,7 @@ impl TransportConnection {
                         QuicConnectionError::TransportError(e) => u64::from(e.code),
                     };
 
+                    self.pending_close = None;
                     self.dispatch_protocol_event(
                         ProtocolEvent::QuicConnectionClosed {
                             error_code,
@@ -480,8 +549,8 @@ impl TransportConnection {
                     self.send_buffers.remove(&stream_id);
                     self.dispatch_protocol_event(
                         ProtocolEvent::QuicStopSendingReceived {
-                            stream_id: u64::from(stream_id),
                             error_code: error_code.into_inner(),
+                            stream_id: u64::from(stream_id),
                         },
                         now,
                         now_instant,
@@ -530,20 +599,20 @@ impl TransportConnection {
 
         while data_length < max_size {
             match chunks_reader.next(max_size - data_length) {
-                Ok(Some(chunk)) => {
-                    data_length += chunk.bytes.len();
-                    chunks.push(chunk.bytes);
-                }
-                Ok(None) => {
-                    stream_ended = true;
+                Err(QuicReadError::Blocked) => {
                     break;
                 }
                 Err(QuicReadError::Reset(error_code)) => {
                     reset_error_code = Some(error_code.into_inner());
                     break;
                 }
-                Err(QuicReadError::Blocked) => {
+                Ok(None) => {
+                    stream_ended = true;
                     break;
+                }
+                Ok(Some(chunk)) => {
+                    data_length += chunk.bytes.len();
+                    chunks.push(chunk.bytes);
                 }
             }
         }
@@ -554,8 +623,8 @@ impl TransportConnection {
             self.pending_receives.remove(&stream_id);
 
             return Some(ProtocolEvent::QuicResetStreamReceived {
-                stream_id: u64::from(stream_id),
                 error_code,
+                stream_id: u64::from(stream_id),
             });
         }
 
@@ -576,9 +645,9 @@ impl TransportConnection {
         };
 
         Some(ProtocolEvent::QuicStreamDataReceived {
-            stream_id: u64::from(stream_id),
             data,
             stream_ended,
+            stream_id: u64::from(stream_id),
         })
     }
 }
@@ -587,6 +656,21 @@ impl TransportConnection {
 struct SendBuffer {
     chunks: VecDeque<Bytes>,
     end_stream: bool,
+}
+
+fn quic_stream_id(stream_id: StreamId) -> QuicStreamId {
+    let initiator = if (stream_id & QUIC_STREAM_INITIATOR_MASK) == 0 {
+        QuicSide::Client
+    } else {
+        QuicSide::Server
+    };
+    let direction = if (stream_id & QUIC_STREAM_DIRECTION_MASK) == 0 {
+        QuicDir::Bi
+    } else {
+        QuicDir::Uni
+    };
+
+    QuicStreamId::new(initiator, direction, stream_id / QUIC_STREAM_TYPE_COUNT)
 }
 
 #[cfg(test)]

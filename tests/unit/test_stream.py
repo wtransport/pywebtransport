@@ -80,7 +80,7 @@ class TestWebTransportStream:
         return WebTransportStream(stream_id=1, session=mock_session, is_peer_initiated=False)
 
     async def test_diagnose_cancelled(self, stream: WebTransportStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = asyncio.CancelledError()
+        mock_connection._execute_command.side_effect = asyncio.CancelledError()
 
         with pytest.raises(expected_exception=asyncio.CancelledError):
             await stream.diagnose()
@@ -91,23 +91,23 @@ class TestWebTransportStream:
         with pytest.raises(expected_exception=StreamError, match="wt_stream resolve failed"):
             await stream.diagnose()
 
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_diagnose_connection_error(self, stream: WebTransportStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ConnectionError(message="closed")
+        mock_connection._execute_command.side_effect = ConnectionError(message="closed")
 
         with pytest.raises(expected_exception=ConnectionError):
             await stream.diagnose()
 
     async def test_diagnose_generic_error(self, stream: WebTransportStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ValueError("fail")
+        mock_connection._execute_command.side_effect = ValueError("fail")
 
         with pytest.raises(expected_exception=StreamError, match="wt_stream resolve failed"):
             await stream.diagnose()
 
     async def test_diagnose_stream_error(self, stream: WebTransportStream, mock_connection: Any) -> None:
         error = StreamError(message="wt_stream resolve failed", stream_id=stream.stream_id)
-        mock_connection._execute_request.side_effect = error
+        mock_connection._execute_command.side_effect = error
 
         with pytest.raises(expected_exception=StreamError) as exception_info:
             await stream.diagnose()
@@ -126,12 +126,12 @@ class TestWebTransportStream:
             "session_id": 100,
             "stream_id": stream.stream_id,
         }
-        mock_connection._execute_request.return_value = data
+        mock_connection._execute_command.return_value = data
 
         diagnostics = await stream.diagnose()
 
-        mock_connection._execute_request.assert_awaited_once()
-        kwargs = mock_connection._execute_request.call_args.kwargs
+        mock_connection._execute_command.assert_awaited_once()
+        kwargs = mock_connection._execute_command.call_args.kwargs
         event = kwargs["event_factory"](123)
         assert isinstance(event, UserGetStreamDiagnostics)
         assert event.stream_id == stream.stream_id
@@ -176,44 +176,31 @@ class TestWebTransportBidirectionalStream(TestWebTransportStream):
     def stream(self, mock_session: Any) -> WebTransportBidirectionalStream:
         return WebTransportBidirectionalStream(stream_id=4, session=mock_session, is_peer_initiated=False)
 
-    async def test_aiter(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="__anext__", side_effect=[b"1", StopAsyncIteration]
-        )
-
-        chunks = [chunk async for chunk in stream]
-
-        assert chunks == [b"1"]
-
     async def test_close(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
         manager = mocker.Mock()
-        spy_receiver_close = mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="close", new_callable=mocker.AsyncMock
+        spy_stop = mocker.patch.object(
+            target=WebTransportReceiveStream, attribute="stop_receiving", new_callable=mocker.AsyncMock
         )
-        spy_sender_close = mocker.patch.object(
-            target=WebTransportSendStream, attribute="close", new_callable=mocker.AsyncMock
-        )
-        manager.attach_mock(mock=spy_receiver_close, attribute="receiver_close")
-        manager.attach_mock(mock=spy_sender_close, attribute="sender_close")
+        spy_close = mocker.patch.object(target=WebTransportSendStream, attribute="close", new_callable=mocker.AsyncMock)
+        manager.attach_mock(mock=spy_stop, attribute="stop_receiving")
+        manager.attach_mock(mock=spy_close, attribute="close")
 
         await stream.close(error_code=10)
 
-        spy_receiver_close.assert_awaited_once_with(error_code=10)
-        spy_sender_close.assert_awaited_once_with(error_code=10)
-        assert [mock_call[0] for mock_call in manager.mock_calls] == ["receiver_close", "sender_close"]
+        spy_stop.assert_awaited_once_with(error_code=10)
+        spy_close.assert_awaited_once_with(error_code=10)
+        assert [mock_call[0] for mock_call in manager.mock_calls] == ["stop_receiving", "close"]
 
     async def test_close_no_args(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_receiver_close = mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="close", new_callable=mocker.AsyncMock
+        spy_stop = mocker.patch.object(
+            target=WebTransportReceiveStream, attribute="stop_receiving", new_callable=mocker.AsyncMock
         )
-        spy_sender_close = mocker.patch.object(
-            target=WebTransportSendStream, attribute="close", new_callable=mocker.AsyncMock
-        )
+        spy_close = mocker.patch.object(target=WebTransportSendStream, attribute="close", new_callable=mocker.AsyncMock)
 
         await stream.close()
 
-        spy_receiver_close.assert_awaited_once_with()
-        spy_sender_close.assert_awaited_once_with(error_code=None)
+        spy_stop.assert_awaited_once_with()
+        spy_close.assert_awaited_once_with(error_code=None)
 
     async def test_context_manager(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
         spy_close = mocker.patch.object(
@@ -225,129 +212,6 @@ class TestWebTransportBidirectionalStream(TestWebTransportStream):
 
         spy_close.assert_awaited_once_with(error_code=None)
 
-    async def test_context_manager_exit_cancelled(
-        self, stream: WebTransportBidirectionalStream, mocker: MockerFixture
-    ) -> None:
-        spy_close = mocker.patch.object(
-            target=WebTransportBidirectionalStream, attribute="close", new_callable=mocker.AsyncMock
-        )
-
-        with pytest.raises(expected_exception=asyncio.CancelledError):
-            async with stream:
-                raise asyncio.CancelledError()
-
-        spy_close.assert_awaited_once_with(error_code=ErrorCodes.APP_CANCELLED)
-
-    async def test_context_manager_exit_error(
-        self, stream: WebTransportBidirectionalStream, mocker: MockerFixture
-    ) -> None:
-        spy_close = mocker.patch.object(
-            target=WebTransportBidirectionalStream, attribute="close", new_callable=mocker.AsyncMock
-        )
-
-        class CustomError(Exception):
-            error_code = 999
-
-        with pytest.raises(expected_exception=CustomError):
-            async with stream:
-                raise CustomError()
-
-        spy_close.assert_awaited_once_with(error_code=999)
-
-    async def test_context_manager_exit_generic_error(
-        self, stream: WebTransportBidirectionalStream, mocker: MockerFixture
-    ) -> None:
-        spy_close = mocker.patch.object(
-            target=WebTransportBidirectionalStream, attribute="close", new_callable=mocker.AsyncMock
-        )
-
-        with pytest.raises(expected_exception=RuntimeError):
-            async with stream:
-                raise RuntimeError("generic")
-
-        spy_close.assert_awaited_once_with(error_code=ErrorCodes.APP_GENERIC_ERROR)
-
-    async def test_delegated_read(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_read = mocker.patch.object(target=WebTransportReceiveStream, attribute="read", return_value=b"read")
-
-        assert await stream.read(max_size=4) == b"read"
-        spy_read.assert_awaited_once_with(max_size=4)
-
-    async def test_delegated_read_all(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_read_all = mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="read_all", return_value=b"read_all"
-        )
-
-        assert await stream.read_all() == b"read_all"
-        spy_read_all.assert_awaited_once_with()
-
-    async def test_delegated_readexactly(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_readexactly = mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="readexactly", return_value=b"readexactly"
-        )
-
-        assert await stream.readexactly(size=11) == b"readexactly"
-        spy_readexactly.assert_awaited_once_with(size=11)
-
-    async def test_delegated_readline(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_readline = mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="readline", return_value=b"readline"
-        )
-
-        assert await stream.readline(max_size=8) == b"readline"
-        spy_readline.assert_awaited_once_with(max_size=8)
-
-    async def test_delegated_readuntil(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_readuntil = mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="readuntil", return_value=b"readuntil"
-        )
-
-        assert await stream.readuntil(separator=b"l", max_size=9) == b"readuntil"
-        spy_readuntil.assert_awaited_once_with(separator=b"l", max_size=9)
-
-    async def test_delegated_reset(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_reset = mocker.patch.object(target=WebTransportSendStream, attribute="reset", new_callable=mocker.AsyncMock)
-
-        await stream.reset(error_code=2)
-
-        spy_reset.assert_awaited_once_with(error_code=2)
-
-    async def test_delegated_stop_receiving(
-        self, stream: WebTransportBidirectionalStream, mocker: MockerFixture
-    ) -> None:
-        spy_stop = mocker.patch.object(
-            target=WebTransportReceiveStream, attribute="stop_receiving", new_callable=mocker.AsyncMock
-        )
-
-        await stream.stop_receiving(error_code=1)
-
-        spy_stop.assert_awaited_once_with(error_code=1)
-
-    async def test_delegated_write(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_write = mocker.patch.object(target=WebTransportSendStream, attribute="write", new_callable=mocker.AsyncMock)
-
-        await stream.write(data=b"write")
-
-        spy_write.assert_awaited_once_with(data=b"write", end_stream=False)
-
-    async def test_delegated_write_all(self, stream: WebTransportBidirectionalStream, mocker: MockerFixture) -> None:
-        spy_write_all = mocker.patch.object(
-            target=WebTransportSendStream, attribute="write_all", new_callable=mocker.AsyncMock
-        )
-
-        await stream.write_all(data=b"write_all")
-
-        spy_write_all.assert_awaited_once_with(data=b"write_all", end_stream=False)
-
-    def test_handle_closed(self, stream: WebTransportStream) -> None:
-        assert isinstance(stream, WebTransportBidirectionalStream)
-
-        stream._handle_closed()
-
-        assert stream.is_closed is True
-        assert stream._receiver.is_closed is True
-        assert stream._sender.is_closed is True
-
     def test_init(self, stream: WebTransportStream, mock_session: Any) -> None:
         assert isinstance(stream, WebTransportBidirectionalStream)
         assert stream._stream_id == 4
@@ -355,10 +219,9 @@ class TestWebTransportBidirectionalStream(TestWebTransportStream):
         assert stream._is_peer_initiated is False
         assert stream._is_closed is False
         assert stream.events is not None
-        assert isinstance(stream._receiver, WebTransportReceiveStream)
-        assert stream._receiver.stream_id == 4
-        assert isinstance(stream._sender, WebTransportSendStream)
-        assert stream._sender.stream_id == 4
+        assert stream._buffer == bytearray()
+        assert stream._eof is False
+        assert stream._read_task is None
 
         assert not hasattr(stream, "__dict__")
 
@@ -485,7 +348,7 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
 
         assert data == b"ab"
         assert stream._buffer == bytearray(b"cdef")
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_read_buffer_unlimited(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
         stream._buffer = bytearray(b"abcdef")
@@ -494,13 +357,13 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
 
         assert data == b"abcdef"
         assert stream._buffer == bytearray()
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
-    async def test_read_cancelled_reader_keeps_request(
+    async def test_read_cancelled_reader_keeps_command(
         self, stream: WebTransportReceiveStream, mock_connection: Any, mocker: MockerFixture
     ) -> None:
         response: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
-        mock_connection._execute_request = mocker.Mock(return_value=response)
+        mock_connection._execute_command = mocker.Mock(return_value=response)
         reader = asyncio.create_task(coro=stream.read())
         await asyncio.sleep(delay=0)
 
@@ -510,7 +373,7 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         response.set_result(b"data")
 
         assert await stream.read() == b"data"
-        mock_connection._execute_request.assert_called_once()
+        mock_connection._execute_command.assert_called_once()
         assert stream._read_task is None
 
     async def test_read_closed(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
@@ -519,19 +382,19 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         with pytest.raises(expected_exception=StreamError, match="wt_stream resolve failed stream_id=2"):
             await stream.read()
 
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_read_concurrent_readers_request_in_turn(
         self, stream: WebTransportReceiveStream, mock_connection: Any, mocker: MockerFixture
     ) -> None:
         responses: list[asyncio.Future[bytes]] = []
 
-        def execute_request(**kwargs: Any) -> asyncio.Future[bytes]:
+        def execute_command(**kwargs: Any) -> asyncio.Future[bytes]:
             response: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
             responses.append(response)
             return response
 
-        mock_connection._execute_request = mocker.Mock(side_effect=execute_request)
+        mock_connection._execute_command = mocker.Mock(side_effect=execute_command)
         first_reader = asyncio.create_task(coro=stream.read())
         second_reader = asyncio.create_task(coro=stream.read())
         await asyncio.sleep(delay=0)
@@ -548,7 +411,7 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         assert await second_reader == b"second"
 
     async def test_read_connection_error(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ConnectionError(message="fail")
+        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
 
         with pytest.raises(expected_exception=ConnectionError):
             await stream.read()
@@ -556,20 +419,20 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         assert stream._read_task is None
 
     async def test_read_eof(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.return_value = b""
+        mock_connection._execute_command.return_value = b""
 
         data = await stream.read()
 
         assert data == b""
         assert stream._eof is True
 
-        mock_connection._execute_request.reset_mock()
+        mock_connection._execute_command.reset_mock()
 
         assert await stream.read() == b""
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_read_generic_error(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ValueError("fail")
+        mock_connection._execute_command.side_effect = ValueError("fail")
 
         with pytest.raises(expected_exception=StreamError, match="wt_stream receive failed"):
             await stream.read()
@@ -578,11 +441,11 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         with pytest.raises(expected_exception=ValueError):
             await stream.read(max_size=-2)
 
-    async def test_read_shared_request_buffers_excess(
+    async def test_read_shared_command_buffers_excess(
         self, stream: WebTransportReceiveStream, mock_connection: Any, mocker: MockerFixture
     ) -> None:
         response: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
-        mock_connection._execute_request = mocker.Mock(return_value=response)
+        mock_connection._execute_command = mocker.Mock(return_value=response)
         unbounded_reader = asyncio.create_task(coro=stream.read())
         await asyncio.sleep(delay=0)
         bounded_reader = asyncio.create_task(coro=stream.read(max_size=2))
@@ -595,11 +458,11 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
 
         assert await bounded_reader == b"ab"
         assert stream._buffer == bytearray(b"cdef")
-        mock_connection._execute_request.assert_called_once()
+        mock_connection._execute_command.assert_called_once()
 
     async def test_read_stream_error(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
         error = StreamError(message="state", error_code=ErrorCodes.LIB_STREAM_STATE_ERROR)
-        mock_connection._execute_request.side_effect = error
+        mock_connection._execute_command.side_effect = error
 
         with pytest.raises(expected_exception=StreamError) as exception_info:
             await stream.read()
@@ -615,34 +478,34 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         max_size: int,
         expected_size: int | None,
     ) -> None:
-        mock_connection._execute_request.return_value = b"data"
+        mock_connection._execute_command.return_value = b"data"
 
         data = await stream.read(max_size=max_size)
 
         assert data == b"data"
         assert stream._read_task is None
-        mock_connection._execute_request.assert_awaited_once()
-        event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
+        mock_connection._execute_command.assert_awaited_once()
+        event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
         assert isinstance(event, UserReadStream)
-        assert event.stream_id == 2
         assert event.max_size == expected_size
+        assert event.stream_id == 2
 
     async def test_read_zero_max_size(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.return_value = b""
+        mock_connection._execute_command.return_value = b""
 
         data = await stream.read(max_size=0)
 
         assert data == b""
         assert stream._eof is False
         assert stream._read_task is None
-        event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
+        event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
         assert isinstance(event, UserReadStream)
         assert event.max_size == 0
 
     async def test_read_zero_max_size_connection_error(
         self, stream: WebTransportReceiveStream, mock_connection: Any
     ) -> None:
-        mock_connection._execute_request.side_effect = ConnectionError(message="fail")
+        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
 
         with pytest.raises(expected_exception=ConnectionError):
             await stream.read(max_size=0)
@@ -650,7 +513,7 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
     async def test_read_zero_max_size_generic_error(
         self, stream: WebTransportReceiveStream, mock_connection: Any
     ) -> None:
-        mock_connection._execute_request.side_effect = ValueError("fail")
+        mock_connection._execute_command.side_effect = ValueError("fail")
 
         with pytest.raises(expected_exception=StreamError, match="wt_stream receive failed stream_id=2"):
             await stream.read(max_size=0)
@@ -673,15 +536,15 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         with pytest.raises(expected_exception=ValueError):
             await stream.readexactly(size=-1)
 
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_readexactly_timeout(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        async def execute_request(**kwargs: Any) -> bytes:
+        async def execute_command(**kwargs: Any) -> bytes:
             await asyncio.Event().wait()
             return b""
 
         mock_connection.config.read_timeout = 0.01
-        mock_connection._execute_request.side_effect = execute_request
+        mock_connection._execute_command.side_effect = execute_command
 
         with pytest.raises(expected_exception=TimeoutError, match="wt_stream receive failed stream_id=2"):
             await stream.readexactly(size=1)
@@ -690,12 +553,12 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         stream._read_task.cancel()
 
     async def test_readexactly_zero_size(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.return_value = b""
+        mock_connection._execute_command.return_value = b""
 
         assert await stream.readexactly(size=0) == b""
 
-        mock_connection._execute_request.assert_awaited_once()
-        event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
+        mock_connection._execute_command.assert_awaited_once()
+        event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
         assert isinstance(event, UserReadStream)
         assert event.max_size == 0
 
@@ -748,12 +611,12 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         assert stream._buffer == bytearray()
 
     async def test_readuntil_timeout(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        async def execute_request(**kwargs: Any) -> bytes:
+        async def execute_command(**kwargs: Any) -> bytes:
             await asyncio.Event().wait()
             return b""
 
         mock_connection.config.read_timeout = 0.01
-        mock_connection._execute_request.side_effect = execute_request
+        mock_connection._execute_command.side_effect = execute_command
 
         with pytest.raises(expected_exception=TimeoutError, match="wt_stream receive failed stream_id=2"):
             await stream.readuntil(separator=b"\n")
@@ -775,21 +638,21 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
         test_error_code: int | None,
         expected_code: int,
     ) -> None:
-        mock_connection._execute_request.return_value = None
+        mock_connection._execute_command.return_value = None
 
         if test_error_code is not None:
             await stream.stop_receiving(error_code=test_error_code)
         else:
             await stream.stop_receiving()
 
-        mock_connection._execute_request.assert_awaited_once()
-        event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
+        mock_connection._execute_command.assert_awaited_once()
+        event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
         assert isinstance(event, UserStopStream)
-        assert event.stream_id == 2
         assert event.error_code == expected_code
+        assert event.stream_id == 2
 
     async def test_stop_receiving_cancelled(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = asyncio.CancelledError()
+        mock_connection._execute_command.side_effect = asyncio.CancelledError()
 
         with pytest.raises(expected_exception=asyncio.CancelledError):
             await stream.stop_receiving()
@@ -799,24 +662,24 @@ class TestWebTransportReceiveStream(TestWebTransportStream):
 
         await stream.stop_receiving()
 
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_stop_receiving_connection_error(
         self, stream: WebTransportReceiveStream, mock_connection: Any
     ) -> None:
-        mock_connection._execute_request.side_effect = ConnectionError(message="fail")
+        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
 
         with pytest.raises(expected_exception=ConnectionError):
             await stream.stop_receiving()
 
     async def test_stop_receiving_generic_error(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ValueError("fail")
+        mock_connection._execute_command.side_effect = ValueError("fail")
 
         with pytest.raises(expected_exception=StreamError, match="wt_stream abort failed"):
             await stream.stop_receiving()
 
     async def test_stop_receiving_stream_error(self, stream: WebTransportReceiveStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = StreamError(
+        mock_connection._execute_command.side_effect = StreamError(
             message="state", error_code=ErrorCodes.LIB_STREAM_STATE_ERROR
         )
 
@@ -927,21 +790,21 @@ class TestWebTransportSendStream(TestWebTransportStream):
         test_error_code: int | None,
         expected_code: int,
     ) -> None:
-        mock_connection._execute_request.return_value = None
+        mock_connection._execute_command.return_value = None
 
         if test_error_code is not None:
             await stream.reset(error_code=test_error_code)
         else:
             await stream.reset()
 
-        mock_connection._execute_request.assert_awaited_once()
-        event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
+        mock_connection._execute_command.assert_awaited_once()
+        event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
         assert isinstance(event, UserResetStream)
-        assert event.stream_id == 3
         assert event.error_code == expected_code
+        assert event.stream_id == 3
 
     async def test_reset_cancelled(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = asyncio.CancelledError()
+        mock_connection._execute_command.side_effect = asyncio.CancelledError()
 
         with pytest.raises(expected_exception=asyncio.CancelledError):
             await stream.reset()
@@ -951,22 +814,22 @@ class TestWebTransportSendStream(TestWebTransportStream):
 
         await stream.reset()
 
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_reset_connection_error(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ConnectionError(message="fail")
+        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
 
         with pytest.raises(expected_exception=ConnectionError):
             await stream.reset()
 
     async def test_reset_generic_error(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ValueError("fail")
+        mock_connection._execute_command.side_effect = ValueError("fail")
 
         with pytest.raises(expected_exception=StreamError, match="wt_stream abort failed"):
             await stream.reset()
 
     async def test_reset_stream_error(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = StreamError(
+        mock_connection._execute_command.side_effect = StreamError(
             message="state", error_code=ErrorCodes.LIB_STREAM_STATE_ERROR
         )
 
@@ -974,16 +837,16 @@ class TestWebTransportSendStream(TestWebTransportStream):
             await stream.reset()
 
     async def test_write(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.return_value = None
+        mock_connection._execute_command.return_value = None
 
         await stream.write(data=b"test", end_stream=True)
 
-        mock_connection._execute_request.assert_awaited_once()
-        event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
+        mock_connection._execute_command.assert_awaited_once()
+        event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
         assert isinstance(event, UserWriteStream)
-        assert event.stream_id == 3
         assert event.data == b"test"
         assert event.end_stream is True
+        assert event.stream_id == 3
 
     async def test_write_all(self, stream: WebTransportSendStream, mocker: MockerFixture) -> None:
         mocker.patch(target="pywebtransport.stream._WRITE_CHUNK_SIZE", new=2)
@@ -1019,7 +882,7 @@ class TestWebTransportSendStream(TestWebTransportStream):
             await stream.write_all(data=123)  # type: ignore[arg-type]
 
     async def test_write_cancelled(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = asyncio.CancelledError()
+        mock_connection._execute_command.side_effect = asyncio.CancelledError()
 
         with pytest.raises(expected_exception=asyncio.CancelledError):
             await stream.write(data=b"test")
@@ -1030,27 +893,27 @@ class TestWebTransportSendStream(TestWebTransportStream):
         with pytest.raises(expected_exception=StreamError, match="wt_stream resolve failed stream_id=3"):
             await stream.write(data=b"test")
 
-        mock_connection._execute_request.assert_not_called()
+        mock_connection._execute_command.assert_not_called()
 
     async def test_write_empty_not_end_stream(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.return_value = None
+        mock_connection._execute_command.return_value = None
 
         await stream.write(data=b"", end_stream=False)
 
-        mock_connection._execute_request.assert_awaited_once()
-        event = mock_connection._execute_request.call_args.kwargs["event_factory"](123)
+        mock_connection._execute_command.assert_awaited_once()
+        event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
         assert isinstance(event, UserWriteStream)
         assert event.data == b""
         assert event.end_stream is False
 
     async def test_write_generic_error(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = ValueError("fail")
+        mock_connection._execute_command.side_effect = ValueError("fail")
 
         with pytest.raises(expected_exception=StreamError, match="wt_stream send failed"):
             await stream.write(data=b"payload")
 
     async def test_write_stream_error(self, stream: WebTransportSendStream, mock_connection: Any) -> None:
-        mock_connection._execute_request.side_effect = StreamError(message="fail")
+        mock_connection._execute_command.side_effect = StreamError(message="fail")
 
         with pytest.raises(expected_exception=StreamError):
             await stream.write(data=b"payload")

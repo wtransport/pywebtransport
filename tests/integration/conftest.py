@@ -10,9 +10,9 @@ from typing import Final, cast
 import pytest
 
 from pywebtransport import ClientConfig, ServerConfig, WebTransportClient, WebTransportServer, WebTransportSession
-from pywebtransport.utils import generate_server_cert
+from pywebtransport.utils import generate_certificate
 
-CERT_HOST: Final[str] = "localhost"
+CERTIFICATE_HOST: Final[str] = "localhost"
 
 
 def find_free_port() -> int:
@@ -23,20 +23,42 @@ def find_free_port() -> int:
 
 @pytest.fixture(scope="session")
 def certificates_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    cert_dir = tmp_path_factory.mktemp(basename="certs")
-    generate_server_cert(
-        host=CERT_HOST,
-        ca_certs=str(cert_dir / f"{CERT_HOST}_ca.crt"),
-        certfile=str(cert_dir / f"{CERT_HOST}.crt"),
-        keyfile=str(cert_dir / f"{CERT_HOST}.key"),
+    certificate_dir = tmp_path_factory.mktemp(basename="certs")
+    generate_certificate(
+        host=CERTIFICATE_HOST,
+        cafile=str(certificate_dir / f"{CERTIFICATE_HOST}_ca.crt"),
+        certfile=str(certificate_dir / f"{CERTIFICATE_HOST}.crt"),
+        keyfile=str(certificate_dir / f"{CERTIFICATE_HOST}.key"),
     )
-    return cert_dir
+    generate_certificate(
+        host=CERTIFICATE_HOST,
+        cafile=str(certificate_dir / f"{CERTIFICATE_HOST}_client_ca.crt"),
+        certfile=str(certificate_dir / f"{CERTIFICATE_HOST}_client.crt"),
+        keyfile=str(certificate_dir / f"{CERTIFICATE_HOST}_client.key"),
+        is_client=True,
+    )
+    return certificate_dir
 
 
 @pytest.fixture
 async def client(client_config: ClientConfig) -> AsyncGenerator[WebTransportClient, None]:
     async with WebTransportClient(config=client_config) as client:
         yield client
+
+
+@pytest.fixture
+def client_certificate(certificates_dir: Path) -> bytes:
+    pem_certificate = (certificates_dir / f"{CERTIFICATE_HOST}_client.crt").read_text(encoding="utf-8")
+    return ssl.PEM_cert_to_DER_cert(pem_cert_string=pem_certificate)
+
+
+@pytest.fixture
+def client_certificate_config(certificates_dir: Path) -> ClientConfig:
+    return ClientConfig(
+        certfile=str(certificates_dir / f"{CERTIFICATE_HOST}_client.crt"),
+        keyfile=str(certificates_dir / f"{CERTIFICATE_HOST}_client.key"),
+        verify_mode=ssl.CERT_NONE,
+    )
 
 
 @pytest.fixture
@@ -64,16 +86,22 @@ async def server(server_config: ServerConfig) -> AsyncGenerator[WebTransportServ
 
 
 @pytest.fixture
-def server_cert_hash(certificates_dir: Path) -> bytes:
-    pem_cert = (certificates_dir / f"{CERT_HOST}.crt").read_text(encoding="utf-8")
-    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem_cert_string=pem_cert)).digest()
+def server_certificate(certificates_dir: Path) -> bytes:
+    pem_certificate = (certificates_dir / f"{CERTIFICATE_HOST}.crt").read_text(encoding="utf-8")
+    return ssl.PEM_cert_to_DER_cert(pem_cert_string=pem_certificate)
+
+
+@pytest.fixture
+def server_certificate_hash(server_certificate: bytes) -> bytes:
+    return hashlib.sha256(server_certificate).digest()
 
 
 @pytest.fixture
 def server_config(request: pytest.FixtureRequest, certificates_dir: Path) -> ServerConfig:
     return ServerConfig(
-        certfile=str(certificates_dir / f"{CERT_HOST}.crt"),
-        keyfile=str(certificates_dir / f"{CERT_HOST}.key"),
+        cafile=str(certificates_dir / f"{CERTIFICATE_HOST}_client_ca.crt"),
+        certfile=str(certificates_dir / f"{CERTIFICATE_HOST}.crt"),
+        keyfile=str(certificates_dir / f"{CERTIFICATE_HOST}.key"),
         **getattr(request, "param", {}),
     )
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__: list[str] = []
+
 import asyncio
 import functools
 import logging
@@ -12,26 +14,25 @@ from typing import TYPE_CHECKING, Any, Final
 from pywebtransport._controller import conversion
 from pywebtransport._controller.events import (
     CommandFailed,
-    CompleteUserRequest,
+    CompleteUserCommand,
     ConnectionEffects,
     ConnectionSpawned,
     EmitConnectionEvent,
     EmitSessionEvent,
     EmitStreamEvent,
-    FailUserRequest,
+    FailUserCommand,
     ProtocolEvent,
     ReactorShutdown,
 )
-from pywebtransport._controller.pending import PendingRequestManager
+from pywebtransport._controller.pending import PendingCommandManager
 from pywebtransport._pywebtransport import Endpoint, Waker
 from pywebtransport.config import ClientConfig, ServerConfig
+from pywebtransport.events import ConnectionClosed
 from pywebtransport.exceptions import ConnectionError
-from pywebtransport.types import Address, ConnectionHandle, EventType, RequestId
+from pywebtransport.types import Address, CommandId, ConnectionHandle
 
 if TYPE_CHECKING:
     from pywebtransport.connection import WebTransportConnection
-
-__all__: list[str] = []
 
 type _ConnectionFactory = Callable[[EndpointController, ConnectionHandle], WebTransportConnection]
 
@@ -54,13 +55,17 @@ class EndpointController:
         self._connections: dict[ConnectionHandle, WebTransportConnection] = {}
         self._endpoint: Endpoint | None = None
         self._is_closed = False
-        self._pending_manager = PendingRequestManager()
+        self._pending_manager = PendingCommandManager()
         self._remote_addresses: dict[ConnectionHandle, Address] = {}
         self._runtime_lock = asyncio.Lock()
         self._runtime_shutdown_event = asyncio.Event()
         self._read_socket: socket.socket | None = None
         self._waker_task: asyncio.Task[None] | None = None
         self._write_socket: socket.socket | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._endpoint is not None and not self._is_closed
 
     async def close(self) -> None:
         if self._is_closed:
@@ -75,20 +80,34 @@ class EndpointController:
             await asyncio.shield(arg=task)
             raise
 
-    async def connect(self, *, remote_address: Address, server_name: str) -> WebTransportConnection:
+    async def create_connection(
+        self, *, authority: str, remote_addresses: list[Address], server_name: str
+    ) -> WebTransportConnection:
 
-        def dispatch_connect(request_id: RequestId) -> None:
+        def dispatch(command_id: CommandId) -> None:
             try:
-                self._require_endpoint().connect(
-                    request_id=request_id, remote_address=remote_address, server_name=server_name
+                self._require_endpoint().create_connection(
+                    command_id=command_id,
+                    authority=authority,
+                    remote_addresses=remote_addresses,
+                    server_name=server_name,
                 )
             except ConnectionError:
                 raise
             except Exception as e:
                 raise ConnectionError.from_cause(message="wt_connection open failed", cause=e) from e
 
-        connection: WebTransportConnection = await self.execute_request(
-            dispatcher=dispatch_connect, resolver=self._resolve_connection
+        def cancel(command_id: CommandId) -> None:
+            try:
+                self._require_endpoint().cancel_create_connection_command(command_id=command_id)
+            except Exception as e:
+                raise ConnectionError.from_cause(message="rt_event send failed", cause=e) from e
+
+        def release(connection: WebTransportConnection) -> None:
+            self.create_task(coro=connection.close())
+
+        connection: WebTransportConnection = await self.execute_command(
+            dispatcher=dispatch, resolver=lambda handle: self._connections[handle], canceller=cancel, releaser=release
         )
         return connection
 
@@ -97,27 +116,49 @@ class EndpointController:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
-    async def execute_request(
-        self, *, dispatcher: Callable[[RequestId], None], resolver: Callable[[Any], Any] | None = None
+    async def execute_command(
+        self,
+        *,
+        dispatcher: Callable[[CommandId], None],
+        resolver: Callable[[Any], Any] | None = None,
+        canceller: Callable[[CommandId], None] | None = None,
+        releaser: Callable[[Any], None] | None = None,
     ) -> Any:
-        request_id, future = self._pending_manager.create_request(resolver=resolver)
+        command_id, future = self._pending_manager.create_command(resolver=resolver, releaser=releaser)
 
         try:
-            dispatcher(request_id)
+            dispatcher(command_id)
+        except BaseException:
+            self._pending_manager.evict_command(command_id=command_id)
+            raise
+
+        try:
             return await future
-        finally:
-            self._pending_manager.evict_request(request_id=request_id)
+        except asyncio.CancelledError:
+            if canceller is None:
+                self._pending_manager.evict_command(command_id=command_id)
+            elif future.cancelled():
+                try:
+                    canceller(command_id)
+                except ConnectionError as e:
+                    self._pending_manager.evict_command(command_id=command_id)
+                    _logger.warning("rt_event send failed command_id=%d err=%s", command_id, e, exc_info=True)
+            elif releaser is not None and future.exception() is None:
+                releaser(future.result())
+            raise
 
     def get_local_addresses(self) -> list[Address]:
-        return self._require_endpoint().get_local_addresses()
+        if self._endpoint is not None:
+            return self._endpoint.get_local_addresses()
+        return []
 
     def get_remote_address(self, *, handle: ConnectionHandle) -> Address | None:
         return self._remote_addresses.get(handle)
 
-    def send_protocol_event(self, *, handle: ConnectionHandle, request_id: RequestId, event: ProtocolEvent) -> None:
+    def send_protocol_event(self, *, handle: ConnectionHandle, command_id: CommandId, event: ProtocolEvent) -> None:
         try:
             event_tuple = conversion.convert_protocol_event(event=event)
-            self._require_endpoint().handle_protocol_event(handle=handle, request_id=request_id, event=event_tuple)
+            self._require_endpoint().handle_protocol_event(handle=handle, command_id=command_id, event=event_tuple)
         except Exception as e:
             raise ConnectionError.from_cause(
                 message=f"rt_event send failed actual={type(event).__name__} connection_handle={handle}",
@@ -135,8 +176,6 @@ class EndpointController:
 
     async def _acquire_runtime(self) -> None:
         async with self._runtime_lock:
-            if self._is_closed:
-                raise RuntimeError("rt validate failed")
             if self._endpoint is not None:
                 return
 
@@ -152,6 +191,9 @@ class EndpointController:
                     executor=None,
                     func=functools.partial(Endpoint, config=self._config, is_client=self._is_client, waker=waker),
                 )
+                if self._is_closed:
+                    raise RuntimeError("rt validate failed")
+
                 waker_task = asyncio.get_running_loop().create_task(
                     coro=self._run_waker_loop(endpoint=endpoint, waker=waker, read_socket=read_socket)
                 )
@@ -174,66 +216,19 @@ class EndpointController:
                 effect = conversion.convert_effect(effect_tuple=effect_tuple)
 
                 match effect:
-                    case CompleteUserRequest():
-                        self._pending_manager.complete_request(request_id=effect.request_id, result=effect.result)
+                    case CompleteUserCommand():
+                        self._pending_manager.complete_command(command_id=effect.command_id, result=effect.result)
                     case EmitConnectionEvent():
-                        connection = self._connections.get(handle)
-                        if connection is not None:
-                            event_data: dict[str, Any] = {"connection_handle": effect.connection_handle}
-                            if effect.error_code is not None:
-                                event_data["error_code"] = effect.error_code
-                            if effect.reason is not None:
-                                event_data["reason"] = effect.reason
-                            connection._handle_event(event_type=effect.event_type, data=event_data)
-                        if effect.event_type == EventType.CONNECTION_CLOSED:
-                            self._connections.pop(handle, None)
-                            self._remote_addresses.pop(handle, None)
+                        self._connections[handle]._emit_connection_event(event=effect.event)
+                        if isinstance(effect.event, ConnectionClosed):
+                            del self._connections[handle]
+                            del self._remote_addresses[handle]
                     case EmitSessionEvent():
-                        connection = self._connections.get(handle)
-                        if connection is not None:
-                            event_data = {"session_id": effect.session_id}
-                            if effect.path is not None:
-                                event_data["path"] = effect.path
-                            if effect.headers is not None:
-                                event_data["headers"] = effect.headers
-                            if effect.wt_available_protocols is not None:
-                                event_data["wt_available_protocols"] = effect.wt_available_protocols
-                            if effect.wt_protocol is not None:
-                                event_data["wt_protocol"] = effect.wt_protocol
-                            if effect.data is not None:
-                                event_data["data"] = effect.data
-                            if effect.is_unidirectional is not None:
-                                event_data["is_unidirectional"] = effect.is_unidirectional
-                            if effect.max_data is not None:
-                                event_data["max_data"] = effect.max_data
-                            if effect.max_streams is not None:
-                                event_data["max_streams"] = effect.max_streams
-                            if effect.ready_at is not None:
-                                event_data["ready_at"] = effect.ready_at
-                            if effect.response_headers is not None:
-                                event_data["response_headers"] = effect.response_headers
-                            if effect.status_code is not None:
-                                event_data["status_code"] = effect.status_code
-                            if effect.error_code is not None:
-                                event_data["error_code"] = effect.error_code
-                            if effect.reason is not None:
-                                event_data["reason"] = effect.reason
-                            connection._handle_event(event_type=effect.event_type, data=event_data)
+                        self._connections[handle]._emit_session_event(event=effect.event)
                     case EmitStreamEvent():
-                        connection = self._connections.get(handle)
-                        if connection is not None:
-                            event_data = {"stream_id": effect.stream_id}
-                            if effect.session_id is not None:
-                                event_data["session_id"] = effect.session_id
-                            if effect.direction is not None:
-                                event_data["direction"] = effect.direction
-                            if effect.is_peer_initiated is not None:
-                                event_data["is_peer_initiated"] = effect.is_peer_initiated
-                            if effect.error_code is not None:
-                                event_data["error_code"] = effect.error_code
-                            connection._handle_event(event_type=effect.event_type, data=event_data)
-                    case FailUserRequest():
-                        self._pending_manager.fail_request(request_id=effect.request_id, exception=effect.exception)
+                        self._connections[handle]._emit_stream_event(event=effect.event)
+                    case FailUserCommand():
+                        self._pending_manager.fail_command(command_id=effect.command_id, exception=effect.exception)
             except Exception as e:
                 _logger.warning(
                     "rt_event receive failed actual=%s connection_handle=%s err=%s",
@@ -249,8 +244,8 @@ class EndpointController:
 
             match runtime_event:
                 case CommandFailed():
-                    self._pending_manager.fail_request(
-                        request_id=runtime_event.request_id, exception=runtime_event.exception
+                    self._pending_manager.fail_command(
+                        command_id=runtime_event.command_id, exception=runtime_event.exception
                     )
                 case ConnectionEffects():
                     self._process_effects(handle=runtime_event.handle, effects=runtime_event.effects)
@@ -267,12 +262,15 @@ class EndpointController:
     async def _release_runtime(self) -> None:
         async with self._runtime_lock:
             if self._endpoint is not None:
+                await asyncio.get_running_loop().run_in_executor(executor=None, func=self._endpoint.close)
+
                 try:
                     async with asyncio.timeout(delay=_RUNTIME_SHUTDOWN_TIMEOUT):
-                        await asyncio.get_running_loop().run_in_executor(executor=None, func=self._endpoint.close)
                         await self._runtime_shutdown_event.wait()
                 except asyncio.TimeoutError:
                     _logger.warning("rt close failed")
+
+                self._endpoint = None
 
             for connection in self._connections.values():
                 connection._handle_closed()
@@ -299,14 +297,6 @@ class EndpointController:
         if self._endpoint is None:
             raise RuntimeError("rt validate failed")
         return self._endpoint
-
-    def _resolve_connection(self, handle: ConnectionHandle) -> WebTransportConnection:
-        connection = self._connections.get(handle)
-        if connection is None:
-            raise ConnectionError(
-                message=f"wt_connection resolve failed connection_handle={handle}", connection_handle=handle
-            )
-        return connection
 
     async def _run_waker_loop(self, *, endpoint: Endpoint, waker: Waker, read_socket: socket.socket) -> None:
         try:

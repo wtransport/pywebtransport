@@ -1,3 +1,0 @@
-# Session API
-
-::: pywebtransport.session

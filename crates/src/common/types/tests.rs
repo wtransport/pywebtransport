@@ -27,25 +27,6 @@ fn test_error_source_traits_behavior_success() {
 }
 
 #[test]
-fn test_event_type_traits_behavior_success() {
-    let event = EventType::StreamOpened;
-
-    let event_copy = event;
-    let debug_output = format!("{event:?}");
-
-    assert_eq!(event, event_copy);
-    assert_eq!(debug_output, "StreamOpened");
-
-    let pending_event = EventType::SessionPending;
-
-    let pending_copy = pending_event;
-    let pending_debug = format!("{pending_event:?}");
-
-    assert_eq!(pending_event, pending_copy);
-    assert_eq!(pending_debug, "SessionPending");
-}
-
-#[test]
 fn test_session_state_traits_behavior_success() {
     let state = SessionState::Connected;
 
@@ -94,7 +75,7 @@ fn test_type_aliases_instantiation_and_usage_success() {
     let connection_handle: ConnectionHandle = 42;
     let error_code: ErrorCode = 404;
     let headers: Headers = vec![(Bytes::from("content-type"), Bytes::from("application/json"))];
-    let request_id: RequestId = 1001;
+    let command_id: CommandId = 1001;
     let session_id: SessionId = 500;
     let stream_id: StreamId = 8;
 
@@ -105,7 +86,7 @@ fn test_type_aliases_instantiation_and_usage_success() {
         headers.first().map(|(key, _)| key),
         Some(&Bytes::from("content-type"))
     );
-    assert_eq!(request_id, 1001);
+    assert_eq!(command_id, 1001);
     assert_eq!(session_id, 500);
     assert_eq!(stream_id, 8);
 }

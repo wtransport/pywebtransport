@@ -1,163 +1,282 @@
-"""Event emitter."""
+"""Events and event emitter."""
 
 from __future__ import annotations
 
+__all__: list[str] = [
+    "ConnectionClosed",
+    "ConnectionEstablished",
+    "ConnectionMaxStreamsBidiUpdated",
+    "ConnectionMaxStreamsUniUpdated",
+    "Event",
+    "EventEmitter",
+    "EventHandler",
+    "SessionClosed",
+    "SessionDataBlocked",
+    "SessionDraining",
+    "SessionMaxDataUpdated",
+    "SessionMaxStreamsBidiUpdated",
+    "SessionMaxStreamsUniUpdated",
+    "SessionPending",
+    "SessionReady",
+    "SessionRequestReceived",
+    "SessionStreamsBlockedBidi",
+    "SessionStreamsBlockedUni",
+    "StreamAllDataCommitted",
+    "StreamClosed",
+    "StreamOpened",
+    "StreamResetReceived",
+    "StreamStopSendingReceived",
+]
+
 import asyncio
+import functools
 import logging
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pywebtransport.types import EventType
+from pywebtransport.types import ConnectionHandle, ErrorCode, SessionId, StreamDirection, StreamId
 
-__all__: list[str] = ["Event", "EventEmitter", "EventHandler"]
-
-type EventHandler = Callable[[Event], Awaitable[None] | None]
+type EventHandler[E: Event] = Callable[[E], None]
+"""Callable invoked with an emitted event."""
 
 _logger = logging.getLogger(name=__name__)
 
 
-@dataclass(kw_only=True, frozen=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True)
 class Event:
-    """Encapsulate event data."""
+    """Encapsulate the base event."""
 
-    data: Any | None = None
-    type: EventType
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ConnectionClosed(Event):
+    """Encapsulate connection closed event data."""
+
+    connection_handle: ConnectionHandle
+    error_code: ErrorCode
+    reason: str
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ConnectionEstablished(Event):
+    """Encapsulate connection established event data."""
+
+    connection_handle: ConnectionHandle
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ConnectionMaxStreamsBidiUpdated(Event):
+    """Encapsulate connection max streams bidi updated event data."""
+
+    connection_handle: ConnectionHandle
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ConnectionMaxStreamsUniUpdated(Event):
+    """Encapsulate connection max streams uni updated event data."""
+
+    connection_handle: ConnectionHandle
 
 
 class EventEmitter:
     """Manage event subscriptions and dispatching."""
 
-    __slots__ = ("_background_tasks", "_handlers", "_once_handlers")
+    __slots__ = ("_handlers", "_once_handlers")
 
     def __init__(self) -> None:
         """Initialize the instance."""
-        self._background_tasks: set[asyncio.Task[Any]] = set()
-        self._handlers: dict[EventType, list[EventHandler]] = defaultdict(list)
-        self._once_handlers: dict[EventType, list[EventHandler]] = defaultdict(list)
+        self._handlers: dict[type[Event], list[EventHandler[Any]]] = defaultdict(list)
+        self._once_handlers: dict[type[Event], list[EventHandler[Any]]] = defaultdict(list)
 
-    async def close(self) -> None:
-        """Terminate processing and clear handlers."""
-        for task in self._background_tasks:
-            if not task.done():
-                task.cancel()
-
-        if self._background_tasks:
-            await asyncio.gather(*self._background_tasks, return_exceptions=True)
-
-        count = sum(len(handlers) for handlers in self._handlers.values()) + sum(
-            len(handlers) for handlers in self._once_handlers.values()
-        )
-        if count != 0:
-            self._handlers.clear()
-            self._once_handlers.clear()
-            _logger.debug("rt_task destroy count=%d", count)
-
-        _logger.debug("rt_channel close")
-
-    async def emit(self, *, event_type: EventType, data: Any | None = None) -> None:
-        """Dispatch an event to registered handlers."""
-        event = Event(type=event_type, data=data)
-        await self._process_event(event=event)
-
-    def emit_nowait(self, *, event_type: EventType, data: Any | None = None) -> None:
-        """Schedule an event dispatch without awaiting."""
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            _logger.warning("rt_event send failed event=%s", event_type)
-            return
-
-        event = Event(type=event_type, data=data)
-        task = loop.create_task(coro=self._process_event(event=event))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
-
-    def off(self, *, event_type: EventType, handler: EventHandler | None = None) -> None:
+    def off[E: Event](self, *, event_type: type[E], handler: EventHandler[E] | None = None) -> None:
         """Unregister handlers for an event."""
         if handler is None:
-            handlers = self._handlers.get(event_type)
-            once_handlers = self._once_handlers.get(event_type)
-            count = (len(handlers) if handlers else 0) + (len(once_handlers) if once_handlers else 0)
-            if count != 0:
-                if handlers:
-                    handlers.clear()
-                if once_handlers:
-                    once_handlers.clear()
-                _logger.debug("rt_task destroy count=%d event=%s", count, event_type)
+            self._handlers.pop(event_type, None)
+            self._once_handlers.pop(event_type, None)
         else:
-            removed = False
             handlers = self._handlers.get(event_type)
             if handlers is not None and handler in handlers:
                 handlers.remove(handler)
-                removed = True
             once_handlers = self._once_handlers.get(event_type)
             if once_handlers is not None and handler in once_handlers:
                 once_handlers.remove(handler)
-                removed = True
-            if removed:
-                _logger.debug("rt_task destroy event=%s", event_type)
 
-    def on(self, *, event_type: EventType, handler: EventHandler) -> None:
+    def on[E: Event](self, *, event_type: type[E], handler: EventHandler[E]) -> None:
         """Register a persistent event handler."""
         handlers = self._handlers[event_type]
 
         if handler not in handlers:
             handlers.append(handler)
-            _logger.debug("rt_task create event=%s", event_type)
-        else:
-            _logger.warning("rt_task create failed event=%s", event_type)
 
-    def once(self, *, event_type: EventType, handler: EventHandler) -> None:
+    def once[E: Event](self, *, event_type: type[E], handler: EventHandler[E]) -> None:
         """Register a one-time event handler."""
         once_handlers = self._once_handlers[event_type]
 
         if handler not in once_handlers:
             once_handlers.append(handler)
-            _logger.debug("rt_task create event=%s", event_type)
 
-    async def wait_for(self, *, event_type: EventType | list[EventType], timeout: float | None = None) -> Event:
+    async def wait_for[E: Event](self, *, event_type: type[E] | tuple[type[E], ...], timeout: float | None = None) -> E:
         """Await the next matching event."""
-        future: asyncio.Future[Event] = asyncio.Future()
-        event_types = [event_type] if isinstance(event_type, EventType) else event_type
+        future: asyncio.Future[E] = asyncio.get_running_loop().create_future()
+        event_types = event_type if isinstance(event_type, tuple) else (event_type,)
 
-        async def handler(event: Event) -> None:
+        def handler(event: E) -> None:
             if not future.done():
                 future.set_result(event)
 
-        for event_type in event_types:
-            self.on(event_type=event_type, handler=handler)
+        for subscribed_event_type in event_types:
+            self.on(event_type=subscribed_event_type, handler=handler)
 
         try:
-            try:
-                async with asyncio.timeout(delay=timeout):
-                    return await future
-            except asyncio.TimeoutError:
-                future.cancel()
-                raise
+            async with asyncio.timeout(delay=timeout):
+                return await future
         finally:
-            for event_type in event_types:
-                self.off(event_type=event_type, handler=handler)
+            for subscribed_event_type in event_types:
+                self.off(event_type=subscribed_event_type, handler=handler)
 
-    async def _process_event(self, *, event: Event) -> None:
-        handlers_to_call: list[EventHandler] = self._handlers.get(event.type, [])[:]
-        once_handlers_to_call: list[EventHandler] = self._once_handlers.get(event.type, [])[:]
-        all_handlers = handlers_to_call + once_handlers_to_call
+    def _emit(self, *, event: Event) -> None:
+        asyncio.get_running_loop().call_soon(callback=functools.partial(self._process_event, event=event))
 
-        count = len(once_handlers_to_call)
-        if count != 0:
-            self._once_handlers[event.type].clear()
-            _logger.debug("rt_task destroy count=%d event=%s", count, event.type)
+    def _process_event(self, *, event: Event) -> None:
+        handlers = self._handlers.get(type(event), [])[:]
+        once_handlers = self._once_handlers.pop(type(event), [])
 
-        if not all_handlers:
-            return
-
-        _logger.debug("rt_event send count=%d event=%s", len(all_handlers), event.type)
-        for handler in all_handlers:
+        for handler in handlers + once_handlers:
             try:
-                result = handler(event)
-                if isinstance(result, Awaitable):
-                    await result
+                handler(event)
             except Exception as e:
-                _logger.warning("rt_task resolve failed event=%s err=%s", event.type, e, exc_info=True)
+                _logger.warning("rt_handler receive failed event=%s err=%s", type(event).__name__, e, exc_info=True)
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionClosed(Event):
+    """Encapsulate session closed event data."""
+
+    error_code: ErrorCode | None
+    reason: str | None
+    response_headers: tuple[tuple[bytes, bytes], ...] | None
+    session_id: SessionId
+    status_code: int | None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionDataBlocked(Event):
+    """Encapsulate session data blocked event data."""
+
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionDraining(Event):
+    """Encapsulate session draining event data."""
+
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionMaxDataUpdated(Event):
+    """Encapsulate session max data updated event data."""
+
+    peer_max_data: int
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionMaxStreamsBidiUpdated(Event):
+    """Encapsulate session max streams bidi updated event data."""
+
+    peer_max_streams_bidi: int
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionMaxStreamsUniUpdated(Event):
+    """Encapsulate session max streams uni updated event data."""
+
+    peer_max_streams_uni: int
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionPending(Event):
+    """Encapsulate session pending event data."""
+
+    headers: tuple[tuple[bytes, bytes], ...]
+    path: str
+    session_id: SessionId
+    wt_available_protocols: tuple[str, ...] | None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionReady(Event):
+    """Encapsulate session ready event data."""
+
+    response_headers: tuple[tuple[bytes, bytes], ...]
+    session_id: SessionId
+    status_code: int
+    wt_protocol: str | None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionRequestReceived(Event):
+    """Encapsulate session request received event data."""
+
+    headers: tuple[tuple[bytes, bytes], ...]
+    path: str
+    session_id: SessionId
+    wt_available_protocols: tuple[str, ...] | None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionStreamsBlockedBidi(Event):
+    """Encapsulate session streams blocked bidi event data."""
+
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SessionStreamsBlockedUni(Event):
+    """Encapsulate session streams blocked uni event data."""
+
+    session_id: SessionId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class StreamAllDataCommitted(Event):
+    """Encapsulate stream all data committed event data."""
+
+    stream_id: StreamId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class StreamClosed(Event):
+    """Encapsulate stream closed event data."""
+
+    stream_id: StreamId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class StreamOpened(Event):
+    """Encapsulate stream opened event data."""
+
+    direction: StreamDirection
+    is_peer_initiated: bool
+    session_id: SessionId
+    stream_id: StreamId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class StreamResetReceived(Event):
+    """Encapsulate stream reset received event data."""
+
+    error_code: ErrorCode | None
+    stream_id: StreamId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class StreamStopSendingReceived(Event):
+    """Encapsulate stream stop sending received event data."""
+
+    error_code: ErrorCode | None
+    stream_id: StreamId

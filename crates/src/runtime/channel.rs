@@ -7,7 +7,7 @@ use crossbeam_queue::SegQueue;
 use quinn_proto::ConnectionHandle as QuicConnectionHandle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::common::types::RequestId;
+use crate::common::types::CommandId;
 use crate::protocol::events::ProtocolEvent;
 use crate::transport::endpoint::TransportEvent;
 
@@ -39,15 +39,19 @@ impl RuntimeChannels {
 
 #[derive(Debug)]
 pub(crate) enum RuntimeCommand {
+    CancelCreateConnectionCommand {
+        command_id: CommandId,
+    },
     CreateConnection {
-        request_id: RequestId,
-        remote_address: SocketAddr,
+        authority: String,
+        command_id: CommandId,
+        remote_addresses: Vec<SocketAddr>,
         server_name: String,
     },
     ProtocolEvent {
-        request_id: RequestId,
-        handle: QuicConnectionHandle,
+        command_id: CommandId,
         event: ProtocolEvent,
+        handle: QuicConnectionHandle,
     },
     ShutdownReactor,
 }

@@ -15,5 +15,7 @@ build:
       - export PATH="$HOME/.cargo/bin:$PATH" && python -m pip install --upgrade --no-cache-dir pip setuptools
       - export PATH="$HOME/.cargo/bin:$PATH" && python -m pip install --upgrade --no-cache-dir .[docs]
 
-mkdocs:
-  configuration: mkdocs.yml
+sphinx:
+  builder: dirhtml
+  configuration: docs/conf.py
+  fail_on_warning: true

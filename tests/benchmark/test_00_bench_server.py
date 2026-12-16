@@ -17,12 +17,12 @@ from pywebtransport import (
     WebTransportServer,
     WebTransportSession,
 )
-from pywebtransport.utils import generate_server_cert
+from pywebtransport.utils import generate_certificate
 
-CERT_HOST: Final[str] = "localhost"
-CA_PATH: Final[Path] = Path(f"{CERT_HOST}_ca.crt")
-CERT_PATH: Final[Path] = Path(f"{CERT_HOST}.crt")
-KEY_PATH: Final[Path] = Path(f"{CERT_HOST}.key")
+CERTIFICATE_HOST: Final[str] = "localhost"
+CA_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}_ca.crt")
+CERTIFICATE_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}.crt")
+KEY_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}.key")
 
 SERVER_HOST: Final[str] = "::"
 SERVER_PORT: Final[int] = 4433
@@ -48,7 +48,7 @@ async def exchange_stream(*, stream: WebTransportBidirectionalStream) -> None:
             pass
 
     try:
-        await asyncio.gather(stream.write_all(data=STATIC_VIEW[: 1024 * 1024], end_stream=True), receive())
+        await asyncio.gather(stream.write_all(data=STATIC_VIEW, end_stream=True), receive())
     except (ConnectionError, StreamError):
         pass
 
@@ -76,7 +76,7 @@ async def echo_stream(*, stream: WebTransportBidirectionalStream) -> None:
 
 async def produce_stream(*, stream: WebTransportBidirectionalStream) -> None:
     try:
-        size = int(await stream.read(max_size=128))
+        size = int(await stream.read_all())
         await stream.write_all(data=STATIC_VIEW[:size], end_stream=True)
     except (ConnectionError, StreamError, ValueError):
         pass
@@ -132,15 +132,17 @@ async def serve_session(*, session: WebTransportSession) -> None:
 
 
 async def main() -> None:
-    if not CERT_PATH.exists() or not KEY_PATH.exists():
-        generate_server_cert(host=CERT_HOST, ca_certs=str(CA_PATH), certfile=str(CERT_PATH), keyfile=str(KEY_PATH))
+    if not CERTIFICATE_PATH.exists() or not KEY_PATH.exists():
+        generate_certificate(
+            host=CERTIFICATE_HOST, cafile=str(CA_PATH), certfile=str(CERTIFICATE_PATH), keyfile=str(KEY_PATH)
+        )
 
     config = ServerConfig(
+        max_connections=4000,
         bind_host=SERVER_HOST,
         bind_port=SERVER_PORT,
-        certfile=str(CERT_PATH),
+        certfile=str(CERTIFICATE_PATH),
         keyfile=str(KEY_PATH),
-        max_connections=4000,
     )
 
     async with WebTransportServer(config=config) as server:

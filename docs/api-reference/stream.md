@@ -1,3 +1,0 @@
-# Stream API
-
-::: pywebtransport.stream

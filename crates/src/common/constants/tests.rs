@@ -1,18 +1,8 @@
 //! Unit tests for the `crate::common::constants` module.
 
-use std::collections::HashSet;
-
 use rstest::rstest;
 
 use super::*;
-
-#[test]
-fn test_alpn_list_integrity() {
-    let protocols = ALPN_PROTOCOLS;
-
-    assert!(protocols.contains(&"h3"));
-    assert!(!protocols.is_empty());
-}
 
 #[rstest]
 #[case(ERR_APP_AUTHENTICATION_FAILED, 0x1004)]
@@ -104,6 +94,7 @@ fn test_http3_frame_types_match_specification(
 
 #[rstest]
 #[case(SETTINGS_ENABLE_CONNECT_PROTOCOL, 0x8)]
+#[case(SETTINGS_GREASE, 0x3FFF_FFFF_FFFF_FFFE)]
 #[case(SETTINGS_H3_DATAGRAM, 0x33)]
 #[case(SETTINGS_MAX_FIELD_SECTION_SIZE, 0x06)]
 #[case(SETTINGS_QPACK_BLOCKED_STREAMS, 0x7)]
@@ -137,7 +128,26 @@ fn test_http3_stream_types_match_specification(
 }
 
 #[rstest]
-#[case(H3_MIN_UNI_STREAM_COUNT, 3)]
+#[case(HTTP_CAPSULE_TYPE_DATAGRAM, 0x00)]
+#[case(HTTP_CAPSULE_TYPE_WT_CLOSE_SESSION, 0x2843)]
+#[case(HTTP_CAPSULE_TYPE_WT_DATA_BLOCKED, 0x190B_4D41)]
+#[case(HTTP_CAPSULE_TYPE_WT_DRAIN_SESSION, 0x78AE)]
+#[case(HTTP_CAPSULE_TYPE_WT_MAX_DATA, 0x190B_4D3D)]
+#[case(HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_BIDI, 0x190B_4D3F)]
+#[case(HTTP_CAPSULE_TYPE_WT_MAX_STREAMS_UNI, 0x190B_4D40)]
+#[case(HTTP_CAPSULE_TYPE_WT_MAX_STREAM_DATA, 0x190B_4D3E)]
+#[case(HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_BIDI, 0x190B_4D43)]
+#[case(HTTP_CAPSULE_TYPE_WT_STREAMS_BLOCKED_UNI, 0x190B_4D44)]
+#[case(HTTP_CAPSULE_TYPE_WT_STREAM_DATA_BLOCKED, 0x190B_4D42)]
+fn test_http_capsule_types_match_specification(
+    #[case] capsule_type: u64,
+    #[case] expected_value: u64,
+) {
+    assert_eq!(capsule_type, expected_value);
+}
+
+#[rstest]
+#[case(H3_MIN_UNIDIRECTIONAL_STREAM_COUNT, 3)]
 #[case(WT_SESSION_CONNECT_STREAM_COUNT, 1)]
 fn test_infrastructure_stream_counts_match_specification(
     #[case] stream_count: u64,
@@ -164,6 +174,7 @@ fn test_max_protocol_streams_limit() {
 
 #[test]
 fn test_protocol_identification_values_are_valid() {
+    assert_eq!(H3_ALPN_PROTOCOL_ID, b"h3");
     assert_eq!(WT_UPGRADE_TOKEN, b"webtransport-h3");
 }
 
@@ -276,13 +287,6 @@ fn test_webtransport_application_error_range() {
     const { assert!(ERR_WT_APPLICATION_ERROR_FIRST < ERR_WT_APPLICATION_ERROR_LAST) };
 }
 
-#[test]
-fn test_webtransport_capsule_types() {
-    assert_eq!(WT_CAPSULE_TYPE_CLOSE_SESSION, 0x2843);
-    assert_eq!(WT_CAPSULE_TYPE_DRAIN_SESSION, 0x78AE);
-    assert_ne!(WT_CAPSULE_TYPE_CLOSE_SESSION, WT_CAPSULE_TYPE_DRAIN_SESSION);
-}
-
 #[rstest]
 #[case(ERR_WT_ALPN_ERROR, 0x0817_B3DD)]
 #[case(ERR_WT_BUFFERED_STREAM_REJECTED, 0x3994_BD84)]
@@ -294,40 +298,6 @@ fn test_webtransport_error_codes_match_specification(
     #[case] expected: u64,
 ) {
     assert_eq!(error_code, expected);
-}
-
-#[test]
-fn test_webtransport_frame_types_distinctness() {
-    let frames = vec![
-        WT_CAPSULE_TYPE_DATA_BLOCKED,
-        WT_CAPSULE_TYPE_MAX_DATA,
-        WT_CAPSULE_TYPE_MAX_STREAM_DATA,
-        WT_CAPSULE_TYPE_MAX_STREAMS_BIDI,
-        WT_CAPSULE_TYPE_MAX_STREAMS_UNI,
-        WT_CAPSULE_TYPE_STREAM_DATA_BLOCKED,
-        WT_CAPSULE_TYPE_STREAMS_BLOCKED_BIDI,
-        WT_CAPSULE_TYPE_STREAMS_BLOCKED_UNI,
-    ];
-    let total_count = frames.len();
-    let unique_frames: HashSet<u64> = frames.into_iter().collect();
-
-    assert_eq!(unique_frames.len(), total_count);
-}
-
-#[rstest]
-#[case(WT_CAPSULE_TYPE_DATA_BLOCKED, 0x190B_4D41)]
-#[case(WT_CAPSULE_TYPE_MAX_DATA, 0x190B_4D3D)]
-#[case(WT_CAPSULE_TYPE_MAX_STREAMS_BIDI, 0x190B_4D3F)]
-#[case(WT_CAPSULE_TYPE_MAX_STREAMS_UNI, 0x190B_4D40)]
-#[case(WT_CAPSULE_TYPE_MAX_STREAM_DATA, 0x190B_4D3E)]
-#[case(WT_CAPSULE_TYPE_STREAMS_BLOCKED_BIDI, 0x190B_4D43)]
-#[case(WT_CAPSULE_TYPE_STREAMS_BLOCKED_UNI, 0x190B_4D44)]
-#[case(WT_CAPSULE_TYPE_STREAM_DATA_BLOCKED, 0x190B_4D42)]
-fn test_webtransport_frame_types_match_specification(
-    #[case] frame_type: u64,
-    #[case] expected_value: u64,
-) {
-    assert_eq!(frame_type, expected_value);
 }
 
 #[test]
