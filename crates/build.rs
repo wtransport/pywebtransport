@@ -3,46 +3,56 @@
 use std::env;
 use std::error;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bindgen::Builder;
 use cc::Build;
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let vendor_dir = manifest_dir.join("vendor");
-    let lsqpack_dir = vendor_dir.join("ls-qpack");
-    let wincompat_dir = lsqpack_dir.join("wincompat");
-    let xxhash_dir = vendor_dir.join("xxhash");
+    let manifest_directory = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let vendor_directory = manifest_directory.join("vendor");
+    let lsqpack_directory = vendor_directory.join("ls-qpack");
+    let wincompat_directory = lsqpack_directory.join("wincompat");
+    let xxhash_directory = vendor_directory.join("xxhash");
 
-    let lsqpack_c = lsqpack_dir.join("lsqpack.c");
-    let lsqpack_h = lsqpack_dir.join("lsqpack.h");
-    let lsxpack_header_h = lsqpack_dir.join("lsxpack_header.h");
+    let lsqpack_c = lsqpack_directory.join("lsqpack.c");
+    let lsqpack_h = lsqpack_directory.join("lsqpack.h");
+    let lsxpack_header_h = lsqpack_directory.join("lsxpack_header.h");
 
     let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
 
     let mut build = Build::new();
     build
         .file(&lsqpack_c)
-        .include(&lsqpack_dir)
-        .include(&xxhash_dir)
+        .include(&lsqpack_directory)
+        .include(&xxhash_directory)
         .define("XXH_INLINE_ALL", None)
         .warnings(false);
 
     if is_windows {
-        build.include(&wincompat_dir);
+        build.include(&wincompat_directory);
     }
 
     build.compile("lsqpack");
 
-    println!("cargo:rerun-if-changed={}", vendor_dir.display());
+    println!("cargo:rerun-if-changed={}", vendor_directory.display());
 
-    let mut builder = Builder::default()
-        .header(path_to_string(&lsqpack_h)?)
-        .header(path_to_string(&lsxpack_header_h)?);
+    let mut builder = Builder::default();
+
+    for header in [&lsqpack_h, &lsxpack_header_h] {
+        builder = builder.header(header.to_str().ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "build_path convert failed actual={} expected=utf8",
+                    header.display()
+                ),
+            )
+        })?);
+    }
 
     if is_windows {
-        builder = builder.clang_arg(format!("-I{}", wincompat_dir.display()));
+        builder = builder.clang_arg(format!("-I{}", wincompat_directory.display()));
     }
 
     let bindings = builder
@@ -61,16 +71,4 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     bindings.write_to_file(out_path.join("bindings.rs"))?;
 
     Ok(())
-}
-
-fn path_to_string(path: &Path) -> Result<String, io::Error> {
-    path.to_str().map(String::from).ok_or_else(|| {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "build_path convert failed actual={} expected=utf8",
-                path.display()
-            ),
-        )
-    })
 }

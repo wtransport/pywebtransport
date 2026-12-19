@@ -56,7 +56,7 @@ async def test_basic_datagram() -> bool:
                     logger.error("FAILURE: Datagram echo mismatch. Got: %r", response)
                     return False
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -138,7 +138,10 @@ async def test_datagram_sizes() -> bool:
                     return True
                 except Exception as e:
                     logger.error(
-                        "FAILURE: Unexpected exception type for oversized datagram: %s (%s)", type(e).__name__, e
+                        "FAILURE: Unexpected exception type for oversized datagram: %s (%s)",
+                        type(e).__name__,
+                        e,
+                        exc_info=True,
                     )
                     return False
     except Exception as e:

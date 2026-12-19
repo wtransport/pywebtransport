@@ -2277,6 +2277,41 @@ fn test_is_terminated_predicate(mut fixture_server_session: Session, #[case] sta
     assert!(fixture_server_session.is_terminated());
 }
 
+#[test]
+fn test_is_valid_user_headers_checks_every_line() {
+    let headers = vec![
+        (Bytes::from("user-agent"), Bytes::from("pywebtransport")),
+        (Bytes::from("content-length"), Bytes::from("0")),
+    ];
+
+    let result = Session::is_valid_user_headers(&headers, false);
+
+    assert!(!result);
+}
+
+#[rstest]
+#[case(b":authority", b"example.com", true, false)]
+#[case(b"Retry-After", b"120", false, false)]
+#[case(b"connection", b"close", false, false)]
+#[case(b"content-length", b"0", false, false)]
+#[case(b"host", b"example.com", false, true)]
+#[case(b"host", b"example.com", true, false)]
+#[case(b"user-agent", b"pywebtransport", true, true)]
+#[case(b"wt-available-protocols", b"\"h3\"", true, false)]
+#[case(b"wt-protocol", b"\"h3\"", false, false)]
+fn test_is_valid_user_headers_classification(
+    #[case] key: &[u8],
+    #[case] value: &[u8],
+    #[case] is_request: bool,
+    #[case] expected: bool,
+) {
+    let headers = vec![(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value))];
+
+    let result = Session::is_valid_user_headers(&headers, is_request);
+
+    assert_eq!(result, expected);
+}
+
 #[rstest]
 fn test_read_datagram_connecting_state(mut fixture_server_session: Session) {
     fixture_server_session.receive_datagram(Bytes::from_static(b"data"), 1.0, 1.0);

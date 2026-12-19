@@ -29,7 +29,7 @@ for test_file in "${TEST_SUITES[@]}"; do
 
     $PYTHON_EXEC -O "${SERVER_SCRIPT}" >/dev/null 2>&1 &
     SERVER_PID=$!
-    
+
     for _ in {1..50}; do
         if ss -uln | grep -q ":4433 "; then break; fi
         sleep 0.1
@@ -37,7 +37,7 @@ for test_file in "${TEST_SUITES[@]}"; do
 
     echo ""
     echo "[BENCHMARK] ${test_name}"
-    
+
     $PYTHON_EXEC -m pytest -q "${test_file}" \
         --benchmark-only \
         --benchmark-json="${json_output}" \
@@ -47,7 +47,7 @@ for test_file in "${TEST_SUITES[@]}"; do
     kill -9 "${SERVER_PID}" >/dev/null 2>&1 || true
     wait "${SERVER_PID}" >/dev/null 2>&1 || true
     SERVER_PID=""
-    
+
     sleep 1
 done
 

@@ -28,7 +28,7 @@ from pywebtransport._controller.events import (
     UserStopStream,
     UserWriteStream,
 )
-from pywebtransport.stream import StreamDiagnostics, _ensure_buffer
+from pywebtransport.stream import StreamDiagnostics
 from pywebtransport.types import StreamDirection, StreamReceiveState, StreamSendState
 
 
@@ -921,26 +921,3 @@ class TestWebTransportSendStream(TestWebTransportStream):
     async def test_write_type_error(self, stream: WebTransportSendStream) -> None:
         with pytest.raises(expected_exception=StreamError, match="wt_stream validate invalid"):
             await stream.write(data=123)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
-    argnames="data, expected_type, expected_content",
-    argvalues=[
-        (b"world", bytes, b"world"),
-        (bytearray(b"array"), bytearray, bytearray(b"array")),
-        (memoryview(b"view"), memoryview, b"view"),
-    ],
-)
-def test_ensure_buffer(data: Any, expected_type: type, expected_content: Any) -> None:
-    result = _ensure_buffer(data=data)
-
-    assert isinstance(result, expected_type)
-    if isinstance(result, memoryview):
-        assert result.tobytes() == expected_content
-    else:
-        assert result == expected_content
-
-
-def test_ensure_buffer_invalid_type() -> None:
-    with pytest.raises(expected_exception=TypeError, match="mem_buffer validate invalid actual=int expected=buffer"):
-        _ensure_buffer(data=cast(Any, 123))

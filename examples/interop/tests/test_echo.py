@@ -1,34 +1,30 @@
-"""Core WebTransport endpoints compliance test client."""
+"""Echo endpoint compliance test client."""
 
 import asyncio
-import json
 import logging
 import ssl
 import sys
 import time
-import traceback
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import asdict
 from typing import Any, Final
 
 from pywebtransport import ClientConfig, WebTransportClient, WebTransportSession
-from pywebtransport.session import SessionDiagnostics
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
 TIMEOUT: Final[float] = 15.0
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-logger = logging.getLogger(name="test_basic_endpoints")
+logger = logging.getLogger(name="test_echo")
 
 
 class TestFailure(Exception):
     """Exception raised when a test assertion fails."""
 
 
-class BasicEndpointsTest:
-    """Basic endpoints compliance test runner."""
+class EchoTest:
+    """Echo endpoint compliance test runner."""
 
     TEST_MAX_RETRIES: Final[int] = 3
     TEST_RETRY_DELAY: Final[float] = 1.0
@@ -40,12 +36,11 @@ class BasicEndpointsTest:
 
     async def run(self) -> None:
         """Execute all defined compliance tests."""
-        logger.info("Starting Basic Endpoints tests")
+        logger.info("Starting Echo endpoint tests")
         logger.info("Target: https://%s:%d", SERVER_HOST, SERVER_PORT)
 
         tests: list[Callable[[], Coroutine[Any, Any, None]]] = [
             self.test_01_echo_endpoint,
-            self.test_02_stats_endpoint,
         ]
 
         for test in tests:
@@ -79,22 +74,6 @@ class BasicEndpointsTest:
                 raise TestFailure(f"Datagram Echo mismatch. Sent: {datagram_payload!r}, Recv: {received_datagram!r}")
             logger.info("[PASS] Datagram Echo verified")
 
-    async def test_02_stats_endpoint(self) -> None:
-        """Test /stats: Request session diagnostics."""
-        url = self._build_url(path="/stats")
-        async with self._connect(url=url) as session:
-            stream = await session.create_bidirectional_stream()
-            await stream.write(data=b"", end_stream=True)
-            data = await stream.read_all()
-
-            try:
-                diagnostics = SessionDiagnostics(**json.loads(s=data.decode(encoding="utf-8")))
-            except Exception as e:
-                raise TestFailure(f"Failed to parse session diagnostics: {e}") from e
-
-            pretty_json = json.dumps(obj=asdict(obj=diagnostics), indent=2, default=str)
-            logger.info("[PASS] Session Stats Received:\n%s", pretty_json)
-
     def _build_url(self, *, path: str) -> str:
         """Construct the connection URL."""
         return f"https://{SERVER_HOST}:{SERVER_PORT}{path}"
@@ -118,18 +97,21 @@ class BasicEndpointsTest:
                 return
             except TestFailure as e:
                 if attempt == self.TEST_MAX_RETRIES:
-                    logger.error("FAILURE: %s - %s", name, e)
+                    logger.error("FAILURE: %s - %s", name, e, exc_info=True)
                     self._results.append((name, False, str(e)))
                 else:
-                    logger.warning("RETRY: %s failed (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES)
+                    logger.warning(
+                        "RETRY: %s failed (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES, exc_info=True
+                    )
                     await asyncio.sleep(delay=self.TEST_RETRY_DELAY)
             except Exception as e:
                 if attempt == self.TEST_MAX_RETRIES:
-                    logger.error("ERROR:   %s - %s", name, e)
-                    traceback.print_exc()
+                    logger.error("ERROR:   %s - %s", name, e, exc_info=True)
                     self._results.append((name, False, f"Exception: {e}"))
                 else:
-                    logger.warning("RETRY: %s error (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES)
+                    logger.warning(
+                        "RETRY: %s error (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES, exc_info=True
+                    )
                     await asyncio.sleep(delay=self.TEST_RETRY_DELAY)
 
     def _print_results(self) -> None:
@@ -154,7 +136,7 @@ class BasicEndpointsTest:
 
 async def main() -> None:
     """Run the compliance suite."""
-    test = BasicEndpointsTest()
+    test = EchoTest()
     await test.run()
 
 

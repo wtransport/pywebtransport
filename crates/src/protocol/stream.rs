@@ -147,7 +147,17 @@ impl Stream {
     }
 
     pub(super) fn get_diagnostics(&self, command_id: CommandId) -> Vec<Effect> {
-        let diagnostics = self.diagnostics_snapshot();
+        let diagnostics = StreamDiagnostics {
+            created_at: self.created_at,
+            direction: self.direction,
+            is_peer_initiated: self.is_peer_initiated,
+            receive_error_code: self.receive_error_code,
+            receive_state: self.receive_state,
+            send_error_code: self.send_error_code,
+            send_state: self.send_state,
+            session_id: self.session_id,
+            stream_id: self.id,
+        };
 
         vec![Effect::CompleteUserCommand {
             command_id,
@@ -520,20 +530,6 @@ impl Stream {
         self.write_buffer_size += data_length;
 
         self.flush_writes(available_credit)
-    }
-
-    fn diagnostics_snapshot(&self) -> StreamDiagnostics {
-        StreamDiagnostics {
-            created_at: self.created_at,
-            direction: self.direction,
-            is_peer_initiated: self.is_peer_initiated,
-            receive_error_code: self.receive_error_code,
-            receive_state: self.receive_state,
-            send_error_code: self.send_error_code,
-            send_state: self.send_state,
-            session_id: self.session_id,
-            stream_id: self.id,
-        }
     }
 
     fn send_reset(&mut self, error_code: ErrorCode) -> Vec<Effect> {

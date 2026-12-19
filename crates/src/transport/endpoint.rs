@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
+use std::iter;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -227,7 +228,7 @@ impl TransportEndpoint {
                     self.endpoint.handle_event(handle, endpoint_event);
                 }
 
-                let effects = Self::collect_effects(connection);
+                let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
 
                 if is_drained {
                     self.connections.remove(&handle);
@@ -319,7 +320,7 @@ impl TransportEndpoint {
             self.endpoint.handle_event(handle, endpoint_event);
         }
 
-        let effects = Self::collect_effects(connection);
+        let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
 
         if is_drained {
             self.connections.remove(&handle);
@@ -355,7 +356,7 @@ impl TransportEndpoint {
                     closed_handles.push(*handle);
                 }
 
-                let effects = Self::collect_effects(connection);
+                let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
 
                 if !effects.is_empty() {
                     self.transport_events
@@ -505,30 +506,6 @@ impl TransportEndpoint {
         &self.transmit_workspace
     }
 
-    fn build_engine_parameters(
-        config: &RustBaseConfig,
-        early_event_parameters: Option<EarlyEventParameters>,
-    ) -> EngineParameters {
-        EngineParameters {
-            close_timeout: config.close_timeout.as_secs_f64(),
-            early_event_parameters,
-            initial_max_data: config.initial_max_data,
-            initial_max_streams_bidi: config.initial_max_streams_bidi,
-            initial_max_streams_uni: config.initial_max_streams_uni,
-            max_capsule_size: config.max_capsule_size,
-            max_field_section_size: config.max_field_section_size,
-            max_pending_datagrams: config.max_pending_datagrams,
-            max_pending_streams: config.max_pending_streams,
-            max_sessions: config.max_sessions,
-            max_streams_bidi: config.max_streams_bidi,
-            max_write_buffer_size: config.max_write_buffer_size,
-            pending_datagram_ttl: config
-                .pending_datagram_ttl
-                .map(|pending_datagram_ttl| pending_datagram_ttl.as_secs_f64()),
-            session_receive_window: config.session_receive_window,
-        }
-    }
-
     fn close_connection(&mut self, handle: QuicConnectionHandle, now: f64, now_instant: Instant) {
         let mut is_drained = false;
 
@@ -538,7 +515,7 @@ impl TransportEndpoint {
 
         connection.handle_protocol_event(ProtocolEvent::InternalCloseConnection, now, now_instant);
 
-        let effects = Self::collect_effects(connection);
+        let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
 
         while let Some(endpoint_event) = connection.poll_endpoint_events() {
             if endpoint_event.is_drained() {
@@ -556,16 +533,6 @@ impl TransportEndpoint {
             self.transport_events
                 .push_back(TransportEvent::ConnectionEffects { effects, handle });
         }
-    }
-
-    fn collect_effects(connection: &mut TransportConnection) -> Vec<Effect> {
-        let mut effects = Vec::new();
-
-        while let Some(effect) = connection.poll_effect() {
-            effects.push(effect);
-        }
-
-        effects
     }
 
     fn handle_connection_closed(&mut self, handle: QuicConnectionHandle) {
@@ -659,11 +626,27 @@ impl TransportEndpoint {
     ) {
         let remote_address = quic_connection.remote_address();
 
-        let engine = WebTransportEngine::new(
-            handle.0 as u64,
-            authority,
-            Self::build_engine_parameters(&self.base_config, self.early_event_parameters),
-        );
+        let parameters = EngineParameters {
+            close_timeout: self.base_config.close_timeout.as_secs_f64(),
+            early_event_parameters: self.early_event_parameters,
+            initial_max_data: self.base_config.initial_max_data,
+            initial_max_streams_bidi: self.base_config.initial_max_streams_bidi,
+            initial_max_streams_uni: self.base_config.initial_max_streams_uni,
+            max_capsule_size: self.base_config.max_capsule_size,
+            max_field_section_size: self.base_config.max_field_section_size,
+            max_pending_datagrams: self.base_config.max_pending_datagrams,
+            max_pending_streams: self.base_config.max_pending_streams,
+            max_sessions: self.base_config.max_sessions,
+            max_streams_bidi: self.base_config.max_streams_bidi,
+            max_write_buffer_size: self.base_config.max_write_buffer_size,
+            pending_datagram_ttl: self
+                .base_config
+                .pending_datagram_ttl
+                .map(|pending_datagram_ttl| pending_datagram_ttl.as_secs_f64()),
+            session_receive_window: self.base_config.session_receive_window,
+        };
+
+        let engine = WebTransportEngine::new(handle.0 as u64, authority, parameters);
 
         let mut transport_connection = TransportConnection::new(
             quic_connection,
@@ -678,7 +661,7 @@ impl TransportEndpoint {
             self.endpoint.handle_event(handle, endpoint_event);
         }
 
-        let effects = Self::collect_effects(&mut transport_connection);
+        let effects: Vec<Effect> = iter::from_fn(|| transport_connection.poll_effect()).collect();
 
         self.connections.insert(handle, transport_connection);
 

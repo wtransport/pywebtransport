@@ -118,15 +118,15 @@ impl Reactor {
 
     fn bind_sockets(addresses: &[SocketAddr]) -> io::Result<Vec<(UdpSocket, UdpSocketState)>> {
         let mut sockets = Vec::new();
-        let mut bound_v4 = false;
-        let mut bound_v6 = false;
+        let mut ipv4_bound = false;
+        let mut ipv6_bound = false;
         let mut last_error = None;
 
         for address in addresses {
-            if address.is_ipv4() && bound_v4 {
+            if address.is_ipv4() && ipv4_bound {
                 continue;
             }
-            if address.is_ipv6() && bound_v6 {
+            if address.is_ipv6() && ipv6_bound {
                 continue;
             }
 
@@ -140,10 +140,10 @@ impl Reactor {
                     let state = UdpSocketState::new((&socket).into())?;
                     sockets.push((socket, state));
                     if address.is_ipv4() {
-                        bound_v4 = true;
+                        ipv4_bound = true;
                     }
                     if address.is_ipv6() {
-                        bound_v6 = true;
+                        ipv6_bound = true;
                     }
                 }
             }
@@ -189,7 +189,8 @@ impl Reactor {
     }
 
     fn handle_command(&mut self, command: RuntimeCommand) {
-        let (now, now_instant) = self.now_context();
+        let now_instant = Instant::now();
+        let now = now_instant.duration_since(self.start_instant).as_secs_f64();
 
         match command {
             RuntimeCommand::CancelCreateConnectionCommand { command_id } => {
@@ -222,19 +223,6 @@ impl Reactor {
                 self.endpoint.shutdown(now, now_instant);
             }
         }
-    }
-
-    fn notify_shutdown(&self) {
-        self.event_tx.push(RuntimeEvent::ReactorShutdown);
-
-        (self.waker)();
-    }
-
-    fn now_context(&self) -> (f64, Instant) {
-        let now_instant = Instant::now();
-        let now = now_instant.duration_since(self.start_instant).as_secs_f64();
-
-        (now, now_instant)
     }
 
     async fn receive_datagrams(&mut self) {
@@ -282,7 +270,8 @@ impl Reactor {
         }
 
         for (remote_address, local_ip, ecn, data) in datagrams {
-            let (now, now_instant) = self.now_context();
+            let now_instant = Instant::now();
+            let now = now_instant.duration_since(self.start_instant).as_secs_f64();
 
             let transmit = self.endpoint.handle_datagram(
                 remote_address,
@@ -331,7 +320,8 @@ impl Reactor {
                     self.receive_datagrams().await;
                 }
                 () = sleep_future => {
-                    let (now, now_instant) = self.now_context();
+                    let now_instant = Instant::now();
+                    let now = now_instant.duration_since(self.start_instant).as_secs_f64();
 
                     self.endpoint.handle_timeout(now, now_instant);
                 }
@@ -341,7 +331,9 @@ impl Reactor {
             self.flush_transport_events();
         }
 
-        self.notify_shutdown();
+        self.event_tx.push(RuntimeEvent::ReactorShutdown);
+
+        (self.waker)();
     }
 
     async fn send_transmit(&self, transmit: &QuicTransmit) {

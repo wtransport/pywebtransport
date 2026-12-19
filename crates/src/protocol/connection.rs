@@ -11,7 +11,9 @@ use crate::common::constants::{
     ERR_H3_MESSAGE_ERROR, ERR_H3_NO_ERROR, ERR_H3_REQUEST_CANCELLED, ERR_H3_REQUEST_REJECTED,
     ERR_LIB_CONNECTION_STATE_ERROR, ERR_LIB_SESSION_STATE_ERROR, ERR_LIB_STREAM_STATE_ERROR,
     ERR_WT_BUFFERED_STREAM_REJECTED, ERR_WT_REQUIREMENTS_NOT_MET, ERR_WT_SESSION_GONE,
-    H3_FIELD_STRING_SIZE_LIMIT, WT_AVAILABLE_PROTOCOLS, WT_PROTOCOL, WT_UPGRADE_TOKEN,
+    H3_FIELD_STRING_SIZE_LIMIT, HTTP_STATUS_CODE_MISDIRECTED_REQUEST,
+    HTTP_STATUS_CODE_NOT_IMPLEMENTED, HTTP_STATUS_CODE_OK, HTTP_STATUS_CODE_TOO_MANY_REQUESTS,
+    WT_AVAILABLE_PROTOCOLS, WT_PROTOCOL, WT_UPGRADE_TOKEN,
 };
 use crate::common::types::{
     CommandId, ConnectionHandle, ConnectionState, ErrorCode, ErrorSource, Headers, SessionId,
@@ -402,7 +404,7 @@ impl Connection {
         }
 
         if !utils::is_valid_path(session_request.path.as_bytes())
-            || !utils::is_valid_user_headers(&session_request.headers, true)
+            || !Session::is_valid_user_headers(&session_request.headers, true)
         {
             debug!(
                 "h3_headers validate invalid command_id={command_id} connection_handle={}",
@@ -601,7 +603,26 @@ impl Connection {
     }
 
     pub(super) fn get_diagnostics(&self, command_id: CommandId) -> Vec<Effect> {
-        let diagnostics = self.diagnostics_snapshot();
+        let diagnostics = ConnectionDiagnostics {
+            close_code: self.close_code,
+            close_reason: self.close_reason.clone(),
+            closed_at: self.closed_at,
+            connected_at: self.connected_at,
+            connection_handle: self.handle,
+            is_client: self.is_client,
+            local_goaway_sent: self.local_goaway_sent,
+            peer_enable_connect_protocol: self.peer_enable_connect_protocol,
+            peer_goaway_received: self.peer_goaway_received,
+            peer_h3_datagram: self.peer_h3_datagram,
+            peer_initial_max_data: self.peer_initial_max_data,
+            peer_initial_max_streams_bidi: self.peer_initial_max_streams_bidi,
+            peer_initial_max_streams_uni: self.peer_initial_max_streams_uni,
+            peer_max_datagram_frame_size_received: self.peer_max_datagram_frame_size_received,
+            peer_max_field_section_size: self.peer_max_field_section_size,
+            peer_settings_received: self.peer_settings_received,
+            peer_wt_enabled: self.peer_wt_enabled,
+            state: self.state,
+        };
 
         vec![Effect::CompleteUserCommand {
             command_id,
@@ -1224,7 +1245,10 @@ impl Connection {
 
         if self.is_client {
             if let Some(session) = self.sessions.get_mut(&stream_id) {
-                let status_code = utils::find_header(&headers, b":status")
+                let status_code = headers
+                    .iter()
+                    .find(|(key, _)| key == b":status".as_slice())
+                    .map(|(_, value)| value)
                     .and_then(|status| str::from_utf8(status).ok())
                     .and_then(|status| status.parse::<u16>().ok());
 
@@ -1265,7 +1289,8 @@ impl Connection {
             }
 
             if let Some(peer_max_field_section_size) = self.peer_max_field_section_size
-                && utils::field_size(b":status", b"200") > peer_max_field_section_size
+                && utils::field_size(b":status", HTTP_STATUS_CODE_OK.to_string().as_bytes())
+                    > peer_max_field_section_size
             {
                 debug!(
                     "h3_field_section validate exceeded connection_handle={} limit={peer_max_field_section_size} stream_id={stream_id}",
@@ -1300,9 +1325,15 @@ impl Connection {
                 return effects;
             }
 
-            let is_connect_method = utils::find_header(&headers, b":method")
+            let is_connect_method = headers
+                .iter()
+                .find(|(key, _)| key == b":method".as_slice())
+                .map(|(_, value)| value)
                 .is_some_and(|method| method == b"CONNECT".as_slice());
-            let is_webtransport_upgrade = utils::find_header(&headers, b":protocol")
+            let is_webtransport_upgrade = headers
+                .iter()
+                .find(|(key, _)| key == b":protocol".as_slice())
+                .map(|(_, value)| value)
                 .is_some_and(|protocol| protocol.eq_ignore_ascii_case(WT_UPGRADE_TOKEN));
 
             if !is_connect_method || !is_webtransport_upgrade {
@@ -1312,7 +1343,10 @@ impl Connection {
                 );
                 effects.push(Effect::SendH3Headers {
                     end_stream: true,
-                    headers: vec![(Bytes::from_static(b":status"), Bytes::from("501"))],
+                    headers: vec![(
+                        Bytes::from_static(b":status"),
+                        Bytes::from(HTTP_STATUS_CODE_NOT_IMPLEMENTED.to_string()),
+                    )],
                     stream_id,
                 });
                 effects.push(Effect::StopH3RequestStream {
@@ -1340,7 +1374,10 @@ impl Connection {
                 return effects;
             }
 
-            let is_https_scheme = utils::find_header(&headers, b":scheme")
+            let is_https_scheme = headers
+                .iter()
+                .find(|(key, _)| key == b":scheme".as_slice())
+                .map(|(_, value)| value)
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"https"));
 
             if !is_https_scheme {
@@ -1350,7 +1387,10 @@ impl Connection {
                 );
                 effects.push(Effect::SendH3Headers {
                     end_stream: true,
-                    headers: vec![(Bytes::from_static(b":status"), Bytes::from("421"))],
+                    headers: vec![(
+                        Bytes::from_static(b":status"),
+                        Bytes::from(HTTP_STATUS_CODE_MISDIRECTED_REQUEST.to_string()),
+                    )],
                     stream_id,
                 });
                 effects.push(Effect::StopH3RequestStream {
@@ -1391,7 +1431,10 @@ impl Connection {
                 );
                 effects.push(Effect::SendH3Headers {
                     end_stream: true,
-                    headers: vec![(Bytes::from_static(b":status"), Bytes::from("429"))],
+                    headers: vec![(
+                        Bytes::from_static(b":status"),
+                        Bytes::from(HTTP_STATUS_CODE_TOO_MANY_REQUESTS.to_string()),
+                    )],
                     stream_id,
                 });
                 effects.push(Effect::StopH3RequestStream {
@@ -1404,7 +1447,10 @@ impl Connection {
 
             effects.extend(self.prune_terminated_session(now));
 
-            let path = utils::find_header(&headers, b":path")
+            let path = headers
+                .iter()
+                .find(|(key, _)| key == b":path".as_slice())
+                .map(|(_, value)| value)
                 .and_then(|path| str::from_utf8(path).ok())
                 .unwrap_or("/")
                 .to_owned();
@@ -1874,29 +1920,6 @@ impl Connection {
         self.stream_session_ids
             .retain(|_, stream_session_id| *stream_session_id != session_id);
         self.handle_session_closed(session_id, is_accepted);
-    }
-
-    fn diagnostics_snapshot(&self) -> ConnectionDiagnostics {
-        ConnectionDiagnostics {
-            close_code: self.close_code,
-            close_reason: self.close_reason.clone(),
-            closed_at: self.closed_at,
-            connected_at: self.connected_at,
-            connection_handle: self.handle,
-            is_client: self.is_client,
-            local_goaway_sent: self.local_goaway_sent,
-            peer_enable_connect_protocol: self.peer_enable_connect_protocol,
-            peer_goaway_received: self.peer_goaway_received,
-            peer_h3_datagram: self.peer_h3_datagram,
-            peer_initial_max_data: self.peer_initial_max_data,
-            peer_initial_max_streams_bidi: self.peer_initial_max_streams_bidi,
-            peer_initial_max_streams_uni: self.peer_initial_max_streams_uni,
-            peer_max_datagram_frame_size_received: self.peer_max_datagram_frame_size_received,
-            peer_max_field_section_size: self.peer_max_field_section_size,
-            peer_settings_received: self.peer_settings_received,
-            peer_wt_enabled: self.peer_wt_enabled,
-            state: self.state,
-        }
     }
 
     fn fail_session_requests(&mut self, reason: &'static str) -> Vec<Effect> {

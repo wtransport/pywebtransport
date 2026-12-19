@@ -12,8 +12,9 @@ use tracing::debug;
 use crate::common::constants::{
     ERR_APP_NO_ERROR, ERR_H3_NO_ERROR, ERR_H3_REQUEST_CANCELLED, ERR_LIB_SESSION_STATE_ERROR,
     ERR_LIB_STREAM_STATE_ERROR, ERR_WT_ALPN_ERROR, ERR_WT_BUFFERED_STREAM_REJECTED,
-    ERR_WT_FLOW_CONTROL_ERROR, ERR_WT_SESSION_GONE, H3_FIELD_STRING_SIZE_LIMIT, QUIC_VARINT_LIMIT,
-    WT_CLOSE_REASON_SIZE_LIMIT, WT_EXPORTER_LABEL, WT_PROTOCOL, WT_STREAMS_LIMIT,
+    ERR_WT_FLOW_CONTROL_ERROR, ERR_WT_SESSION_GONE, H3_FIELD_STRING_SIZE_LIMIT,
+    HTTP_STATUS_CODE_OK, QUIC_VARINT_LIMIT, WT_AVAILABLE_PROTOCOLS, WT_CLOSE_REASON_SIZE_LIMIT,
+    WT_EXPORTER_LABEL, WT_PROTOCOL, WT_STREAMS_LIMIT,
 };
 use crate::common::types::{
     CommandId, ErrorCode, ErrorSource, Headers, SessionId, SessionState, StreamDirection, StreamId,
@@ -22,6 +23,8 @@ use crate::protocol::events::{CommandResult, Effect};
 use crate::protocol::h3::H3Capsule;
 use crate::protocol::stream::{Stream, StreamEvent, StreamParameters};
 use crate::protocol::utils;
+
+const CREDIT_REPLENISH_DIVISOR: u64 = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SessionDiagnostics {
@@ -305,7 +308,7 @@ impl Session {
             return effects;
         }
 
-        if !utils::is_valid_user_headers(&headers, false) {
+        if !Self::is_valid_user_headers(&headers, false) {
             debug!(
                 "h3_headers validate invalid command_id={command_id} session_id={}",
                 self.id
@@ -319,8 +322,10 @@ impl Session {
             return effects;
         }
 
-        let mut response_headers: Headers =
-            vec![(Bytes::from_static(b":status"), Bytes::from("200"))];
+        let mut response_headers: Headers = vec![(
+            Bytes::from_static(b":status"),
+            Bytes::from(HTTP_STATUS_CODE_OK.to_string()),
+        )];
         response_headers.extend(headers);
 
         if let Some(ref wt_protocol) = wt_protocol {
@@ -405,7 +410,7 @@ impl Session {
         );
         self.ready_at = Some(now);
         self.response_headers = Some(response_headers.clone());
-        self.status_code = Some(200);
+        self.status_code = Some(HTTP_STATUS_CODE_OK);
         self.wt_protocol.clone_from(&wt_protocol);
         self.state = SessionState::Connected;
 
@@ -418,7 +423,7 @@ impl Session {
         effects.push(Effect::EmitSessionEvent {
             event: SessionEvent::Ready {
                 response_headers,
-                status_code: 200,
+                status_code: HTTP_STATUS_CODE_OK,
                 wt_protocol,
             },
             session_id: self.id,
@@ -730,7 +735,38 @@ impl Session {
     }
 
     pub(super) fn get_diagnostics(&self, command_id: CommandId) -> Vec<Effect> {
-        let diagnostics = self.diagnostics_snapshot();
+        let diagnostics = SessionDiagnostics {
+            close_code: self.close_code,
+            close_reason: self.close_reason.clone(),
+            closed_at: self.closed_at,
+            created_at: self.created_at,
+            data_consumed: self.data_consumed,
+            data_received: self.data_received,
+            data_sent: self.data_sent,
+            flow_control_negotiated: self.flow_control_negotiated,
+            headers: self.headers.clone(),
+            is_client: self.is_client,
+            local_max_data: self.local_max_data,
+            local_max_streams_bidi: self.local_max_streams_bidi,
+            local_max_streams_uni: self.local_max_streams_uni,
+            local_streams_bidi_opened: self.local_streams_bidi_opened,
+            local_streams_uni_opened: self.local_streams_uni_opened,
+            path: self.path.clone(),
+            peer_max_data: self.peer_max_data,
+            peer_max_streams_bidi: self.peer_max_streams_bidi,
+            peer_max_streams_uni: self.peer_max_streams_uni,
+            peer_streams_bidi_closed: self.peer_streams_bidi_closed,
+            peer_streams_bidi_opened: self.peer_streams_bidi_opened,
+            peer_streams_uni_closed: self.peer_streams_uni_closed,
+            peer_streams_uni_opened: self.peer_streams_uni_opened,
+            ready_at: self.ready_at,
+            response_headers: self.response_headers.clone(),
+            session_id: self.id,
+            state: self.state,
+            status_code: self.status_code,
+            wt_available_protocols: self.wt_available_protocols.clone(),
+            wt_protocol: self.wt_protocol.clone(),
+        };
 
         vec![Effect::CompleteUserCommand {
             command_id,
@@ -772,19 +808,9 @@ impl Session {
             }];
         }
 
-        let label_length = u8::try_from(label.len()).unwrap_or(u8::MAX);
-        let context_length = u8::try_from(context.len()).unwrap_or(u8::MAX);
-
-        let mut exporter_context = BytesMut::with_capacity(8 + 1 + label.len() + 1 + context.len());
-        exporter_context.put_u64(self.id);
-        exporter_context.put_u8(label_length);
-        exporter_context.put_slice(label.as_bytes());
-        exporter_context.put_u8(context_length);
-        exporter_context.put_slice(context);
-
         vec![Effect::GetTlsKeyingMaterial {
             command_id,
-            context: exporter_context.freeze(),
+            context: encode_exporter_context(self.id, label, context),
             label: WT_EXPORTER_LABEL.to_owned(),
             length,
         }]
@@ -1070,6 +1096,22 @@ impl Session {
 
     pub(super) fn is_terminated(&self) -> bool {
         matches!(self.state, SessionState::Closed | SessionState::Closing)
+    }
+
+    pub(super) fn is_valid_user_headers(headers: &Headers, is_request: bool) -> bool {
+        headers.iter().all(|(key, value)| {
+            let key = key.as_ref();
+            let value = value.as_ref();
+
+            utils::is_valid_header(key, value)
+                && !(key.starts_with(b":")
+                    || utils::is_connection_specific_header(key, value, is_request)
+                    || (is_request && key == b"host")
+                    || matches!(
+                        key,
+                        WT_AVAILABLE_PROTOCOLS | WT_PROTOCOL | b"content-length"
+                    ))
+        })
     }
 
     pub(super) fn read_datagram(&mut self, command_id: CommandId, now: f64) -> Vec<Effect> {
@@ -1925,7 +1967,7 @@ impl Session {
             return effects;
         }
 
-        if !utils::is_valid_user_headers(&headers, false) {
+        if !Self::is_valid_user_headers(&headers, false) {
             debug!(
                 "h3_headers validate invalid command_id={command_id} session_id={}",
                 self.id
@@ -2241,41 +2283,6 @@ impl Session {
         effects
     }
 
-    fn diagnostics_snapshot(&self) -> SessionDiagnostics {
-        SessionDiagnostics {
-            close_code: self.close_code,
-            close_reason: self.close_reason.clone(),
-            closed_at: self.closed_at,
-            created_at: self.created_at,
-            data_consumed: self.data_consumed,
-            data_received: self.data_received,
-            data_sent: self.data_sent,
-            flow_control_negotiated: self.flow_control_negotiated,
-            headers: self.headers.clone(),
-            is_client: self.is_client,
-            local_max_data: self.local_max_data,
-            local_max_streams_bidi: self.local_max_streams_bidi,
-            local_max_streams_uni: self.local_max_streams_uni,
-            local_streams_bidi_opened: self.local_streams_bidi_opened,
-            local_streams_uni_opened: self.local_streams_uni_opened,
-            path: self.path.clone(),
-            peer_max_data: self.peer_max_data,
-            peer_max_streams_bidi: self.peer_max_streams_bidi,
-            peer_max_streams_uni: self.peer_max_streams_uni,
-            peer_streams_bidi_closed: self.peer_streams_bidi_closed,
-            peer_streams_bidi_opened: self.peer_streams_bidi_opened,
-            peer_streams_uni_closed: self.peer_streams_uni_closed,
-            peer_streams_uni_opened: self.peer_streams_uni_opened,
-            ready_at: self.ready_at,
-            response_headers: self.response_headers.clone(),
-            session_id: self.id,
-            state: self.state,
-            status_code: self.status_code,
-            wt_available_protocols: self.wt_available_protocols.clone(),
-            wt_protocol: self.wt_protocol.clone(),
-        }
-    }
-
     fn flush_blocked_writes(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
 
@@ -2371,7 +2378,7 @@ impl Session {
         let threshold = if force_send || new_limit == QUIC_VARINT_LIMIT {
             0
         } else {
-            self.receive_window / 2
+            self.receive_window / CREDIT_REPLENISH_DIVISOR
         };
 
         if new_limit <= self.local_max_data.saturating_add(threshold) {
@@ -2424,7 +2431,7 @@ impl Session {
         let threshold = if force_send || new_limit == WT_STREAMS_LIMIT {
             0
         } else {
-            initial / 2
+            initial / CREDIT_REPLENISH_DIVISOR
         };
 
         if new_limit <= current || new_limit < current.saturating_add(threshold) {
@@ -2543,6 +2550,20 @@ pub(super) struct SessionParameters {
     pub(super) peer_max_streams_uni: u64,
     pub(super) pending_datagram_ttl: Option<f64>,
     pub(super) receive_window: u64,
+}
+
+fn encode_exporter_context(session_id: SessionId, label: &str, context: &[u8]) -> Bytes {
+    let label_length = u8::try_from(label.len()).unwrap_or(u8::MAX);
+    let context_length = u8::try_from(context.len()).unwrap_or(u8::MAX);
+
+    let mut buffer = BytesMut::with_capacity(8 + 1 + label.len() + 1 + context.len());
+    buffer.put_u64(session_id);
+    buffer.put_u8(label_length);
+    buffer.put_slice(label.as_bytes());
+    buffer.put_u8(context_length);
+    buffer.put_slice(context);
+
+    buffer.freeze()
 }
 
 #[cfg(test)]

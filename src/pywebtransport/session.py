@@ -235,9 +235,9 @@ class WebTransportSession:
             )
         except (ConnectionError, SessionError) as e:
             if "channel closed" not in str(e):
-                _logger.warning("wt_session close failed session_id=%d err=%s", self.session_id, e)
+                _logger.warning("wt_session close failed session_id=%d err=%s", self.session_id, e, exc_info=True)
         except Exception as e:
-            _logger.warning("wt_session close failed session_id=%d err=%s", self.session_id, e)
+            _logger.warning("wt_session close failed session_id=%d err=%s", self.session_id, e, exc_info=True)
 
     async def create_bidirectional_stream(self) -> WebTransportBidirectionalStream:
         """Instantiate a bidirectional stream."""

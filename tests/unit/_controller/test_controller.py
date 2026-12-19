@@ -227,6 +227,27 @@ class TestEndpointController:
 
         mock_endpoint.cancel_create_connection_command.assert_called_once_with(command_id=command_id)
 
+    async def test_create_connection_cancelled_without_endpoint(
+        self, controller: EndpointController, mock_endpoint: Any, mocker: MockerFixture
+    ) -> None:
+        mock_warning = mocker.patch(target="pywebtransport._controller.controller._logger.warning")
+        task = asyncio.create_task(
+            coro=controller.create_connection(
+                authority="localhost", remote_addresses=[("127.0.0.1", 443)], server_name="localhost"
+            )
+        )
+        await asyncio.sleep(delay=0)
+        controller._endpoint = None
+
+        task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await task
+
+        assert not controller._pending_manager._commands
+        mock_endpoint.cancel_create_connection_command.assert_not_called()
+        mock_warning.assert_called_once()
+
     async def test_create_connection_failure(self, controller: EndpointController, mock_endpoint: Any) -> None:
         mock_endpoint.create_connection.side_effect = ValueError("mock connection error")
 
@@ -249,6 +270,16 @@ class TestEndpointController:
             )
 
         assert exception_info.value is exception
+        assert not controller._pending_manager._commands
+
+    async def test_create_connection_not_started(self, mock_config: Any, mock_connection_factory: Any) -> None:
+        controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
+
+        with pytest.raises(expected_exception=ConnectionError, match="wt_connection open failed"):
+            await controller.create_connection(
+                authority="localhost", remote_addresses=[("127.0.0.1", 443)], server_name="localhost"
+            )
+
         assert not controller._pending_manager._commands
 
     async def test_create_connection_success(
@@ -612,17 +643,6 @@ class TestEndpointController:
         assert not controller._remote_addresses
         assert not controller._runtime_shutdown_event.is_set()
 
-    def test_require_endpoint_not_started(self, mock_config: Any, mock_connection_factory: Any) -> None:
-        controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
-
-        with pytest.raises(expected_exception=RuntimeError, match="rt validate failed"):
-            controller._require_endpoint()
-
-    def test_require_endpoint_started(self, controller: EndpointController, mock_endpoint: Any) -> None:
-        result = controller._require_endpoint()
-
-        assert result is mock_endpoint
-
     async def test_run_waker_loop_cancelled(
         self, mock_endpoint: Any, mock_waker: Any, mocker: MockerFixture, mock_config: Any, mock_connection_factory: Any
     ) -> None:
@@ -770,6 +790,22 @@ class TestEndpointController:
 
         assert exception_info.value.connection_handle == 1
         mock_convert.assert_called_once_with(event=event)
+
+    def test_send_protocol_event_not_started(
+        self, mock_config: Any, mock_connection_factory: Any, mocker: MockerFixture
+    ) -> None:
+        event = UserDrainConnection(command_id=7)
+        mocker.patch(
+            target="pywebtransport._controller.controller.conversion.convert_protocol_event", return_value=(99, ())
+        )
+        controller = EndpointController(connection_factory=mock_connection_factory, config=mock_config, is_client=True)
+
+        with pytest.raises(
+            expected_exception=ConnectionError, match="rt_event send failed actual=UserDrainConnection"
+        ) as exception_info:
+            controller.send_protocol_event(handle=1, command_id=7, event=event)
+
+        assert exception_info.value.connection_handle == 1
 
     def test_send_protocol_event_success(
         self, controller: EndpointController, mock_endpoint: Any, mocker: MockerFixture

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from pywebtransport import ClientConfig, ConfigurationError, Headers, ServerConfig
-from pywebtransport.config import _FIELD_SECTION_SIZE_LIMIT
+from pywebtransport.config import _H3_FIELD_SECTION_SIZE_LIMIT
 from pywebtransport.constants import (
     DEFAULT_CONNECTION_ATTEMPT_DELAY,
     DEFAULT_CONNECTION_RECEIVE_WINDOW,
@@ -224,7 +224,10 @@ class TestClientConfig:
             ({"max_connections": 5.5}, "cfg_max_connections validate invalid"),
             ({"max_field_section_size": 0}, "cfg_max_field_section_size validate invalid"),
             ({"max_field_section_size": 5.5}, "cfg_max_field_section_size validate invalid"),
-            ({"max_field_section_size": _FIELD_SECTION_SIZE_LIMIT + 1}, "cfg_max_field_section_size validate invalid"),
+            (
+                {"max_field_section_size": _H3_FIELD_SECTION_SIZE_LIMIT + 1},
+                "cfg_max_field_section_size validate invalid",
+            ),
             ({"max_idle_timeout": 0}, "cfg_max_idle_timeout validate invalid"),
             ({"max_idle_timeout": 0.0005}, "cfg_max_idle_timeout validate invalid"),
             ({"max_idle_timeout": QUIC_VARINT_LIMIT // 1000 + 1}, "cfg_max_idle_timeout validate invalid"),
@@ -388,7 +391,10 @@ class TestServerConfig:
             ({"max_connection_early_events": 5.5}, "cfg_max_connection_early_events validate invalid"),
             ({"max_connections": 0}, "cfg_max_connections validate invalid"),
             ({"max_field_section_size": 0}, "cfg_max_field_section_size validate invalid"),
-            ({"max_field_section_size": _FIELD_SECTION_SIZE_LIMIT + 1}, "cfg_max_field_section_size validate invalid"),
+            (
+                {"max_field_section_size": _H3_FIELD_SECTION_SIZE_LIMIT + 1},
+                "cfg_max_field_section_size validate invalid",
+            ),
             ({"max_pending_datagrams": 0}, "cfg_max_pending_datagrams validate invalid"),
             ({"max_pending_streams": 0}, "cfg_max_pending_streams validate invalid"),
             (

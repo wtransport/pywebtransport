@@ -420,12 +420,10 @@ class WebTransportSendStream(WebTransportStream):
 
     async def write(self, *, data: Buffer, end_stream: bool = False) -> None:
         """Write data to the stream."""
-        try:
-            data = _ensure_buffer(data=data)
-        except TypeError as e:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
             raise StreamError(
                 message=f"wt_stream validate invalid stream_id={self.stream_id}", stream_id=self.stream_id
-            ) from e
+            ) from TypeError(f"mem_buffer validate invalid actual={type(data).__name__} expected=buffer")
 
         if self._is_closed:
             raise StreamError(message=f"wt_stream resolve failed stream_id={self.stream_id}", stream_id=self.stream_id)
@@ -447,12 +445,10 @@ class WebTransportSendStream(WebTransportStream):
 
     async def write_all(self, *, data: Buffer, end_stream: bool = False) -> None:
         """Write data to the stream in chunks."""
-        try:
-            data = _ensure_buffer(data=data)
-        except TypeError as e:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
             raise StreamError(
                 message=f"wt_stream validate invalid stream_id={self.stream_id}", stream_id=self.stream_id
-            ) from e
+            ) from TypeError(f"mem_buffer validate invalid actual={type(data).__name__} expected=buffer")
 
         offset = 0
         data_length = len(data)
@@ -485,9 +481,3 @@ class WebTransportBidirectionalStream(WebTransportSendStream, WebTransportReceiv
         else:
             await self.stop_receiving(error_code=error_code)
         await super().close(error_code=error_code)
-
-
-def _ensure_buffer(*, data: Buffer) -> Buffer:
-    if not isinstance(data, (bytes, bytearray, memoryview)):
-        raise TypeError(f"mem_buffer validate invalid actual={type(data).__name__} expected=buffer")
-    return data

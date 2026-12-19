@@ -147,6 +147,15 @@ fn test_http_capsule_types_match_specification(
 }
 
 #[rstest]
+#[case(HTTP_STATUS_CODE_MISDIRECTED_REQUEST, 421)]
+#[case(HTTP_STATUS_CODE_NOT_IMPLEMENTED, 501)]
+#[case(HTTP_STATUS_CODE_OK, 200)]
+#[case(HTTP_STATUS_CODE_TOO_MANY_REQUESTS, 429)]
+fn test_http_status_codes_match_specification(#[case] status_code: u16, #[case] expected: u16) {
+    assert_eq!(status_code, expected);
+}
+
+#[rstest]
 #[case(H3_MIN_UNIDIRECTIONAL_STREAM_COUNT, 3)]
 #[case(WT_SESSION_CONNECT_STREAM_COUNT, 1)]
 fn test_infrastructure_stream_counts_match_specification(

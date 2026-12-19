@@ -48,7 +48,7 @@ async def test_stream_creation() -> bool:
                 logger.info("SUCCESS: Stream creation succeeded")
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Connection failed: %s", e)
+        logger.error("FAILURE: Connection failed: %s", e, exc_info=True)
         return False
     except StreamError as e:
         logger.error("FAILURE: Stream creation failed: %s", e, exc_info=True)
@@ -90,7 +90,7 @@ async def test_simple_echo() -> bool:
                     logger.error("   - Received: %r", response_data)
                     return False
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -133,7 +133,7 @@ async def test_multiple_messages() -> bool:
                     logger.error("FAILURE: Only %d/%d messages were successful", success_count, len(messages))
                     return False
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)

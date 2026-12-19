@@ -20,7 +20,7 @@ from pywebtransport.config import ClientConfig
 from pywebtransport.connection import WebTransportConnection
 from pywebtransport.exceptions import ClientError, ConnectionError, TimeoutError
 from pywebtransport.session import WebTransportSession
-from pywebtransport.types import Address, ConnectionHandle, Headers
+from pywebtransport.types import Address, Headers
 from pywebtransport.version import __version__
 
 _HTTPS_DEFAULT_PORT: Final[int] = 443
@@ -56,7 +56,11 @@ class WebTransportClient:
 
         self._closed = False
         self._controller = EndpointController(
-            connection_factory=self._create_connection, config=self._config, is_client=True
+            connection_factory=lambda controller, handle: WebTransportConnection(
+                handle=handle, controller=controller, config=self._config, is_client=True
+            ),
+            config=self._config,
+            is_client=True,
         )
 
         self._close_task: asyncio.Task[None] | None = None
@@ -172,9 +176,6 @@ class WebTransportClient:
             self._closed = True
 
             _logger.info("app_client close")
-
-    def _create_connection(self, controller: EndpointController, handle: ConnectionHandle) -> WebTransportConnection:
-        return WebTransportConnection(handle=handle, controller=controller, config=self._config, is_client=True)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)

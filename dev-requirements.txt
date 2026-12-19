@@ -18,18 +18,19 @@ iniconfig==2.1.0
     # via pytest
 isort==9.0.2
     # via pywebtransport (pyproject.toml)
-librt==0.16.0
+librt==0.17.0
     # via mypy
 maturin[patchelf]==1.16.0
     # via pywebtransport (pyproject.toml)
 mccabe==0.7.0
     # via flake8
-mypy==2.4.1
+mypy==2.5.0
     # via pywebtransport (pyproject.toml)
-mypy-extensions==1.1.0
+mypy-extensions==1.2.0
     # via
     #   black
     #   isort
+    #   librt
     #   mypy
 packaging==25.0
     # via
@@ -74,7 +75,7 @@ pytest-mock==3.17.0
     # via pywebtransport (pyproject.toml)
 pytokens==0.4.1
     # via black
-types-psutil==7.2.2.20261216
+types-psutil==7.2.2.20261217
     # via pywebtransport (pyproject.toml)
 typing-extensions==4.15.0
     # via mypy

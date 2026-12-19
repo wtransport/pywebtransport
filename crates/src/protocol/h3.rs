@@ -159,7 +159,7 @@ impl H3 {
     ) -> Vec<Effect> {
         vec![Effect::GetQuicMaxDatagramSize {
             command_id,
-            header_length: utils::varint_length(session_id / 4),
+            header_length: utils::varint_length(session_id / QUIC_STREAM_TYPE_COUNT),
         }]
     }
 
@@ -240,7 +240,14 @@ impl H3 {
                     )
                 }
             }
-            ProtocolEvent::QuicStreamReceived { stream_id } => Ok(self.receive_stream(*stream_id)),
+            ProtocolEvent::QuicStreamReceived { stream_id } => {
+                self.streams.insert(*stream_id, H3Stream::default());
+
+                Ok(vec![Effect::ReceiveQuicStreamData {
+                    max_size: 1,
+                    stream_id: *stream_id,
+                }])
+            }
             _ => Ok(Vec::new()),
         };
 
@@ -317,11 +324,14 @@ impl H3 {
         end_stream: bool,
     ) -> Vec<Effect> {
         let frame_payload = encode_capsule(capsule);
-        let frame_header = encode_frame_header(H3_FRAME_TYPE_DATA, frame_payload.len());
+
+        let mut frame_header = BytesMut::with_capacity(2 * utils::varint_length(QUIC_VARINT_LIMIT));
+        utils::write_varint(&mut frame_header, H3_FRAME_TYPE_DATA);
+        utils::write_varint(&mut frame_header, frame_payload.len() as u64);
 
         vec![
             Effect::SendQuicStreamData {
-                data: frame_header,
+                data: frame_header.freeze(),
                 end_stream: false,
                 stream_id,
             },
@@ -339,7 +349,7 @@ impl H3 {
         data: Bytes,
     ) -> Vec<Effect> {
         let mut header = BytesMut::new();
-        utils::write_varint(&mut header, session_id / 4);
+        utils::write_varint(&mut header, session_id / QUIC_STREAM_TYPE_COUNT);
 
         vec![Effect::SendQuicDatagram {
             command_id,
@@ -381,12 +391,13 @@ impl H3 {
             return effects;
         }
 
-        let mut payload = BytesMut::with_capacity(8);
+        let mut payload = BytesMut::with_capacity(utils::varint_length(QUIC_VARINT_LIMIT));
         utils::write_varint(&mut payload, self.local_goaway_identifier);
-        let header = encode_frame_header(H3_FRAME_TYPE_GOAWAY, payload.len());
 
-        let mut frame = BytesMut::with_capacity(header.len() + payload.len());
-        frame.put(header);
+        let mut frame =
+            BytesMut::with_capacity(2 * utils::varint_length(QUIC_VARINT_LIMIT) + payload.len());
+        utils::write_varint(&mut frame, H3_FRAME_TYPE_GOAWAY);
+        utils::write_varint(&mut frame, payload.len() as u64);
         frame.put(payload);
 
         debug!("h3_goaway send");
@@ -417,11 +428,13 @@ impl H3 {
             Ok(frame_payload) => Bytes::from(frame_payload),
         };
 
-        let frame_header = encode_frame_header(H3_FRAME_TYPE_HEADERS, frame_payload.len());
+        let mut frame_header = BytesMut::with_capacity(2 * utils::varint_length(QUIC_VARINT_LIMIT));
+        utils::write_varint(&mut frame_header, H3_FRAME_TYPE_HEADERS);
+        utils::write_varint(&mut frame_header, frame_payload.len() as u64);
 
         vec![
             Effect::SendQuicStreamData {
-                data: frame_header,
+                data: frame_header.freeze(),
                 end_stream: false,
                 stream_id,
             },
@@ -601,17 +614,22 @@ impl H3 {
                     frame_data.len()
                 );
 
-                let is_interim_response = utils::find_header(&headers, b":status")
-                    .is_some_and(|status| status.starts_with(b"1"));
+                let status = headers
+                    .iter()
+                    .find(|(key, _)| key == b":status".as_slice())
+                    .map(|(_, value)| value);
+                let is_interim_response = status.is_some_and(|status| status.starts_with(b"1"));
 
                 if is_interim_response {
                     return Ok(());
                 }
 
-                let is_webtransport_upgrade = utils::find_header(&headers, b":protocol")
+                let is_webtransport_upgrade = headers
+                    .iter()
+                    .find(|(key, _)| key == b":protocol".as_slice())
+                    .map(|(_, value)| value)
                     .is_some_and(|protocol| protocol.eq_ignore_ascii_case(WT_UPGRADE_TOKEN));
-                let is_successful_status = utils::find_header(&headers, b":status")
-                    .is_some_and(|status| status.starts_with(b"2"));
+                let is_successful_status = status.is_some_and(|status| status.starts_with(b"2"));
 
                 if is_webtransport_upgrade {
                     stream.is_connect_stream = true;
@@ -690,23 +708,29 @@ impl H3 {
                 self.local_decoder_stream_id = Some(stream_id);
                 debug!("qpack_decoder_stream create stream_id={stream_id}");
 
-                let settings_frame = self.initialize_settings();
-                let [control_data, encoder_data, decoder_data] =
-                    Self::initialize_local_streams(&settings_frame);
+                let mut control_data = BytesMut::new();
+                utils::write_varint(&mut control_data, H3_STREAM_TYPE_CONTROL);
+                control_data.put(self.initialize_settings());
+
+                let mut encoder_data = BytesMut::new();
+                utils::write_varint(&mut encoder_data, H3_STREAM_TYPE_QPACK_ENCODER);
+
+                let mut decoder_data = BytesMut::new();
+                utils::write_varint(&mut decoder_data, H3_STREAM_TYPE_QPACK_DECODER);
 
                 vec![
                     Effect::SendQuicStreamData {
-                        data: control_data,
+                        data: control_data.freeze(),
                         end_stream: false,
                         stream_id: control_stream_id,
                     },
                     Effect::SendQuicStreamData {
-                        data: encoder_data,
+                        data: encoder_data.freeze(),
                         end_stream: false,
                         stream_id: encoder_stream_id,
                     },
                     Effect::SendQuicStreamData {
-                        data: decoder_data,
+                        data: decoder_data.freeze(),
                         end_stream: false,
                         stream_id,
                     },
@@ -746,7 +770,8 @@ impl H3 {
                     H3_FRAME_TYPE_WT_STREAM
                 };
 
-                let mut buffer = BytesMut::with_capacity(16);
+                let mut buffer =
+                    BytesMut::with_capacity(2 * utils::varint_length(QUIC_VARINT_LIMIT));
                 utils::write_varint(&mut buffer, stream_type);
                 utils::write_varint(&mut buffer, session_id);
 
@@ -777,24 +802,6 @@ impl H3 {
         }
     }
 
-    fn initialize_local_streams(settings_frame: &Bytes) -> [Bytes; 3] {
-        let mut control_data = BytesMut::new();
-        utils::write_varint(&mut control_data, H3_STREAM_TYPE_CONTROL);
-        control_data.extend_from_slice(settings_frame);
-
-        let mut encoder_data = BytesMut::new();
-        utils::write_varint(&mut encoder_data, H3_STREAM_TYPE_QPACK_ENCODER);
-
-        let mut decoder_data = BytesMut::new();
-        utils::write_varint(&mut decoder_data, H3_STREAM_TYPE_QPACK_DECODER);
-
-        [
-            control_data.freeze(),
-            encoder_data.freeze(),
-            decoder_data.freeze(),
-        ]
-    }
-
     fn initialize_settings(&self) -> Bytes {
         let settings = H3Settings {
             enable_connect_protocol: (!self.is_client).then_some(1),
@@ -808,10 +815,11 @@ impl H3 {
             wt_initial_max_streams_uni: Some(self.initial_max_streams_uni),
         };
         let payload = encode_settings(&settings);
-        let header = encode_frame_header(H3_FRAME_TYPE_SETTINGS, payload.len());
 
-        let mut frame = BytesMut::with_capacity(header.len() + payload.len());
-        frame.put(header);
+        let mut frame =
+            BytesMut::with_capacity(2 * utils::varint_length(QUIC_VARINT_LIMIT) + payload.len());
+        utils::write_varint(&mut frame, H3_FRAME_TYPE_SETTINGS);
+        utils::write_varint(&mut frame, payload.len() as u64);
         frame.put(payload);
 
         frame.freeze()
@@ -950,95 +958,7 @@ impl H3 {
                     break;
                 };
 
-                if is_control_stream {
-                    if frame_type != H3_FRAME_TYPE_SETTINGS && !self.settings_received {
-                        debug!(
-                            "h3_settings validate invalid actual={frame_type} expected=h3_frame_type_settings stream_id={stream_id}"
-                        );
-                        return Err(H3Error::Connection {
-                            error_code: ERR_H3_MISSING_SETTINGS,
-                            reason: "h3_settings validate invalid",
-                        });
-                    }
-
-                    match frame_type {
-                        H3_FRAME_TYPE_DATA
-                        | H3_FRAME_TYPE_HEADERS
-                        | H3_FRAME_TYPE_PUSH_PROMISE
-                        | H3_FRAME_TYPE_RESERVED_CONTINUATION
-                        | H3_FRAME_TYPE_RESERVED_PING
-                        | H3_FRAME_TYPE_RESERVED_PRIORITY
-                        | H3_FRAME_TYPE_RESERVED_WINDOW_UPDATE
-                        | H3_FRAME_TYPE_WT_STREAM => {
-                            debug!(
-                                "h3_control_stream validate invalid actual={frame_type} stream_id={stream_id}"
-                            );
-                            return Err(H3Error::Connection {
-                                error_code: ERR_H3_FRAME_UNEXPECTED,
-                                reason: "h3_control_stream validate invalid",
-                            });
-                        }
-                        H3_FRAME_TYPE_MAX_PUSH_ID if self.is_client => {
-                            debug!("h3_max_push_id validate invalid stream_id={stream_id}");
-                            return Err(H3Error::Connection {
-                                error_code: ERR_H3_FRAME_UNEXPECTED,
-                                reason: "h3_max_push_id validate invalid",
-                            });
-                        }
-                        H3_FRAME_TYPE_SETTINGS if self.settings_received => {
-                            debug!("h3_settings validate invalid stream_id={stream_id}");
-                            return Err(H3Error::Connection {
-                                error_code: ERR_H3_FRAME_UNEXPECTED,
-                                reason: "h3_settings validate invalid",
-                            });
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match frame_type {
-                        H3_FRAME_TYPE_CANCEL_PUSH
-                        | H3_FRAME_TYPE_GOAWAY
-                        | H3_FRAME_TYPE_MAX_PUSH_ID
-                        | H3_FRAME_TYPE_RESERVED_CONTINUATION
-                        | H3_FRAME_TYPE_RESERVED_PING
-                        | H3_FRAME_TYPE_RESERVED_PRIORITY
-                        | H3_FRAME_TYPE_RESERVED_WINDOW_UPDATE
-                        | H3_FRAME_TYPE_SETTINGS
-                        | H3_FRAME_TYPE_WT_STREAM => {
-                            debug!(
-                                "h3_request_stream validate invalid actual={frame_type} stream_id={stream_id}"
-                            );
-                            return Err(H3Error::Connection {
-                                error_code: ERR_H3_FRAME_UNEXPECTED,
-                                reason: "h3_request_stream validate invalid",
-                            });
-                        }
-                        H3_FRAME_TYPE_DATA if !stream.headers_processed => {
-                            debug!("h3_data validate invalid stream_id={stream_id}");
-                            return Err(H3Error::Connection {
-                                error_code: ERR_H3_FRAME_UNEXPECTED,
-                                reason: "h3_data validate invalid",
-                            });
-                        }
-                        H3_FRAME_TYPE_HEADERS if stream.headers_processed => {
-                            debug!("h3_headers validate invalid stream_id={stream_id}");
-                            return Err(H3Error::Connection {
-                                error_code: ERR_H3_FRAME_UNEXPECTED,
-                                reason: "h3_headers validate invalid",
-                            });
-                        }
-                        H3_FRAME_TYPE_PUSH_PROMISE
-                            if !self.is_client || stream.headers_processed =>
-                        {
-                            debug!("h3_push_promise validate invalid stream_id={stream_id}");
-                            return Err(H3Error::Connection {
-                                error_code: ERR_H3_FRAME_UNEXPECTED,
-                                reason: "h3_push_promise validate invalid",
-                            });
-                        }
-                        _ => {}
-                    }
-                }
+                self.validate_frame_type(stream_id, stream, frame_type)?;
 
                 let Some(payload_length) = utils::read_varint(&mut cursor) else {
                     break;
@@ -1373,7 +1293,7 @@ impl H3 {
                 reason: "varint decode invalid",
             }
         })?;
-        let session_id = quarter_stream_id * 4;
+        let session_id = quarter_stream_id * QUIC_STREAM_TYPE_COUNT;
 
         if session_id > QUIC_VARINT_LIMIT {
             debug!("wt_datagram validate exceeded actual={session_id} expected=quic_varint_limit");
@@ -1502,15 +1422,6 @@ impl H3 {
         });
 
         Ok(Vec::new())
-    }
-
-    fn receive_stream(&mut self, stream_id: StreamId) -> Vec<Effect> {
-        self.streams.insert(stream_id, H3Stream::default());
-
-        vec![Effect::ReceiveQuicStreamData {
-            max_size: 1,
-            stream_id,
-        }]
     }
 
     fn receive_unidirectional_stream_data(
@@ -1667,6 +1578,103 @@ impl H3 {
 
         Ok(())
     }
+
+    fn validate_frame_type(
+        &self,
+        stream_id: StreamId,
+        stream: &H3Stream,
+        frame_type: u64,
+    ) -> Result<(), H3Error> {
+        if stream.stream_type == Some(H3_STREAM_TYPE_CONTROL) {
+            if frame_type != H3_FRAME_TYPE_SETTINGS && !self.settings_received {
+                debug!(
+                    "h3_settings validate invalid actual={frame_type} expected=h3_frame_type_settings stream_id={stream_id}"
+                );
+                return Err(H3Error::Connection {
+                    error_code: ERR_H3_MISSING_SETTINGS,
+                    reason: "h3_settings validate invalid",
+                });
+            }
+
+            match frame_type {
+                H3_FRAME_TYPE_DATA
+                | H3_FRAME_TYPE_HEADERS
+                | H3_FRAME_TYPE_PUSH_PROMISE
+                | H3_FRAME_TYPE_RESERVED_CONTINUATION
+                | H3_FRAME_TYPE_RESERVED_PING
+                | H3_FRAME_TYPE_RESERVED_PRIORITY
+                | H3_FRAME_TYPE_RESERVED_WINDOW_UPDATE
+                | H3_FRAME_TYPE_WT_STREAM => {
+                    debug!(
+                        "h3_control_stream validate invalid actual={frame_type} stream_id={stream_id}"
+                    );
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_UNEXPECTED,
+                        reason: "h3_control_stream validate invalid",
+                    });
+                }
+                H3_FRAME_TYPE_MAX_PUSH_ID if self.is_client => {
+                    debug!("h3_max_push_id validate invalid stream_id={stream_id}");
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_UNEXPECTED,
+                        reason: "h3_max_push_id validate invalid",
+                    });
+                }
+                H3_FRAME_TYPE_SETTINGS if self.settings_received => {
+                    debug!("h3_settings validate invalid stream_id={stream_id}");
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_UNEXPECTED,
+                        reason: "h3_settings validate invalid",
+                    });
+                }
+                _ => {}
+            }
+        } else {
+            match frame_type {
+                H3_FRAME_TYPE_CANCEL_PUSH
+                | H3_FRAME_TYPE_GOAWAY
+                | H3_FRAME_TYPE_MAX_PUSH_ID
+                | H3_FRAME_TYPE_RESERVED_CONTINUATION
+                | H3_FRAME_TYPE_RESERVED_PING
+                | H3_FRAME_TYPE_RESERVED_PRIORITY
+                | H3_FRAME_TYPE_RESERVED_WINDOW_UPDATE
+                | H3_FRAME_TYPE_SETTINGS
+                | H3_FRAME_TYPE_WT_STREAM => {
+                    debug!(
+                        "h3_request_stream validate invalid actual={frame_type} stream_id={stream_id}"
+                    );
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_UNEXPECTED,
+                        reason: "h3_request_stream validate invalid",
+                    });
+                }
+                H3_FRAME_TYPE_DATA if !stream.headers_processed => {
+                    debug!("h3_data validate invalid stream_id={stream_id}");
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_UNEXPECTED,
+                        reason: "h3_data validate invalid",
+                    });
+                }
+                H3_FRAME_TYPE_HEADERS if stream.headers_processed => {
+                    debug!("h3_headers validate invalid stream_id={stream_id}");
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_UNEXPECTED,
+                        reason: "h3_headers validate invalid",
+                    });
+                }
+                H3_FRAME_TYPE_PUSH_PROMISE if !self.is_client || stream.headers_processed => {
+                    debug!("h3_push_promise validate invalid stream_id={stream_id}");
+                    return Err(H3Error::Connection {
+                        error_code: ERR_H3_FRAME_UNEXPECTED,
+                        reason: "h3_push_promise validate invalid",
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1747,18 +1755,11 @@ fn encode_capsule(capsule: &H3Capsule) -> Bytes {
         }
     };
 
-    let mut buffer = BytesMut::with_capacity(16 + capsule_value.len());
+    let mut buffer =
+        BytesMut::with_capacity(2 * utils::varint_length(QUIC_VARINT_LIMIT) + capsule_value.len());
     utils::write_varint(&mut buffer, capsule_type);
     utils::write_varint(&mut buffer, capsule_value.len() as u64);
     buffer.put(capsule_value);
-
-    buffer.freeze()
-}
-
-fn encode_frame_header(frame_type: u64, payload_length: usize) -> Bytes {
-    let mut buffer = BytesMut::with_capacity(16);
-    utils::write_varint(&mut buffer, frame_type);
-    utils::write_varint(&mut buffer, payload_length as u64);
 
     buffer.freeze()
 }
@@ -1794,7 +1795,8 @@ fn encode_settings(settings: &H3Settings) -> Bytes {
         (SETTINGS_WT_ENABLED, settings.wt_enabled),
     ];
 
-    let mut buffer = BytesMut::with_capacity(128);
+    let mut buffer =
+        BytesMut::with_capacity((known.len() + 1) * 2 * utils::varint_length(QUIC_VARINT_LIMIT));
     utils::write_varint(&mut buffer, SETTINGS_GREASE);
     utils::write_varint(&mut buffer, 0);
 

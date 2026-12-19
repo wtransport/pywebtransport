@@ -245,7 +245,9 @@ class TestWebTransportSession:
 
         await session.close()
 
-        spy_logger.warning.assert_called_with("wt_session close failed session_id=%d err=%s", 1, mocker.ANY)
+        spy_logger.warning.assert_called_with(
+            "wt_session close failed session_id=%d err=%s", 1, mocker.ANY, exc_info=True
+        )
 
     async def test_close_generic_error(
         self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
@@ -255,7 +257,9 @@ class TestWebTransportSession:
 
         await session.close()
 
-        spy_logger.warning.assert_called_with("wt_session close failed session_id=%d err=%s", 1, mocker.ANY)
+        spy_logger.warning.assert_called_with(
+            "wt_session close failed session_id=%d err=%s", 1, mocker.ANY, exc_info=True
+        )
 
     async def test_close_session_error_warning(
         self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
@@ -265,7 +269,9 @@ class TestWebTransportSession:
 
         await session.close()
 
-        spy_logger.warning.assert_called_with("wt_session close failed session_id=%d err=%s", 1, mocker.ANY)
+        spy_logger.warning.assert_called_with(
+            "wt_session close failed session_id=%d err=%s", 1, mocker.ANY, exc_info=True
+        )
 
     def test_connection_property_gone(self, session: WebTransportSession) -> None:
         session._connection = lambda: None  # type: ignore[assignment]

@@ -103,7 +103,7 @@ async def test_stream_errors() -> bool:
                 except StreamError:
                     logger.info("   - SUCCESS: Write on a closed stream correctly failed")
                 except Exception as e:
-                    logger.error("   - FAILURE: Unexpected error on write: %s", e)
+                    logger.error("   - FAILURE: Unexpected error on write: %s", e, exc_info=True)
                     return False
 
                 return True
@@ -137,7 +137,7 @@ async def test_read_timeout() -> bool:
                     await stream.close()
                     return True
                 except Exception as e:
-                    logger.error("FAILURE: Unexpected exception during read: %s", e)
+                    logger.error("FAILURE: Unexpected exception during read: %s", e, exc_info=True)
                     return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -167,7 +167,7 @@ async def test_session_closure_handling() -> bool:
                 except SessionError:
                     logger.info("   - SUCCESS: Stream creation correctly failed")
                 except Exception as e:
-                    logger.error("   - FAILURE: Unexpected error: %s", e)
+                    logger.error("   - FAILURE: Unexpected error: %s", e, exc_info=True)
                     return False
 
                 logger.info("Testing datagram send on closed session...")
@@ -178,7 +178,7 @@ async def test_session_closure_handling() -> bool:
                 except SessionError:
                     logger.info("   - SUCCESS: Datagram send correctly failed")
                 except Exception as e:
-                    logger.error("   - FAILURE: Unexpected error: %s", e)
+                    logger.error("   - FAILURE: Unexpected error: %s", e, exc_info=True)
                     return False
 
                 return True
@@ -208,7 +208,7 @@ async def test_malformed_operations() -> bool:
                 except StreamError:
                     logger.info("   - SUCCESS: Writing None correctly failed with StreamError")
                 except Exception as e:
-                    logger.error("   - FAILURE: Unexpected error for None write: %s", e)
+                    logger.error("   - FAILURE: Unexpected error for None write: %s", e, exc_info=True)
                     return False
 
                 return True

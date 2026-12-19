@@ -34,7 +34,7 @@ class TestResources:
         def run_measurement() -> float:
             async def run_full_cycle() -> float:
                 gc.collect()
-                baseline_rss = float(process.memory_info().rss)
+                baseline_memory = float(process.memory_info().rss)
 
                 sessions: list[WebTransportSession] = []
 
@@ -55,8 +55,8 @@ class TestResources:
 
                         gc.collect()
 
-                        current_rss = float(process.memory_info().rss)
-                        return max(0.0, current_rss - baseline_rss)
+                        current_memory = float(process.memory_info().rss)
+                        return max(0.0, current_memory - baseline_memory)
 
                     finally:
                         if sessions:

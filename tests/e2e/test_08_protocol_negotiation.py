@@ -96,7 +96,7 @@ async def test_mismatch_rejection() -> bool:
             logger.info("SUCCESS: Session rejected successfully due to mismatch: %s", e)
             return True
         else:
-            logger.error("FAILURE: Session failed, but with an unexpected error: %s", e)
+            logger.error("FAILURE: Session failed, but with an unexpected error: %s", e, exc_info=True)
             return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -123,7 +123,7 @@ async def test_missing_required() -> bool:
             logger.info("SUCCESS: Session rejected successfully due to missing protocols: %s", e)
             return True
         else:
-            logger.error("FAILURE: Session failed, but with an unexpected error: %s", e)
+            logger.error("FAILURE: Session failed, but with an unexpected error: %s", e, exc_info=True)
             return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)

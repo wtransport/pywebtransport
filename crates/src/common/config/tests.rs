@@ -20,14 +20,14 @@ fn test_config_memory_footprint() {
 }
 
 #[test]
-fn test_config_structs_are_thread_safe() {
+fn test_config_structures_are_thread_safe() {
     assert_send_sync::<RustBaseConfig>();
     assert_send_sync::<RustClientConfig>();
     assert_send_sync::<RustServerConfig>();
 }
 
 #[test]
-fn test_config_structs_instantiation_and_derives() {
+fn test_config_structures_instantiation_and_derives() {
     let base = RustBaseConfig {
         close_timeout: Duration::from_secs_f64(5.0),
         congestion_control_algorithm: "cubic".to_owned(),

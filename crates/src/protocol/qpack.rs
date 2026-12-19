@@ -12,16 +12,20 @@ use bytes::Bytes;
 use tracing::debug;
 
 use crate::common::types::{Headers, StreamId};
-use crate::protocol::qpack::sys::{
+use crate::protocol::qpack::bindings::{
     lsqpack_dec, lsqpack_dec_hset_if, lsqpack_enc, lsqpack_enc_status, lsqpack_read_header_status,
     lsxpack_header,
 };
 use crate::protocol::utils;
 
-mod sys {
+mod bindings {
     #![allow(warnings, clippy::all, clippy::pedantic, clippy::restriction)]
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
+
+const FIELD_LINE_BUFFER_CAPACITY: usize = 4096;
+const FIELD_LINE_REPRESENTATION_BUFFER_CAPACITY: usize = 4096;
+const FIELD_LINE_REPRESENTATION_OVERHEAD_SIZE: usize = 256;
 
 pub(super) struct Decoder {
     inner: Pin<Box<InnerDecoder>>,
@@ -44,7 +48,7 @@ impl Decoder {
         let inner = unsafe { decoder.inner.as_mut().get_unchecked_mut() };
 
         unsafe {
-            sys::lsqpack_dec_init(
+            bindings::lsqpack_dec_init(
                 &raw mut inner.decoder,
                 ptr::null_mut(),
                 0,
@@ -69,7 +73,7 @@ impl Decoder {
             error: None,
             field_section_size: 0,
             header: unsafe { MaybeUninit::zeroed().assume_init() },
-            header_buffer: Vec::with_capacity(4096),
+            header_buffer: Vec::with_capacity(FIELD_LINE_BUFFER_CAPACITY),
             headers: Headers::new(),
             max_field_section_size,
         };
@@ -77,7 +81,7 @@ impl Decoder {
 
         // SAFETY: The decoder releases the context on return because a complete block never suspends without a dynamic table.
         let status = unsafe {
-            sys::lsqpack_dec_header_in(
+            bindings::lsqpack_dec_header_in(
                 &raw mut inner.decoder,
                 (&raw mut context).cast::<c_void>(),
                 stream_id,
@@ -103,8 +107,9 @@ impl Decoder {
     pub(super) fn feed_encoder(&mut self, data: &[u8]) -> Result<(), QpackError> {
         let inner = unsafe { self.inner.as_mut().get_unchecked_mut() };
 
-        let result =
-            unsafe { sys::lsqpack_dec_enc_in(&raw mut inner.decoder, data.as_ptr(), data.len()) };
+        let result = unsafe {
+            bindings::lsqpack_dec_enc_in(&raw mut inner.decoder, data.as_ptr(), data.len())
+        };
 
         if result == 0 {
             Ok(())
@@ -133,7 +138,7 @@ impl Encoder {
         let inner = unsafe { encoder.inner.as_mut().get_unchecked_mut() };
 
         unsafe {
-            sys::lsqpack_enc_preinit(&raw mut inner.encoder, ptr::null_mut());
+            bindings::lsqpack_enc_preinit(&raw mut inner.encoder, ptr::null_mut());
         }
 
         encoder
@@ -156,24 +161,27 @@ impl Encoder {
 
         let inner = unsafe { self.inner.as_mut().get_unchecked_mut() };
 
-        if unsafe { sys::lsqpack_enc_start_header(&raw mut inner.encoder, stream_id, 0) } != 0 {
+        if unsafe { bindings::lsqpack_enc_start_header(&raw mut inner.encoder, stream_id, 0) } != 0
+        {
             return Err(QpackError::EncoderError);
         }
 
         inner.header_buffer.clear();
-        inner.header_buffer.reserve(4096);
+        inner
+            .header_buffer
+            .reserve(FIELD_LINE_REPRESENTATION_BUFFER_CAPACITY);
 
         for header in &mut lsxpack_headers {
             inner.encode_single_header(header)?;
         }
 
         let max_prefix_size =
-            unsafe { sys::lsqpack_enc_header_block_prefix_size(&raw const inner.encoder) };
+            unsafe { bindings::lsqpack_enc_header_block_prefix_size(&raw const inner.encoder) };
         let mut final_header_block =
             Vec::with_capacity(max_prefix_size + inner.header_buffer.len());
 
         let result = unsafe {
-            sys::lsqpack_enc_end_header(
+            bindings::lsqpack_enc_end_header(
                 &raw mut inner.encoder,
                 final_header_block.as_mut_ptr(),
                 max_prefix_size,
@@ -203,7 +211,7 @@ impl Encoder {
         let inner = unsafe { self.inner.as_mut().get_unchecked_mut() };
 
         let result = unsafe {
-            sys::lsqpack_enc_decoder_in(&raw mut inner.encoder, data.as_ptr(), data.len())
+            bindings::lsqpack_enc_decoder_in(&raw mut inner.encoder, data.as_ptr(), data.len())
         };
 
         if result == 0 {
@@ -297,7 +305,7 @@ struct InnerDecoder {
 impl Drop for InnerDecoder {
     fn drop(&mut self) {
         // SAFETY: lsqpack_dec_cleanup exclusively frees decoder-internal memory and invokes no callbacks.
-        unsafe { sys::lsqpack_dec_cleanup(&raw mut self.decoder) };
+        unsafe { bindings::lsqpack_dec_cleanup(&raw mut self.decoder) };
     }
 }
 
@@ -310,8 +318,11 @@ struct InnerEncoder {
 impl InnerEncoder {
     fn encode_single_header(&mut self, header: &mut lsxpack_header) -> Result<(), QpackError> {
         let header_offset = self.header_buffer.len();
-        self.header_buffer
-            .reserve(usize::from(header.name_len) + usize::from(header.val_len) + 256);
+        self.header_buffer.reserve(
+            usize::from(header.name_len)
+                + usize::from(header.val_len)
+                + FIELD_LINE_REPRESENTATION_OVERHEAD_SIZE,
+        );
 
         let mut encoder_written = 0;
         let mut header_written = self.header_buffer.capacity() - header_offset;
@@ -319,7 +330,7 @@ impl InnerEncoder {
 
         // SAFETY: The encoder never writes to the zero-length encoder stream buffer without a dynamic table.
         let status = unsafe {
-            sys::lsqpack_enc_encode(
+            bindings::lsqpack_enc_encode(
                 &raw mut self.encoder,
                 header_cursor,
                 &raw mut encoder_written,
@@ -346,7 +357,7 @@ impl InnerEncoder {
 impl Drop for InnerEncoder {
     fn drop(&mut self) {
         // SAFETY: lsqpack_enc_cleanup exclusively frees encoder-internal memory and invokes no callbacks.
-        unsafe { sys::lsqpack_enc_cleanup(&raw mut self.encoder) };
+        unsafe { bindings::lsqpack_enc_cleanup(&raw mut self.encoder) };
     }
 }
 

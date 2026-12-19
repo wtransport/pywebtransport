@@ -9,7 +9,7 @@ use tracing::debug;
 
 use crate::common::constants::{
     ERR_WT_APPLICATION_ERROR_FIRST, ERR_WT_APPLICATION_ERROR_LAST, QUIC_STREAM_DIRECTION_MASK,
-    QUIC_STREAM_INITIATOR_MASK, WT_AVAILABLE_PROTOCOLS, WT_PROTOCOL,
+    QUIC_STREAM_INITIATOR_MASK,
 };
 use crate::common::types::{ErrorCode, Headers, SessionId, StreamId};
 
@@ -73,16 +73,6 @@ pub(super) fn encode_wt_protocol_list(protocols: &[String]) -> Result<Bytes, Cow
 
 pub(super) fn field_size(key: &[u8], value: &[u8]) -> u64 {
     key.len() as u64 + value.len() as u64 + H3_FIELD_OVERHEAD_SIZE
-}
-
-pub(super) fn find_header<'a>(headers: &'a Headers, key: &[u8]) -> Option<&'a Bytes> {
-    for (header_key, header_value) in headers {
-        if header_key == key {
-            return Some(header_value);
-        }
-    }
-
-    None
 }
 
 pub(super) fn h3_error_code(error_code: u32) -> ErrorCode {
@@ -180,22 +170,6 @@ pub(super) fn is_valid_token(token: &[u8]) -> bool {
                         | b'~'
                 )
         })
-}
-
-pub(super) fn is_valid_user_headers(headers: &Headers, is_request: bool) -> bool {
-    headers.iter().all(|(key, value)| {
-        let key = key.as_ref();
-        let value = value.as_ref();
-
-        is_valid_header(key, value)
-            && !(key.starts_with(b":")
-                || is_connection_specific_header(key, value, is_request)
-                || (is_request && key == b"host")
-                || matches!(
-                    key,
-                    WT_AVAILABLE_PROTOCOLS | WT_PROTOCOL | b"content-length"
-                ))
-    })
 }
 
 pub(super) fn parse_host_port(host_port: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
@@ -315,6 +289,71 @@ pub(super) fn write_varint(buffer: &mut BytesMut, value: u64) {
     }
 }
 
+fn discard_byte_sequence(cursor: &mut Cursor<&[u8]>) -> Option<()> {
+    cursor.advance(1);
+
+    let content_length = cursor.chunk().iter().position(|&byte| byte == b':')?;
+    let content = cursor.chunk().get(..content_length).unwrap_or_default();
+    let data_length = content
+        .iter()
+        .rposition(|&byte| byte != b'=')
+        .map_or(0, |index| index + 1);
+    let padding_length = content_length - data_length;
+
+    let is_valid = content
+        .get(..data_length)
+        .unwrap_or_default()
+        .iter()
+        .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+        && padding_length <= 2
+        && data_length % 4 != 1
+        && (padding_length == 0 || content_length % 4 == 0);
+    if !is_valid {
+        return None;
+    }
+    cursor.advance(content_length + 1);
+
+    Some(())
+}
+
+fn discard_display_string(cursor: &mut Cursor<&[u8]>) -> Option<()> {
+    cursor.advance(1);
+    if cursor.chunk().first() != Some(&b'"') {
+        return None;
+    }
+    cursor.advance(1);
+
+    let mut value = Vec::new();
+
+    loop {
+        if !cursor.has_remaining() {
+            return None;
+        }
+        match cursor.get_u8() {
+            b'"' => break,
+            b'%' => {
+                let mut octet = 0;
+                for _ in 0..2 {
+                    if !cursor.has_remaining() {
+                        return None;
+                    }
+                    let digit = match cursor.get_u8() {
+                        byte @ b'0'..=b'9' => byte - b'0',
+                        byte @ b'a'..=b'f' => byte - b'a' + 10,
+                        _ => return None,
+                    };
+                    octet = octet * 16 + digit;
+                }
+                value.push(octet);
+            }
+            byte @ 0x20..=0x7E => value.push(byte),
+            _ => return None,
+        }
+    }
+
+    str::from_utf8(&value).is_ok().then_some(())
+}
+
 fn discard_number(cursor: &mut Cursor<&[u8]>) -> Option<bool> {
     if cursor.chunk().first() == Some(&b'-') {
         cursor.advance(1);
@@ -381,41 +420,7 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
                 parse_string(cursor)?;
             }
             b'%' => {
-                cursor.advance(1);
-                if cursor.chunk().first() != Some(&b'"') {
-                    return None;
-                }
-                cursor.advance(1);
-
-                let mut value = Vec::new();
-
-                loop {
-                    if !cursor.has_remaining() {
-                        return None;
-                    }
-                    match cursor.get_u8() {
-                        b'"' => break,
-                        b'%' => {
-                            let mut octet = 0;
-                            for _ in 0..2 {
-                                if !cursor.has_remaining() {
-                                    return None;
-                                }
-                                let digit = match cursor.get_u8() {
-                                    byte @ b'0'..=b'9' => byte - b'0',
-                                    byte @ b'a'..=b'f' => byte - b'a' + 10,
-                                    _ => return None,
-                                };
-                                octet = octet * 16 + digit;
-                            }
-                            value.push(octet);
-                        }
-                        byte @ 0x20..=0x7E => value.push(byte),
-                        _ => return None,
-                    }
-                }
-
-                str::from_utf8(&value).ok()?;
+                discard_display_string(cursor)?;
             }
             b'*' | b'A'..=b'Z' | b'a'..=b'z' => {
                 let token_length = cursor
@@ -431,28 +436,7 @@ fn discard_parameters(cursor: &mut Cursor<&[u8]>) -> Option<()> {
                 discard_number(cursor)?;
             }
             b':' => {
-                cursor.advance(1);
-
-                let content_length = cursor.chunk().iter().position(|&byte| byte == b':')?;
-                let content = cursor.chunk().get(..content_length).unwrap_or_default();
-                let data_length = content
-                    .iter()
-                    .rposition(|&byte| byte != b'=')
-                    .map_or(0, |index| index + 1);
-                let padding_length = content_length - data_length;
-
-                let is_valid = content
-                    .get(..data_length)
-                    .unwrap_or_default()
-                    .iter()
-                    .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
-                    && padding_length <= 2
-                    && data_length % 4 != 1
-                    && (padding_length == 0 || content_length % 4 == 0);
-                if !is_valid {
-                    return None;
-                }
-                cursor.advance(content_length + 1);
+                discard_byte_sequence(cursor)?;
             }
             b'?' => {
                 cursor.advance(1);

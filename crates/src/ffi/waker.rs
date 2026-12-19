@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use tracing::debug;
 
 #[cfg(unix)]
-mod sys {
+mod platform {
     use std::fs::File;
     use std::io::{self, Error, ErrorKind, Write};
     use std::mem::ManuallyDrop;
@@ -26,7 +26,7 @@ mod sys {
 }
 
 #[cfg(windows)]
-mod sys {
+mod platform {
     use std::io::{self, Error, ErrorKind, Write};
     use std::mem::ManuallyDrop;
     use std::net::TcpStream;
@@ -96,7 +96,7 @@ impl WakerState {
 
     fn wake(&self) {
         if !self.signaled.swap(true, Ordering::AcqRel)
-            && let Err(e) = sys::write_waker(self.fd)
+            && let Err(e) = platform::write_waker(self.fd)
             && e.kind() != ErrorKind::WouldBlock
         {
             debug!("rt_waker send failed err={e:?}");

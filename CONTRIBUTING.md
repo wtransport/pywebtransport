@@ -8,15 +8,15 @@ This project adheres to a [Code of Conduct](CODE_OF_CONDUCT.md). By participatin
 
 ## Security Vulnerabilities
 
-Please **do not** report security vulnerabilities via public GitHub issues. For reporting instructions and disclosure policies, consult the **[Security Policy](SECURITY.md)**.
+Please **do not** report security vulnerabilities via public GitHub issues. For reporting instructions and disclosure policies, consult the [Security Policy](SECURITY.md).
 
 ## Developer Certificate of Origin (DCO)
 
-To ensure legal compliance, we enforce the **[Developer Certificate of Origin (DCO) 1.1](https://developercertificate.org/)**. By contributing, you certify that you have the right to submit the patch. You **must** sign off every commit by adding a `Signed-off-by` line.
+To ensure legal compliance, we enforce the [Developer Certificate of Origin (DCO) 1.1](https://developercertificate.org/). By contributing, you certify that you have the right to submit the patch. You **must** sign off every commit by adding a `Signed-off-by` line.
 
 ## Implementation Philosophy
 
-Before contributing, review our **[Implementation Philosophy](PHILOSOPHY.md)**. All contributions must align with the architectural principles defined therein.
+Before contributing, review our [Implementation Philosophy](PHILOSOPHY.md). All contributions must align with the architectural principles defined therein.
 
 ## Development Environment
 
@@ -47,6 +47,7 @@ Before contributing, review our **[Implementation Philosophy](PHILOSOPHY.md)**. 
     ```
 
 3.  **Dependencies**:
+
     ```bash
     pip install -r dev-requirements.txt
     pip install -e .
@@ -56,11 +57,11 @@ Before contributing, review our **[Implementation Philosophy](PHILOSOPHY.md)**. 
 
 All contributions must adhere to the following style requirements:
 
-- **formatting**: `black`, `cargo fmt`
-- **imports**: `isort`
-- **linting**: `flake8`, `clippy`
-- **typing**: `mypy`
-- **documentation**: Concise single-line docstrings and mandatory type hints for public APIs.
+- **Formatting**: `black`, `cargo fmt`
+- **Imports**: `isort`
+- **Linting**: `flake8`, `clippy`
+- **Typing**: `mypy`
+- **Documentation**: Concise single-line docstrings and mandatory type hints for public APIs.
 
 ## Testing
 
@@ -74,21 +75,19 @@ Execute `cargo-deny` and `pip-audit` to validate supply chain integrity. Passing
 
 ## Commit & PR Process
 
-1.  **Commit**: Sign-off is mandatory (`git commit -s`). Follow **Conventional Commits**.
+1.  **Commit**: Sign-off is mandatory (`git commit -s`). Follow Conventional Commits.
 2.  **Changelog**: Add a user-facing entry to `CHANGELOG.md` under `Unreleased`.
 3.  **Submission**: Open a PR against `main` with technical rationale.
 
 ## Release Process
 
-_(Maintainers Only)_
-
-Releases follow **Semantic Versioning**. Update the version source of truth and finalize `CHANGELOG.md` before merging to `main`.
+Releases follow Semantic Versioning. Maintainers update the version source of truth and finalize `CHANGELOG.md` before merging to `main`.
 
 ## Protocol Compliance
 
 Contributions must adhere to the IETF WebTransport specifications:
 
-- **[WebTransport over HTTP/3](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/)**
-- **[RFC 9000 (QUIC)](https://www.rfc-editor.org/rfc/rfc9000.txt)**
-- **[RFC 9114 (HTTP/3)](https://www.rfc-editor.org/rfc/rfc9114.txt)**
-- **[RFC 9297 (HTTP Datagrams)](https://www.rfc-editor.org/rfc/rfc9297.txt)**
+- [WebTransport over HTTP/3](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/)
+- [RFC 9000 (QUIC)](https://www.rfc-editor.org/rfc/rfc9000.txt)
+- [RFC 9114 (HTTP/3)](https://www.rfc-editor.org/rfc/rfc9114.txt)
+- [RFC 9297 (HTTP Datagrams)](https://www.rfc-editor.org/rfc/rfc9297.txt)

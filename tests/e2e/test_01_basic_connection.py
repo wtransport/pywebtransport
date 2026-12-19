@@ -37,12 +37,12 @@ async def test_server_reachability() -> bool:
             logger.info("Server port %d (UDP) is reachable", SERVER_PORT)
             return True
         except socket.error as e:
-            logger.warning("UDP probe failed: %s", e)
+            logger.warning("UDP probe failed: %s", e, exc_info=True)
             return True
         finally:
             probe_socket.close()
     except Exception as e:
-        logger.error("Reachability pre-check failed unexpectedly: %s", e)
+        logger.error("Reachability pre-check failed unexpectedly: %s", e, exc_info=True)
         return False
 
 
@@ -76,7 +76,7 @@ async def test_basic_connection() -> bool:
                 logger.info("SUCCESS: Session is in CONNECTED state")
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Connection error: %s", e)
+        logger.error("FAILURE: Connection error: %s", e, exc_info=True)
         logger.error("Possible issues:")
         logger.error("   - Server not running")
         logger.error("   - Wrong server address/port")

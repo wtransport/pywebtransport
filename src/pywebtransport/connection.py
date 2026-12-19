@@ -187,9 +187,9 @@ class WebTransportConnection:
             )
         except ConnectionError as e:
             if "channel closed" not in str(e):
-                _logger.warning("wt_connection close failed connection_handle=%d err=%s", self.handle, e)
+                _logger.warning("wt_connection close failed connection_handle=%d err=%s", self.handle, e, exc_info=True)
         except Exception as e:
-            _logger.warning("wt_connection close failed connection_handle=%d err=%s", self.handle, e)
+            _logger.warning("wt_connection close failed connection_handle=%d err=%s", self.handle, e, exc_info=True)
 
     async def create_session(
         self, *, path: str, headers: Headers | None = None, wt_available_protocols: list[str] | None = None

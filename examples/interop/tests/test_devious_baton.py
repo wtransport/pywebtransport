@@ -5,7 +5,6 @@ import logging
 import ssl
 import sys
 import time
-import traceback
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any, Final
@@ -420,18 +419,21 @@ class DeviousBatonTest:
                 return
             except TestFailure as e:
                 if attempt == self.TEST_MAX_RETRIES:
-                    logger.error("FAILURE: %s - %s", name, e)
+                    logger.error("FAILURE: %s - %s", name, e, exc_info=True)
                     self._results.append((name, False, str(e)))
                 else:
-                    logger.warning("RETRY: %s failed (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES)
+                    logger.warning(
+                        "RETRY: %s failed (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES, exc_info=True
+                    )
                     await asyncio.sleep(delay=self.TEST_RETRY_DELAY)
             except Exception as e:
                 if attempt == self.TEST_MAX_RETRIES:
-                    logger.error("ERROR:   %s - %s", name, e)
-                    traceback.print_exc()
+                    logger.error("ERROR:   %s - %s", name, e, exc_info=True)
                     self._results.append((name, False, f"Exception: {e}"))
                 else:
-                    logger.warning("RETRY: %s error (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES)
+                    logger.warning(
+                        "RETRY: %s error (%s) - attempt %d/%d", name, e, attempt, self.TEST_MAX_RETRIES, exc_info=True
+                    )
                     await asyncio.sleep(delay=self.TEST_RETRY_DELAY)
 
     async def _expect_rejection(self, *, url: str, description: str) -> None:

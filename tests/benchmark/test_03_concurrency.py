@@ -34,7 +34,7 @@ class TestConcurrency:
     def test_multiplexing_rate(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
         url = f"{SERVER_URL_BASE}/discard"
 
-        with self._sync_session(config=client_config, url=url) as (loop, session):
+        with self._synchronous_session(config=client_config, url=url) as (loop, session):
 
             async def stream_worker() -> None:
                 stream = await session.create_bidirectional_stream()
@@ -51,8 +51,8 @@ class TestConcurrency:
 
             benchmark(function_to_benchmark=lambda: loop.run_until_complete(future=run_multiplexing()))
 
-        stats = cast(dict[str, Any], benchmark.stats)
-        mean_time = stats["mean"]
+        statistics = cast(dict[str, Any], benchmark.stats)
+        mean_time = statistics["mean"]
 
         streams_per_second = CONCURRENT_STREAMS / mean_time if mean_time > 0 else 0
         benchmark.extra_info["streams_per_second"] = streams_per_second
@@ -60,7 +60,7 @@ class TestConcurrency:
     def test_connection_rate(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
         url = f"{SERVER_URL_BASE}/latency"
 
-        with self._sync_client(config=client_config) as (loop, client):
+        with self._synchronous_client(config=client_config) as (loop, client):
             sessions: list[WebTransportSession] = []
 
             async def connect_worker() -> None:
@@ -87,13 +87,13 @@ class TestConcurrency:
                 rounds=MEASUREMENT_ROUNDS,
             )  # type: ignore[no-untyped-call]
 
-        stats = cast(dict[str, Any], benchmark.stats)
-        mean_time = stats["mean"]
+        statistics = cast(dict[str, Any], benchmark.stats)
+        mean_time = statistics["mean"]
         connections_per_second = CONCURRENT_CONNECTIONS / mean_time if mean_time > 0 else 0
         benchmark.extra_info["connections_per_second"] = connections_per_second
 
     @contextlib.contextmanager
-    def _sync_client(
+    def _synchronous_client(
         self, *, config: ClientConfig
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportClient], None, None]:
         with asyncio.Runner() as runner:
@@ -107,7 +107,7 @@ class TestConcurrency:
                 loop.run_until_complete(future=stack.aclose())
 
     @contextlib.contextmanager
-    def _sync_session(
+    def _synchronous_session(
         self, *, config: ClientConfig, url: str
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportSession], None, None]:
         with asyncio.Runner() as runner:

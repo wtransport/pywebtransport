@@ -55,9 +55,10 @@ from pywebtransport.exceptions import ConfigurationError
 from pywebtransport.types import Headers
 
 _CONGESTION_CONTROL_ALGORITHMS: Final[tuple[str, ...]] = ("bbr", "cubic", "reno")
-_FIELD_SECTION_SIZE_LIMIT: Final[int] = 16 * 1024 * 1024
+_H3_FIELD_SECTION_SIZE_LIMIT: Final[int] = 16 * 1024 * 1024
+_HAPPY_EYEBALLS_MAX_CONNECTION_ATTEMPT_DELAY: Final[float] = 2.0
+_HAPPY_EYEBALLS_MIN_CONNECTION_ATTEMPT_DELAY: Final[float] = 0.100
 _SHA256_DIGEST_SIZE: Final[int] = 32
-_VERIFY_MODES: Final[tuple[ssl.VerifyMode, ...]] = (ssl.CERT_NONE, ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -220,7 +221,7 @@ class _BaseConfig(ABC):
             not isinstance(self.max_field_section_size, int)
             or isinstance(self.max_field_section_size, bool)
             or self.max_field_section_size <= 0
-            or self.max_field_section_size > _FIELD_SECTION_SIZE_LIMIT
+            or self.max_field_section_size > _H3_FIELD_SECTION_SIZE_LIMIT
         ):
             raise ConfigurationError(
                 message=f"cfg_max_field_section_size validate invalid actual={self.max_field_section_size}",
@@ -448,7 +449,11 @@ class ClientConfig(_BaseConfig):
         if (
             not isinstance(self.connection_attempt_delay, (int, float))
             or isinstance(self.connection_attempt_delay, bool)
-            or not (0.1 <= self.connection_attempt_delay <= 2.0)
+            or not (
+                _HAPPY_EYEBALLS_MIN_CONNECTION_ATTEMPT_DELAY
+                <= self.connection_attempt_delay
+                <= _HAPPY_EYEBALLS_MAX_CONNECTION_ATTEMPT_DELAY
+            )
         ):
             raise ConfigurationError(
                 message=f"cfg_connection_attempt_delay validate invalid actual={self.connection_attempt_delay}",
@@ -516,7 +521,7 @@ class ClientConfig(_BaseConfig):
                 config_value=self.server_certificate_hashes,
             )
 
-        if self.verify_mode not in _VERIFY_MODES:
+        if self.verify_mode not in ssl.VerifyMode:
             raise ConfigurationError(
                 message=f"cfg_verify_mode validate invalid actual={self.verify_mode}",
                 config_key="verify_mode",
@@ -626,7 +631,7 @@ class ServerConfig(_BaseConfig):
                 config_value=self.max_session_early_events,
             )
 
-        if self.verify_mode not in _VERIFY_MODES:
+        if self.verify_mode not in ssl.VerifyMode:
             raise ConfigurationError(
                 message=f"cfg_verify_mode validate invalid actual={self.verify_mode}",
                 config_key="verify_mode",

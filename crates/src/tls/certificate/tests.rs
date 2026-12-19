@@ -109,11 +109,11 @@ fn test_build_certificate_parameters_utf8_host_rejection_failure() {
 
 #[test]
 fn test_generate_certificate_fails_with_missing_directory() {
-    let temp_dir = env::temp_dir().join("pywebtransport_cert_gen_missing_directory_test");
-    drop(fs::remove_dir_all(&temp_dir));
-    let ca_path = temp_dir.join("ca.pem");
-    let certificate_path = temp_dir.join("cert.pem");
-    let key_path = temp_dir.join("key.pem");
+    let output_directory = env::temp_dir().join("pywebtransport_cert_gen_missing_directory_test");
+    drop(fs::remove_dir_all(&output_directory));
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
     let host = "test-node";
 
     let result = generate_certificate(host, &ca_path, &certificate_path, &key_path, false, 1);
@@ -127,10 +127,10 @@ fn test_generate_certificate_fails_with_missing_directory() {
 
 #[test]
 fn test_generate_certificate_fails_with_validity_overflow() {
-    let temp_dir = env::temp_dir().join("pywebtransport_cert_gen_validity_overflow_test");
-    let ca_path = temp_dir.join("ca.pem");
-    let certificate_path = temp_dir.join("cert.pem");
-    let key_path = temp_dir.join("key.pem");
+    let output_directory = env::temp_dir().join("pywebtransport_cert_gen_validity_overflow_test");
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
     let host = "test-node";
 
     let result = generate_certificate(
@@ -151,13 +151,16 @@ fn test_generate_certificate_fails_with_validity_overflow() {
 
 #[test]
 fn test_generate_certificate_io_operations_success() {
-    let temp_dir = env::temp_dir().join("pywebtransport_cert_gen_test");
-    drop(fs::remove_dir_all(&temp_dir));
-    let ca_path = temp_dir.join("ca.pem");
-    let certificate_path = temp_dir.join("cert.pem");
-    let key_path = temp_dir.join("key.pem");
+    let output_directory = env::temp_dir().join("pywebtransport_cert_gen_test");
+    drop(fs::remove_dir_all(&output_directory));
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
     let host = "test-node";
-    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
+    assert!(
+        fs::create_dir_all(&output_directory).is_ok(),
+        "should succeed"
+    );
 
     let result = generate_certificate(host, &ca_path, &certificate_path, &key_path, false, 1);
 
@@ -177,19 +180,22 @@ fn test_generate_certificate_io_operations_success() {
             .is_ok_and(|key_pair| key_pair.algorithm() == &PKCS_ECDSA_P256_SHA256)
     );
 
-    drop(fs::remove_dir_all(&temp_dir));
+    drop(fs::remove_dir_all(&output_directory));
 }
 
 #[cfg(unix)]
 #[test]
 fn test_generate_certificate_key_permissions_unix_success() {
-    let temp_dir = env::temp_dir().join("pywebtransport_perm_test");
-    drop(fs::remove_dir_all(&temp_dir));
-    let ca_path = temp_dir.join("ca.pem");
-    let certificate_path = temp_dir.join("cert.pem");
-    let key_path = temp_dir.join("key.pem");
+    let output_directory = env::temp_dir().join("pywebtransport_perm_test");
+    drop(fs::remove_dir_all(&output_directory));
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
     let host = "secure-node";
-    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
+    assert!(
+        fs::create_dir_all(&output_directory).is_ok(),
+        "should succeed"
+    );
 
     let result = generate_certificate(host, &ca_path, &certificate_path, &key_path, false, 1);
 
@@ -206,18 +212,21 @@ fn test_generate_certificate_key_permissions_unix_success() {
 
     assert_eq!(mode & 0o777, 0o600);
 
-    drop(fs::remove_dir_all(&temp_dir));
+    drop(fs::remove_dir_all(&output_directory));
 }
 
 #[test]
 fn test_generate_certificate_signed_by_p384_certificate_authority() {
-    let temp_dir = env::temp_dir().join("pywebtransport_cert_gen_p384_test");
-    drop(fs::remove_dir_all(&temp_dir));
-    let ca_path = temp_dir.join("ca.pem");
-    let certificate_path = temp_dir.join("cert.pem");
-    let key_path = temp_dir.join("key.pem");
+    let output_directory = env::temp_dir().join("pywebtransport_cert_gen_p384_test");
+    drop(fs::remove_dir_all(&output_directory));
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
     let host = "p384-node";
-    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
+    assert!(
+        fs::create_dir_all(&output_directory).is_ok(),
+        "should succeed"
+    );
     let provider = aws_lc_rs::default_provider();
     let algorithms: Vec<&dyn SignatureVerificationAlgorithm> = provider
         .signature_verification_algorithms
@@ -261,7 +270,7 @@ fn test_generate_certificate_signed_by_p384_certificate_authority() {
 
     assert!(result.is_ok(), "should succeed");
 
-    drop(fs::remove_dir_all(&temp_dir));
+    drop(fs::remove_dir_all(&output_directory));
 }
 
 #[test]
@@ -279,10 +288,13 @@ fn test_load_certificates_fails_with_invalid_path() {
 
 #[test]
 fn test_load_certificates_fails_with_malformed_pem() {
-    let temp_dir = env::temp_dir().join("pywebtransport_load_certs_malformed_test");
-    drop(fs::remove_dir_all(&temp_dir));
-    let path = temp_dir.join("certs.pem");
-    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
+    let output_directory = env::temp_dir().join("pywebtransport_load_certs_malformed_test");
+    drop(fs::remove_dir_all(&output_directory));
+    let path = output_directory.join("certs.pem");
+    assert!(
+        fs::create_dir_all(&output_directory).is_ok(),
+        "should succeed"
+    );
     assert!(
         fs::write(&path, "-----BEGIN CERTIFICATE-----\n").is_ok(),
         "should succeed"
@@ -296,18 +308,21 @@ fn test_load_certificates_fails_with_malformed_pem() {
     };
     assert_eq!(e.kind(), ErrorKind::InvalidData);
 
-    drop(fs::remove_dir_all(&temp_dir));
+    drop(fs::remove_dir_all(&output_directory));
 }
 
 #[test]
 fn test_load_certificates_succeeds_with_valid_pem() {
-    let temp_dir = env::temp_dir().join("pywebtransport_load_certs_test");
-    drop(fs::remove_dir_all(&temp_dir));
-    let ca_path = temp_dir.join("ca.pem");
-    let certificate_path = temp_dir.join("cert.pem");
-    let key_path = temp_dir.join("key.pem");
+    let output_directory = env::temp_dir().join("pywebtransport_load_certs_test");
+    drop(fs::remove_dir_all(&output_directory));
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
     let host = "load-certs-node";
-    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
+    assert!(
+        fs::create_dir_all(&output_directory).is_ok(),
+        "should succeed"
+    );
 
     let Ok(()) = generate_certificate(host, &ca_path, &certificate_path, &key_path, false, 1)
     else {
@@ -323,7 +338,7 @@ fn test_load_certificates_succeeds_with_valid_pem() {
     };
     assert_eq!(certificates.len(), 1);
 
-    drop(fs::remove_dir_all(&temp_dir));
+    drop(fs::remove_dir_all(&output_directory));
 }
 
 #[test]
@@ -341,13 +356,16 @@ fn test_load_private_key_fails_with_invalid_path() {
 
 #[test]
 fn test_load_private_key_fails_without_private_key() {
-    let temp_dir = env::temp_dir().join("pywebtransport_load_private_key_test");
-    drop(fs::remove_dir_all(&temp_dir));
-    let ca_path = temp_dir.join("ca.pem");
-    let certificate_path = temp_dir.join("cert.pem");
-    let key_path = temp_dir.join("key.pem");
+    let output_directory = env::temp_dir().join("pywebtransport_load_private_key_test");
+    drop(fs::remove_dir_all(&output_directory));
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
     let host = "load-private-key-node";
-    assert!(fs::create_dir_all(&temp_dir).is_ok(), "should succeed");
+    assert!(
+        fs::create_dir_all(&output_directory).is_ok(),
+        "should succeed"
+    );
 
     let Ok(()) = generate_certificate(host, &ca_path, &certificate_path, &key_path, false, 1)
     else {
@@ -363,7 +381,7 @@ fn test_load_private_key_fails_without_private_key() {
     };
     assert_eq!(e.kind(), ErrorKind::InvalidData);
 
-    drop(fs::remove_dir_all(&temp_dir));
+    drop(fs::remove_dir_all(&output_directory));
 }
 
 #[test]

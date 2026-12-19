@@ -1,18 +1,12 @@
 """WebTransport interoperability test server."""
 
 import asyncio
-import base64
 import http
-import json
 import logging
 import random
-import uuid
-from collections import deque
-from dataclasses import asdict, dataclass, is_dataclass
-from datetime import datetime
-from enum import Enum
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Final, Literal
 from urllib.parse import parse_qs, urlparse
 
 from pywebtransport import (
@@ -137,25 +131,6 @@ async def echo_stream(*, stream: WebTransportBidirectionalStream) -> None:
         await stream.write(data=b"", end_stream=True)
     except (ConnectionError, StreamError) as e:
         logger.debug("Stream %d echo ended: %s", stream.stream_id, e)
-
-
-def encode_json_value(value: Any) -> Any:
-    """Convert a value json cannot serialize into a serializable one."""
-    match value:
-        case bytearray() | bytes() | memoryview():
-            return base64.b64encode(s=value).decode(encoding="ascii")
-        case deque() | frozenset() | set():
-            return list(value)
-        case uuid.UUID():
-            return str(value)
-        case Enum():
-            return value.value
-        case datetime():
-            return value.isoformat()
-        case _ if is_dataclass(obj=value) and not isinstance(value, type):
-            return asdict(obj=value)
-        case _:
-            raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def encode_varint(*, value: int) -> bytes:
@@ -348,17 +323,6 @@ async def read_varint(*, stream: WebTransportReceiveStream) -> tuple[int, bytes]
     return int.from_bytes(bytes=bytes([first[0] & 0x3F]) + encoded[1:]), encoded
 
 
-async def respond_diagnostics(*, stream: WebTransportBidirectionalStream) -> None:
-    """Respond on a bidirectional stream with the diagnostics of its session."""
-    try:
-        await stream.read_all()
-        diagnostics = await stream.session.diagnose()
-        payload = json.dumps(obj=asdict(obj=diagnostics), default=encode_json_value).encode(encoding="utf-8")
-        await stream.write_all(data=payload, end_stream=True)
-    except (ConnectionError, SessionError, StreamError) as e:
-        logger.debug("Stream %d diagnostics response ended: %s", stream.stream_id, e)
-
-
 async def serve_connection(*, connection: WebTransportConnection) -> None:
     """Serve each session delivered by the connection."""
     async with asyncio.TaskGroup() as task_group:
@@ -377,11 +341,6 @@ async def serve_session(*, session: WebTransportSession) -> None:
                 case "/echo":
                     await session.accept()
                     await echo_session(session=session)
-                case "/stats":
-                    await session.accept()
-                    async with asyncio.TaskGroup() as task_group:
-                        async for stream in session.incoming_bidirectional_streams():
-                            task_group.create_task(coro=respond_diagnostics(stream=stream))
                 case "/webtransport/devious-baton":
                     query = parse_qs(qs=request_target.query)
                     try:

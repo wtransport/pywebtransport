@@ -151,7 +151,9 @@ class TestWebTransportConnection:
 
         await connection.close()
 
-        spy_logger.warning.assert_called_with("wt_connection close failed connection_handle=%d err=%s", 42, mocker.ANY)
+        spy_logger.warning.assert_called_with(
+            "wt_connection close failed connection_handle=%d err=%s", 42, mocker.ANY, exc_info=True
+        )
 
     async def test_close_generic_error(
         self, connection: WebTransportConnection, mock_controller: Any, mocker: MockerFixture
@@ -161,7 +163,9 @@ class TestWebTransportConnection:
 
         await connection.close()
 
-        spy_logger.warning.assert_called_with("wt_connection close failed connection_handle=%d err=%s", 42, mocker.ANY)
+        spy_logger.warning.assert_called_with(
+            "wt_connection close failed connection_handle=%d err=%s", 42, mocker.ANY, exc_info=True
+        )
 
     async def test_close_success(self, connection: WebTransportConnection, mock_controller: Any) -> None:
         async def fake_execute(dispatcher: Any, resolver: Any) -> None:

@@ -1,5 +1,3 @@
-"""Documentation configuration."""
-
 project = "PyWebTransport"
 copyright = "2025-2026 The WTransport Authors"
 

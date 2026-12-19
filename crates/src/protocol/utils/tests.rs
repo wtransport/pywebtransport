@@ -101,23 +101,6 @@ fn test_field_size_calculation() {
     assert_eq!(result, 41);
 }
 
-#[test]
-fn test_find_header_exact_match() {
-    let headers = vec![
-        (Bytes::from("content-type"), Bytes::from("application/json")),
-        (Bytes::from("server"), Bytes::from("rust")),
-        (Bytes::from("server"), Bytes::from("proxy")),
-    ];
-
-    let result_exact = find_header(&headers, b"server");
-    let result_case = find_header(&headers, b"Content-Type");
-    let result_missing = find_header(&headers, b"missing-header");
-
-    assert_eq!(result_exact, Some(&Bytes::from("rust")));
-    assert!(result_case.is_none());
-    assert!(result_missing.is_none());
-}
-
 #[rstest]
 #[case(0, ERR_WT_APPLICATION_ERROR_FIRST)]
 #[case(1, ERR_WT_APPLICATION_ERROR_FIRST + 1)]
@@ -256,41 +239,6 @@ fn test_is_valid_session_id_logic(#[case] session_id: u64, #[case] expected: boo
 #[case(b"GE T", false)]
 fn test_is_valid_token_syntax(#[case] token: &[u8], #[case] expected: bool) {
     let result = is_valid_token(token);
-
-    assert_eq!(result, expected);
-}
-
-#[test]
-fn test_is_valid_user_headers_checks_every_line() {
-    let headers = vec![
-        (Bytes::from("user-agent"), Bytes::from("pywebtransport")),
-        (Bytes::from("content-length"), Bytes::from("0")),
-    ];
-
-    let result = is_valid_user_headers(&headers, false);
-
-    assert!(!result);
-}
-
-#[rstest]
-#[case(b":authority", b"example.com", true, false)]
-#[case(b"Retry-After", b"120", false, false)]
-#[case(b"connection", b"close", false, false)]
-#[case(b"content-length", b"0", false, false)]
-#[case(b"host", b"example.com", false, true)]
-#[case(b"host", b"example.com", true, false)]
-#[case(b"user-agent", b"pywebtransport", true, true)]
-#[case(b"wt-available-protocols", b"\"h3\"", true, false)]
-#[case(b"wt-protocol", b"\"h3\"", false, false)]
-fn test_is_valid_user_headers_classification(
-    #[case] key: &[u8],
-    #[case] value: &[u8],
-    #[case] is_request: bool,
-    #[case] expected: bool,
-) {
-    let headers = vec![(Bytes::copy_from_slice(key), Bytes::copy_from_slice(value))];
-
-    let result = is_valid_user_headers(&headers, is_request);
 
     assert_eq!(result, expected);
 }

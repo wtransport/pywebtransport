@@ -29,10 +29,7 @@ use crate::ffi::abi::{
 };
 use crate::ffi::types;
 use crate::protocol::events::{CommandResult, Effect, ProtocolEvent};
-use crate::protocol::{
-    ConnectionDiagnostics, ConnectionEvent, SessionDiagnostics, SessionEvent, StreamDiagnostics,
-    StreamEvent,
-};
+use crate::protocol::{ConnectionEvent, SessionEvent, StreamEvent};
 use crate::runtime::channel::RuntimeEvent;
 use crate::transport::endpoint::TransportEvent;
 
@@ -117,7 +114,51 @@ impl<'py> IntoPyObject<'py> for Effect {
             Effect::CompleteUserCommand { command_id, result } => {
                 let result = match result {
                     CommandResult::ConnectionDiagnostics(diagnostics) => {
-                        connection_diagnostics_to_py(py, &diagnostics)?
+                        let py_diagnostics = PyDict::new(py);
+
+                        py_diagnostics.set_item("close_code", diagnostics.close_code)?;
+                        py_diagnostics.set_item("close_reason", &diagnostics.close_reason)?;
+                        py_diagnostics.set_item("closed_at", diagnostics.closed_at)?;
+                        py_diagnostics.set_item("connected_at", diagnostics.connected_at)?;
+                        py_diagnostics
+                            .set_item("connection_handle", diagnostics.connection_handle)?;
+                        py_diagnostics.set_item("is_client", diagnostics.is_client)?;
+                        py_diagnostics
+                            .set_item("local_goaway_sent", diagnostics.local_goaway_sent)?;
+                        py_diagnostics.set_item(
+                            "peer_enable_connect_protocol",
+                            diagnostics.peer_enable_connect_protocol,
+                        )?;
+                        py_diagnostics
+                            .set_item("peer_goaway_received", diagnostics.peer_goaway_received)?;
+                        py_diagnostics
+                            .set_item("peer_h3_datagram", diagnostics.peer_h3_datagram)?;
+                        py_diagnostics
+                            .set_item("peer_initial_max_data", diagnostics.peer_initial_max_data)?;
+                        py_diagnostics.set_item(
+                            "peer_initial_max_streams_bidi",
+                            diagnostics.peer_initial_max_streams_bidi,
+                        )?;
+                        py_diagnostics.set_item(
+                            "peer_initial_max_streams_uni",
+                            diagnostics.peer_initial_max_streams_uni,
+                        )?;
+                        py_diagnostics.set_item(
+                            "peer_max_datagram_frame_size_received",
+                            diagnostics.peer_max_datagram_frame_size_received,
+                        )?;
+                        py_diagnostics.set_item(
+                            "peer_max_field_section_size",
+                            diagnostics.peer_max_field_section_size,
+                        )?;
+                        py_diagnostics.set_item(
+                            "peer_settings_received",
+                            diagnostics.peer_settings_received,
+                        )?;
+                        py_diagnostics.set_item("peer_wt_enabled", diagnostics.peer_wt_enabled)?;
+                        py_diagnostics.set_item("state", diagnostics.state)?;
+
+                        py_diagnostics.into_any()
                     }
                     CommandResult::ConnectionHandle(handle) => handle.into_pyobject(py)?.into_any(),
                     CommandResult::Datagram(bytes)
@@ -135,13 +176,118 @@ impl<'py> IntoPyObject<'py> for Effect {
                     )?
                     .into_any(),
                     CommandResult::SessionDiagnostics(diagnostics) => {
-                        session_diagnostics_to_py(py, &diagnostics)?
+                        let py_diagnostics = PyDict::new(py);
+
+                        py_diagnostics.set_item("close_code", diagnostics.close_code)?;
+                        py_diagnostics.set_item("close_reason", &diagnostics.close_reason)?;
+                        py_diagnostics.set_item("closed_at", diagnostics.closed_at)?;
+                        py_diagnostics.set_item("created_at", diagnostics.created_at)?;
+                        py_diagnostics.set_item("data_consumed", diagnostics.data_consumed)?;
+                        py_diagnostics.set_item("data_received", diagnostics.data_received)?;
+                        py_diagnostics.set_item("data_sent", diagnostics.data_sent)?;
+                        py_diagnostics.set_item(
+                            "flow_control_negotiated",
+                            diagnostics.flow_control_negotiated,
+                        )?;
+                        py_diagnostics.set_item(
+                            "headers",
+                            PyTuple::new(
+                                py,
+                                diagnostics.headers.iter().map(|(key, value)| {
+                                    (PyBytes::new(py, key), PyBytes::new(py, value))
+                                }),
+                            )?,
+                        )?;
+                        py_diagnostics.set_item("is_client", diagnostics.is_client)?;
+                        py_diagnostics.set_item("local_max_data", diagnostics.local_max_data)?;
+                        py_diagnostics.set_item(
+                            "local_max_streams_bidi",
+                            diagnostics.local_max_streams_bidi,
+                        )?;
+                        py_diagnostics
+                            .set_item("local_max_streams_uni", diagnostics.local_max_streams_uni)?;
+                        py_diagnostics.set_item(
+                            "local_streams_bidi_opened",
+                            diagnostics.local_streams_bidi_opened,
+                        )?;
+                        py_diagnostics.set_item(
+                            "local_streams_uni_opened",
+                            diagnostics.local_streams_uni_opened,
+                        )?;
+                        py_diagnostics.set_item("path", &diagnostics.path)?;
+                        py_diagnostics.set_item("peer_max_data", diagnostics.peer_max_data)?;
+                        py_diagnostics
+                            .set_item("peer_max_streams_bidi", diagnostics.peer_max_streams_bidi)?;
+                        py_diagnostics
+                            .set_item("peer_max_streams_uni", diagnostics.peer_max_streams_uni)?;
+                        py_diagnostics.set_item(
+                            "peer_streams_bidi_closed",
+                            diagnostics.peer_streams_bidi_closed,
+                        )?;
+                        py_diagnostics.set_item(
+                            "peer_streams_bidi_opened",
+                            diagnostics.peer_streams_bidi_opened,
+                        )?;
+                        py_diagnostics.set_item(
+                            "peer_streams_uni_closed",
+                            diagnostics.peer_streams_uni_closed,
+                        )?;
+                        py_diagnostics.set_item(
+                            "peer_streams_uni_opened",
+                            diagnostics.peer_streams_uni_opened,
+                        )?;
+                        py_diagnostics.set_item("ready_at", diagnostics.ready_at)?;
+                        py_diagnostics.set_item(
+                            "response_headers",
+                            diagnostics
+                                .response_headers
+                                .as_ref()
+                                .map(|response_headers| {
+                                    PyTuple::new(
+                                        py,
+                                        response_headers.iter().map(|(key, value)| {
+                                            (PyBytes::new(py, key), PyBytes::new(py, value))
+                                        }),
+                                    )
+                                })
+                                .transpose()?,
+                        )?;
+                        py_diagnostics.set_item("session_id", diagnostics.session_id)?;
+                        py_diagnostics.set_item("state", diagnostics.state)?;
+                        py_diagnostics.set_item("status_code", diagnostics.status_code)?;
+                        py_diagnostics.set_item(
+                            "wt_available_protocols",
+                            diagnostics
+                                .wt_available_protocols
+                                .as_ref()
+                                .map(|wt_available_protocols| {
+                                    PyTuple::new(py, wt_available_protocols)
+                                })
+                                .transpose()?,
+                        )?;
+                        py_diagnostics.set_item("wt_protocol", &diagnostics.wt_protocol)?;
+
+                        py_diagnostics.into_any()
                     }
                     CommandResult::SessionId(session_id) => {
                         session_id.into_pyobject(py)?.into_any()
                     }
                     CommandResult::StreamDiagnostics(diagnostics) => {
-                        stream_diagnostics_to_py(py, &diagnostics)?
+                        let py_diagnostics = PyDict::new(py);
+
+                        py_diagnostics.set_item("created_at", diagnostics.created_at)?;
+                        py_diagnostics.set_item("direction", diagnostics.direction)?;
+                        py_diagnostics
+                            .set_item("is_peer_initiated", diagnostics.is_peer_initiated)?;
+                        py_diagnostics
+                            .set_item("receive_error_code", diagnostics.receive_error_code)?;
+                        py_diagnostics.set_item("receive_state", diagnostics.receive_state)?;
+                        py_diagnostics.set_item("send_error_code", diagnostics.send_error_code)?;
+                        py_diagnostics.set_item("send_state", diagnostics.send_state)?;
+                        py_diagnostics.set_item("session_id", diagnostics.session_id)?;
+                        py_diagnostics.set_item("stream_id", diagnostics.stream_id)?;
+
+                        py_diagnostics.into_any()
                     }
                     CommandResult::StreamId(stream_id) => stream_id.into_pyobject(py)?.into_any(),
                 };
@@ -494,7 +640,13 @@ impl<'py> IntoPyObject<'py> for SessionEvent {
             } => {
                 let response_headers = match response_headers {
                     None => py.None().into_bound(py).into_any(),
-                    Some(response_headers) => headers_to_py(py, &response_headers)?.into_any(),
+                    Some(response_headers) => PyTuple::new(
+                        py,
+                        response_headers
+                            .iter()
+                            .map(|(key, value)| (PyBytes::new(py, key), PyBytes::new(py, value))),
+                    )?
+                    .into_any(),
                 };
 
                 let payload = PyTuple::new(
@@ -601,7 +753,13 @@ impl<'py> IntoPyObject<'py> for SessionEvent {
                 let payload = PyTuple::new(
                     py,
                     &[
-                        headers_to_py(py, &headers)?.into_any(),
+                        PyTuple::new(
+                            py,
+                            headers.iter().map(|(key, value)| {
+                                (PyBytes::new(py, key), PyBytes::new(py, value))
+                            }),
+                        )?
+                        .into_any(),
                         path.into_pyobject(py)?.into_any(),
                         wt_available_protocols,
                     ],
@@ -624,7 +782,13 @@ impl<'py> IntoPyObject<'py> for SessionEvent {
                 let payload = PyTuple::new(
                     py,
                     &[
-                        headers_to_py(py, &response_headers)?.into_any(),
+                        PyTuple::new(
+                            py,
+                            response_headers.iter().map(|(key, value)| {
+                                (PyBytes::new(py, key), PyBytes::new(py, value))
+                            }),
+                        )?
+                        .into_any(),
                         status_code.into_pyobject(py)?.into_any(),
                         wt_protocol.into_pyobject(py)?.into_any(),
                     ],
@@ -654,7 +818,13 @@ impl<'py> IntoPyObject<'py> for SessionEvent {
                 let payload = PyTuple::new(
                     py,
                     &[
-                        headers_to_py(py, &headers)?.into_any(),
+                        PyTuple::new(
+                            py,
+                            headers.iter().map(|(key, value)| {
+                                (PyBytes::new(py, key), PyBytes::new(py, value))
+                            }),
+                        )?
+                        .into_any(),
                         path.into_pyobject(py)?.into_any(),
                         wt_available_protocols,
                     ],
@@ -779,49 +949,6 @@ impl<'py> IntoPyObject<'py> for StreamEvent {
     }
 }
 
-fn connection_diagnostics_to_py<'py>(
-    py: Python<'py>,
-    diagnostics: &ConnectionDiagnostics,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py_diagnostics = PyDict::new(py);
-
-    py_diagnostics.set_item("close_code", diagnostics.close_code)?;
-    py_diagnostics.set_item("close_reason", &diagnostics.close_reason)?;
-    py_diagnostics.set_item("closed_at", diagnostics.closed_at)?;
-    py_diagnostics.set_item("connected_at", diagnostics.connected_at)?;
-    py_diagnostics.set_item("connection_handle", diagnostics.connection_handle)?;
-    py_diagnostics.set_item("is_client", diagnostics.is_client)?;
-    py_diagnostics.set_item("local_goaway_sent", diagnostics.local_goaway_sent)?;
-    py_diagnostics.set_item(
-        "peer_enable_connect_protocol",
-        diagnostics.peer_enable_connect_protocol,
-    )?;
-    py_diagnostics.set_item("peer_goaway_received", diagnostics.peer_goaway_received)?;
-    py_diagnostics.set_item("peer_h3_datagram", diagnostics.peer_h3_datagram)?;
-    py_diagnostics.set_item("peer_initial_max_data", diagnostics.peer_initial_max_data)?;
-    py_diagnostics.set_item(
-        "peer_initial_max_streams_bidi",
-        diagnostics.peer_initial_max_streams_bidi,
-    )?;
-    py_diagnostics.set_item(
-        "peer_initial_max_streams_uni",
-        diagnostics.peer_initial_max_streams_uni,
-    )?;
-    py_diagnostics.set_item(
-        "peer_max_datagram_frame_size_received",
-        diagnostics.peer_max_datagram_frame_size_received,
-    )?;
-    py_diagnostics.set_item(
-        "peer_max_field_section_size",
-        diagnostics.peer_max_field_section_size,
-    )?;
-    py_diagnostics.set_item("peer_settings_received", diagnostics.peer_settings_received)?;
-    py_diagnostics.set_item("peer_wt_enabled", diagnostics.peer_wt_enabled)?;
-    py_diagnostics.set_item("state", diagnostics.state)?;
-
-    Ok(py_diagnostics.into_any())
-}
-
 fn create_py_exception(
     py: Python<'_>,
     source: ErrorSource,
@@ -892,15 +1019,6 @@ fn extract_headers(object: &Bound<'_, PyAny>) -> PyResult<Headers> {
     Ok(headers)
 }
 
-fn headers_to_py<'py>(py: Python<'py>, headers: &Headers) -> PyResult<Bound<'py, PyTuple>> {
-    PyTuple::new(
-        py,
-        headers
-            .iter()
-            .map(|(key, value)| (PyBytes::new(py, key), PyBytes::new(py, value))),
-    )
-}
-
 fn process_header_item(
     key: &Bound<'_, PyAny>,
     value: &Bound<'_, PyAny>,
@@ -918,98 +1036,4 @@ fn process_header_item(
     headers.push((key, value));
 
     Ok(())
-}
-
-fn session_diagnostics_to_py<'py>(
-    py: Python<'py>,
-    diagnostics: &SessionDiagnostics,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py_diagnostics = PyDict::new(py);
-
-    py_diagnostics.set_item("close_code", diagnostics.close_code)?;
-    py_diagnostics.set_item("close_reason", &diagnostics.close_reason)?;
-    py_diagnostics.set_item("closed_at", diagnostics.closed_at)?;
-    py_diagnostics.set_item("created_at", diagnostics.created_at)?;
-    py_diagnostics.set_item("data_consumed", diagnostics.data_consumed)?;
-    py_diagnostics.set_item("data_received", diagnostics.data_received)?;
-    py_diagnostics.set_item("data_sent", diagnostics.data_sent)?;
-    py_diagnostics.set_item(
-        "flow_control_negotiated",
-        diagnostics.flow_control_negotiated,
-    )?;
-    py_diagnostics.set_item("headers", headers_to_py(py, &diagnostics.headers)?)?;
-    py_diagnostics.set_item("is_client", diagnostics.is_client)?;
-    py_diagnostics.set_item("local_max_data", diagnostics.local_max_data)?;
-    py_diagnostics.set_item("local_max_streams_bidi", diagnostics.local_max_streams_bidi)?;
-    py_diagnostics.set_item("local_max_streams_uni", diagnostics.local_max_streams_uni)?;
-    py_diagnostics.set_item(
-        "local_streams_bidi_opened",
-        diagnostics.local_streams_bidi_opened,
-    )?;
-    py_diagnostics.set_item(
-        "local_streams_uni_opened",
-        diagnostics.local_streams_uni_opened,
-    )?;
-    py_diagnostics.set_item("path", &diagnostics.path)?;
-    py_diagnostics.set_item("peer_max_data", diagnostics.peer_max_data)?;
-    py_diagnostics.set_item("peer_max_streams_bidi", diagnostics.peer_max_streams_bidi)?;
-    py_diagnostics.set_item("peer_max_streams_uni", diagnostics.peer_max_streams_uni)?;
-    py_diagnostics.set_item(
-        "peer_streams_bidi_closed",
-        diagnostics.peer_streams_bidi_closed,
-    )?;
-    py_diagnostics.set_item(
-        "peer_streams_bidi_opened",
-        diagnostics.peer_streams_bidi_opened,
-    )?;
-    py_diagnostics.set_item(
-        "peer_streams_uni_closed",
-        diagnostics.peer_streams_uni_closed,
-    )?;
-    py_diagnostics.set_item(
-        "peer_streams_uni_opened",
-        diagnostics.peer_streams_uni_opened,
-    )?;
-    py_diagnostics.set_item("ready_at", diagnostics.ready_at)?;
-    py_diagnostics.set_item(
-        "response_headers",
-        diagnostics
-            .response_headers
-            .as_ref()
-            .map(|response_headers| headers_to_py(py, response_headers))
-            .transpose()?,
-    )?;
-    py_diagnostics.set_item("session_id", diagnostics.session_id)?;
-    py_diagnostics.set_item("state", diagnostics.state)?;
-    py_diagnostics.set_item("status_code", diagnostics.status_code)?;
-    py_diagnostics.set_item(
-        "wt_available_protocols",
-        diagnostics
-            .wt_available_protocols
-            .as_ref()
-            .map(|wt_available_protocols| PyTuple::new(py, wt_available_protocols))
-            .transpose()?,
-    )?;
-    py_diagnostics.set_item("wt_protocol", &diagnostics.wt_protocol)?;
-
-    Ok(py_diagnostics.into_any())
-}
-
-fn stream_diagnostics_to_py<'py>(
-    py: Python<'py>,
-    diagnostics: &StreamDiagnostics,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py_diagnostics = PyDict::new(py);
-
-    py_diagnostics.set_item("created_at", diagnostics.created_at)?;
-    py_diagnostics.set_item("direction", diagnostics.direction)?;
-    py_diagnostics.set_item("is_peer_initiated", diagnostics.is_peer_initiated)?;
-    py_diagnostics.set_item("receive_error_code", diagnostics.receive_error_code)?;
-    py_diagnostics.set_item("receive_state", diagnostics.receive_state)?;
-    py_diagnostics.set_item("send_error_code", diagnostics.send_error_code)?;
-    py_diagnostics.set_item("send_state", diagnostics.send_state)?;
-    py_diagnostics.set_item("session_id", diagnostics.session_id)?;
-    py_diagnostics.set_item("stream_id", diagnostics.stream_id)?;
-
-    Ok(py_diagnostics.into_any())
 }

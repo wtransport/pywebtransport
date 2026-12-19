@@ -31,11 +31,11 @@ use crate::protocol::{ConnectionEvent, SessionEvent};
 use crate::tls::certificate;
 
 static CERTIFICATE_PATHS: LazyLock<(PathBuf, PathBuf)> = LazyLock::new(|| {
-    let output_dir = env::temp_dir().join("pywebtransport_test_transport_endpoint");
-    let ca_path = output_dir.join("ca.pem");
-    let certificate_path = output_dir.join("cert.pem");
-    let key_path = output_dir.join("key.pem");
-    let Ok(()) = fs::create_dir_all(&output_dir) else {
+    let output_directory = env::temp_dir().join("pywebtransport_test_transport_endpoint");
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
+    let Ok(()) = fs::create_dir_all(&output_directory) else {
         assert_eq!("ok", "err");
         unreachable!()
     };

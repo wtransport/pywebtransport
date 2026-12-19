@@ -33,7 +33,7 @@ class TestDatagramPerformance:
     def test_datagram_send_rate(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
         url = f"{SERVER_URL_BASE}/discard"
 
-        with self._sync_session(config=client_config, url=url) as (loop, session):
+        with self._synchronous_session(config=client_config, url=url) as (loop, session):
 
             async def datagram_worker(*, remaining: Iterator[int]) -> None:
                 for _ in remaining:
@@ -52,13 +52,13 @@ class TestDatagramPerformance:
 
             benchmark(function_to_benchmark=lambda: loop.run_until_complete(future=run_burst()))
 
-        stats = cast(dict[str, Any], benchmark.stats)
-        mean_time = stats["mean"]
+        statistics = cast(dict[str, Any], benchmark.stats)
+        mean_time = statistics["mean"]
         datagrams_per_second = BURST_COUNT / mean_time if mean_time > 0 else 0
         benchmark.extra_info["datagrams_per_second"] = datagrams_per_second
 
     @contextlib.contextmanager
-    def _sync_session(
+    def _synchronous_session(
         self, *, config: ClientConfig, url: str
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportSession], None, None]:
         with asyncio.Runner() as runner:

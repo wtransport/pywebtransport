@@ -2,19 +2,18 @@
 
 ## Supported Versions
 
-| Version           | Supported | Notes                                                       |
-| :---------------- | :-------- | :---------------------------------------------------------- |
-| **Latest Stable** | **Yes**   | Security updates are restricted to the latest PyPI release. |
-| **< Latest**      | **No**    | Older versions are immediately End-of-Life (EOL).           |
+| Version       | Supported | Notes                                                       |
+| :------------ | :-------- | :---------------------------------------------------------- |
+| Latest Stable | Yes       | Security updates are restricted to the latest PyPI release. |
+| < Latest      | No        | Older versions are immediately End-of-Life (EOL).           |
 
 ## Reporting a Vulnerability
 
-We advocate for **Responsible Disclosure**. If you discover a vulnerability, please report it privately.
+We advocate for Responsible Disclosure. If you discover a vulnerability, please report it privately.
 
 ### Reporting Process
 
-- **GitHub Security Advisories (Preferred)**: Navigate to the **[Security tab](https://github.com/wtransport/pywebtransport/security)** and click **"Report a vulnerability"** to open an encrypted draft.
-
+- **GitHub Security Advisories (Preferred)**: Navigate to the [Security tab](https://github.com/wtransport/pywebtransport/security) and click "Report a vulnerability" to open an encrypted draft.
 - **Email (Alternative)**: Send a message to `security@wtransport.org` with the subject `[SECURITY] PyWebTransport Vulnerability Report`.
 
 ### Report Contents
@@ -49,7 +48,7 @@ Security is a shared responsibility between the library maintainers and applicat
 
 ## Supply Chain Security
 
-PyWebTransport enforces a **minimal-dependency philosophy**. CI/CD pipelines automatically audit the supply chain, strictly blocking any commits that introduce known CVEs.
+PyWebTransport enforces a minimal-dependency philosophy. CI/CD pipelines automatically audit the supply chain, strictly blocking any commits that introduce known CVEs.
 
 ## Disclosure Policy
 

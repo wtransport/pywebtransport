@@ -9,7 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned for future release
 
-_(No planned changes for the next release yet.)_
+No planned changes for the next release yet.
+
+## [0.24.1] - 2026-12-19
+
+This release attaches exception information to the failure logs of the Python layer and removes the `/stats` endpoint of the interoperability server. It additionally applies uniform rules to constants, private functions, and identifier spelling, and unifies the markup of the project documents.
+
+### Changed
+
+- **Code Style**: Referenced protocol code points and library-chosen sizes by name, kept private functions only where their logic does not follow from their name and parameters, and spelled out abbreviated private identifiers.
+- **Documentation**: Unified the markup of the repository documents and the documentation index, and dropped the closing period from the package description.
+
+### Removed
+
+- **Interoperability Endpoint**: Removed the `/stats` endpoint of the interoperability server, which returned library state instead of exercising the protocol.
+
+### Fixed
+
+- **Failure Logs**: Attached the exception type, traceback, and cause chain to the logs of a failed connection or session close and of socket failures in the endpoint controller.
 
 ## [0.24.0] - 2026-12-16
 
@@ -606,7 +623,7 @@ This is a critical interoperability and stabilization release designed to fortif
 
 ## [0.13.0] - 2026-02-09
 
-This release establishes **Full Peer Symmetry**, enabling both clients and servers to initiate arbitrary streams, and introduces a **Modernized Error Architecture** that strictly decouples error origins for precise exception handling. It also rectifies critical QUIC flow control semantics regarding stream termination and hardens the HTTP/3 state machine against initialization race conditions.
+This release establishes Full Peer Symmetry, enabling both clients and servers to initiate arbitrary streams, and introduces a Modernized Error Architecture that strictly decouples error origins for precise exception handling. It also rectifies critical QUIC flow control semantics regarding stream termination and hardens the HTTP/3 state machine against initialization race conditions.
 
 ### Added
 
@@ -618,7 +635,7 @@ This release establishes **Full Peer Symmetry**, enabling both clients and serve
 
 ### Changed
 
-- **Stream Reset API**: Renamed `WebTransportSendStream.stop_sending()` to `reset()` to strictly align with the QUIC `RESET_STREAM` frame semantics. **Breaking Change**: Applications relying on the previous method name must be updated.
+- **Stream Reset API**: Renamed `WebTransportSendStream.stop_sending()` to `reset()` to strictly align with the QUIC `RESET_STREAM` frame semantics. Breaking Change: Applications relying on the previous method name must be updated.
 - **H3 State Validation**: Implemented strict uniqueness validation for local infrastructure stream IDs within the H3 engine to prevent state corruption.
 - **Atomic Stream Allocation**: Enforced atomic stream ID allocation in the adapter layer to eliminate initialization race conditions during the handshake phase.
 - **Error Propagation**: Updated the FFI conversion layer to dynamically map Rust `ErrorSource` variants to specific Python exceptions, resolving ambiguity in error reporting.
@@ -643,7 +660,7 @@ This is a maintenance release focused on stabilizing the CI/CD infrastructure an
 
 ## [0.12.0] - 2026-02-01
 
-This release marks a significant architectural milestone with the introduction of a **Rust Hybrid Architecture**. The core WebTransport protocol logic has been re-implemented in Rust using an **ownership-driven state machine** design. This transition enforces strict memory safety and allows for direct integration of underlying C libraries, while maintaining the established **Sans-I/O** design pattern. Additionally, the build system has been modernized to support the mixed Python/Rust codebase, significantly reducing runtime dependencies.
+This release marks a significant architectural milestone with the introduction of a Rust Hybrid Architecture. The core WebTransport protocol logic has been re-implemented in Rust using an ownership-driven state machine design. This transition enforces strict memory safety and allows for direct integration of underlying C libraries, while maintaining the established Sans-I/O design pattern. Additionally, the build system has been modernized to support the mixed Python/Rust codebase, significantly reducing runtime dependencies.
 
 ### Added
 
@@ -651,11 +668,11 @@ This release marks a significant architectural milestone with the introduction o
 
 ### Changed
 
-- **Build System**: Migrated the build backend from `hatchling` to **maturin** to support the compilation and packaging of the internal Rust extension module.
-- **QPACK Integration**: Switched the QPACK backend from the external `pylsqpack` binding to a bundled compilation of **ls-qpack** within the Rust extension, reducing Python-C boundary overhead.
+- **Build System**: Migrated the build backend from `hatchling` to maturin to support the compilation and packaging of the internal Rust extension module.
+- **QPACK Integration**: Switched the QPACK backend from the external `pylsqpack` binding to a bundled compilation of ls-qpack within the Rust extension, reducing Python-C boundary overhead.
 - **Adapter Layer**: Updated `WebTransportCommonProtocol` to drive the deterministic Rust engine by injecting the event loop time (`loop.time()`), aligning with the Sans-I/O architecture.
 - **Utility API**: Standardized header access utilities by renaming `get_header` and `get_header_as_str` to `find_header` and `find_header_str`.
-- **Certificate Generation**: The `generate_self_signed_cert` utility is now backed by Rust's `rcgen`, removing the need for Python-side cryptography logic. **Breaking Change**: The parameter `days_valid` has been renamed to `validity_days`.
+- **Certificate Generation**: The `generate_self_signed_cert` utility is now backed by Rust's `rcgen`, removing the need for Python-side cryptography logic. Breaking Change: The parameter `days_valid` has been renamed to `validity_days`.
 
 ### Removed
 
@@ -668,7 +685,7 @@ This release marks a significant architectural milestone with the introduction o
 
 ## [0.11.1] - 2026-01-04
 
-This release refactors the flow control architecture to enforce a **consumption-based backpressure model**, synchronizing credit updates with application-layer data consumption to mitigate resource exhaustion vectors. Additionally, this release hardens the protocol engine against OOM attacks via mandatory capsule limits, optimizes client-side validation logic, and standardizes the performance benchmarking methodology.
+This release refactors the flow control architecture to enforce a consumption-based backpressure model, synchronizing credit updates with application-layer data consumption to mitigate resource exhaustion vectors. Additionally, this release hardens the protocol engine against OOM attacks via mandatory capsule limits, optimizes client-side validation logic, and standardizes the performance benchmarking methodology.
 
 ### Added
 
@@ -694,7 +711,7 @@ This release refactors the flow control architecture to enforce a **consumption-
 
 ## [0.11.0] - 2025-12-30
 
-Version 0.11.0 marks the completion of the transition to a deterministic **Sans-I/O** architecture and serves as the **final pure-Python release** of the library. This release purifies the protocol engine by eliminating all runtime-couplings, implementing a strict **Request ID** pattern for asynchronous lifecycle management, and standardizing structured concurrency. These structural changes establish a strictly typed codebase with enforced concurrency safety mechanisms and optimized memory layout through integer-based identifiers. Additionally, this release formalizes the project's transition to the **WTransport** organization, unifying governance, asset ownership, and contribution policies.
+Version 0.11.0 marks the completion of the transition to a deterministic Sans-I/O architecture and serves as the final pure-Python release of the library. This release purifies the protocol engine by eliminating all runtime-couplings, implementing a strict Request ID pattern for asynchronous lifecycle management, and standardizing structured concurrency. These structural changes establish a strictly typed codebase with enforced concurrency safety mechanisms and optimized memory layout through integer-based identifiers. Additionally, this release formalizes the project's transition to the WTransport organization, unifying governance, asset ownership, and contribution policies.
 
 ### Added
 
@@ -708,13 +725,13 @@ Version 0.11.0 marks the completion of the transition to a deterministic **Sans-
 ### Changed
 
 - **Sans-I/O Purification**: Completed the refactoring of the `_protocol` package into a pure synchronous state machine by removing all traces of `asyncio.Future`, `Task`, and `sleep`.
-- **Request ID Pattern**: Replaced direct `Future` passing within the protocol layer with a deterministic **Request ID** mechanism managed via `PendingRequestManager`, decoupling the runtime from protocol logic.
+- **Request ID Pattern**: Replaced direct `Future` passing within the protocol layer with a deterministic Request ID mechanism managed via `PendingRequestManager`, decoupling the runtime from protocol logic.
 - **Structured Concurrency**: Migrated `ServerApp`, `ClientFleet`, `Middleware`, and `ReconnectingClient` to utilize `asyncio.TaskGroup`, ensuring deterministic resource cleanup and exception propagation.
 - **Stream Composition**: Refactored `WebTransportStream` to employ a composition pattern (encapsulating reader/writer instances) rather than multiple inheritance, resolving MRO ambiguities.
 - **Configuration Architecture**: Transformed `ClientConfig` and `ServerConfig` into pure data classes, delegating side-effect initialization (e.g., User-Agent injection) to the client entry point.
 - **API Strictness**: Enforced mandatory keyword-only arguments (`*`) across internal and public interfaces to prevent positional argument ambiguity.
 - **Middleware Decoupling**: Updated `Middleware` and `RateLimiter` to rely on `SessionProtocol` interfaces rather than concrete `WebTransportSession` implementations, eliminating reflection-based property access.
-- **Test Coverage**: Expanded the validation scope across all testing suites, increasing overall code coverage to **99%**.
+- **Test Coverage**: Expanded the validation scope across all testing suites, increasing overall code coverage to 99%.
 
 ### Removed
 
@@ -744,9 +761,9 @@ Version 0.11.0 marks the completion of the transition to a deterministic **Sans-
 
 ### Meta
 
-- **Governance Transition**: Transferred project ownership, repository namespace, and PyPI distribution from `lemonsterfy` to the **WTransport** organization.
-- **Identity Unification**: Standardized the release automation identity to **WTransport Bot** (replacing `PyWebTransport Bot`) and enforced GPG signing with a dedicated infrastructure key.
-- **CI/CD Infrastructure**: Migrated CI pipelines to **Group Runners** and **Group Access Tokens** to enforce strict isolation and "Infrastructure as Code" security standards.
+- **Governance Transition**: Transferred project ownership, repository namespace, and PyPI distribution from `lemonsterfy` to the WTransport organization.
+- **Identity Unification**: Standardized the release automation identity to WTransport Bot (replacing `PyWebTransport Bot`) and enforced GPG signing with a dedicated infrastructure key.
+- **CI/CD Infrastructure**: Migrated CI pipelines to Group Runners and Group Access Tokens to enforce strict isolation and "Infrastructure as Code" security standards.
 - **Attribution**: Updated LICENSE and NOTICE files to reflect "The WTransport Authors" as the copyright holder and added an `AUTHORS` file.
 - **Contribution Policy**: Enforced Developer Certificate of Origin (DCO) sign-off requirements for all contributions to ensure legal compliance.
 - **Infrastructure Migration**: Relocated documentation to `python.wtransport.org` and the interoperability test server to `interop.wtransport.org`.
@@ -852,7 +869,7 @@ This release implements a definitive architectural purification and core refacto
 
 ## [0.9.1] - 2025-11-30
 
-This is a critical administrative and compliance release that transitions the project's licensing model from MIT to the **Apache License, Version 2.0**. This change provides explicit patent grants and greater legal certainty for enterprise adoption. Additionally, this release unifies the project's visual identity assets across all documentation platforms. No functional code changes are included.
+This is a critical administrative and compliance release that transitions the project's licensing model from MIT to the Apache License, Version 2.0. This change provides explicit patent grants and greater legal certainty for enterprise adoption. Additionally, this release unifies the project's visual identity assets across all documentation platforms. No functional code changes are included.
 
 ### Added
 
@@ -861,17 +878,17 @@ This is a critical administrative and compliance release that transitions the pr
 
 ### Changed
 
-- **License Migration**: Re-licensed the entire codebase under the **Apache License, Version 2.0** to align with the patent and legal requirements of production-grade network infrastructure standards (replacing the MIT License).
+- **License Migration**: Re-licensed the entire codebase under the Apache License, Version 2.0 to align with the patent and legal requirements of production-grade network infrastructure standards (replacing the MIT License).
 - **Visual Identity Refresh**: Updated the project's branding and logo assets across `README.md`, `mkdocs.yml`, and the documentation site.
 - **Project Metadata**: Updated `pyproject.toml` classifiers and license configuration to formally reflect the adoption of the Apache 2.0 license.
 
 ## [0.9.0] - 2025-11-28
 
-This is a transformative architectural release that rebuilds the library's core upon a **Sans-I/O Unified State Machine & Event-Driven Architecture**. It fundamentally solves concurrency race conditions by enforcing a deterministic, single source of truth for all protocol state. This release also establishes a strict boundary between synchronous logic and asynchronous I/O, resulting in a significantly more robust, testable, and performant foundation. While the public API surface remains largely compatible, the internal execution model and resource management strategies have been completely rewritten.
+This is a transformative architectural release that rebuilds the library's core upon a Sans-I/O Unified State Machine & Event-Driven Architecture. It fundamentally solves concurrency race conditions by enforcing a deterministic, single source of truth for all protocol state. This release also establishes a strict boundary between synchronous logic and asynchronous I/O, resulting in a significantly more robust, testable, and performant foundation. While the public API surface remains largely compatible, the internal execution model and resource management strategies have been completely rewritten.
 
 ### BREAKING CHANGE
 
-- **Runtime Requirement Update**: Support for Python 3.11 has been dropped. The library now requires **Python 3.12+** to leverage critical `asyncio` event loop optimizations required for the new high-concurrency engine.
+- **Runtime Requirement Update**: Support for Python 3.11 has been dropped. The library now requires Python 3.12+ to leverage critical `asyncio` event loop optimizations required for the new high-concurrency engine.
 - **Protocol Package Privatization**: The `pywebtransport.protocol` subpackage has been renamed to `pywebtransport._protocol` and is now strictly private. Direct access to `WebTransportProtocolHandler` or internal trackers is no longer supported.
 - **Transport Layer Removal**: The `WebTransportDatagramTransport` class and its associated `_DatagramQueue` have been removed. Datagram operations are now handled directly by `WebTransportSession`. Users of `DatagramReliabilityLayer` and `StructuredDatagramTransport` must now pass the session object directly to their constructors.
 - **Proxy Support Temporarily Removed**: The HTTP/3 CONNECT proxy logic (`client._proxy`) and `ProxyConfig` have been removed to streamline the v0.9.0 architecture. Proxy support will be reintroduced in a future release.
@@ -892,7 +909,7 @@ This is a transformative architectural release that rebuilds the library's core 
 - **Event-Driven Resource Cleanup**: Refactored `_BaseResourceManager` to use `EventType.RESOURCE_CLOSED` subscriptions for immediate O(1) resource cleanup, replacing inefficient polling loops.
 - **Enhanced Monitoring**: Introduced `ConnectionMonitor` and `SessionMonitor` to provide granular health tracking based on the new, unified `diagnostics()` interface.
 - **Benchmark Suite**: Added a comprehensive performance benchmarking suite (`tests/benchmark/`) covering throughput, latency, multiplexing, and resource usage, managed by a new `run_benchmarks.sh` script.
-- **Protocol Compliance**: Updated the target specification to **draft-ietf-webtrans-http3-14**.
+- **Protocol Compliance**: Updated the target specification to draft-ietf-webtrans-http3-14.
 
 ### Changed
 
@@ -928,16 +945,16 @@ This is a maintenance and consistency release focused on harmonizing the project
 
 ## [0.8.0] - 2025-10-25
 
-This is a major internal refactoring release focused entirely on improving **code health**, **maintainability**, and **testability** across the entire library in preparation for future API stabilization. It addresses significant architectural issues identified in a comprehensive code audit, primarily focusing on eliminating widespread code duplication and resolving complex dependency issues through systematic refactoring and the application of Dependency Injection (DI). While introducing numerous internal improvements and robustness fixes, this release also streamlines the public API surface by removing redundant or unsafe interfaces.
+This is a major internal refactoring release focused entirely on improving code health, maintainability, and testability across the entire library in preparation for future API stabilization. It addresses significant architectural issues identified in a comprehensive code audit, primarily focusing on eliminating widespread code duplication and resolving complex dependency issues through systematic refactoring and the application of Dependency Injection (DI). While introducing numerous internal improvements and robustness fixes, this release also streamlines the public API surface by removing redundant or unsafe interfaces.
 
 ### BREAKING CHANGE
 
 - **API Surface Reduction & Relocation**: Several previously exported components and utility functions have been removed from subpackage `__init__.py` files or the top-level `pywebtransport` namespace as part of the internal refactoring and API cleanup. Key changes include:
-  - **Managers (`ConnectionManager`, `SessionManager`, `StreamManager`)** are now exclusively available via `from pywebtransport.manager import ...`.
-  - **Pools (`ConnectionPool`, `SessionPool`, `StreamPool`)** are now exclusively available via `from pywebtransport.pool import ...`.
-  - **Monitors (`ClientMonitor`, `ServerMonitor`, `DatagramMonitor`)** are now exclusively available via `from pywebtransport.monitor import ...`.
-  - The `client` subpackage's `ClientPool` has been **renamed** to `ClientFleet`.
-  - The buggy `client.PooledClient` has been **removed** and replaced by the robust `pool.SessionPool`.
+  - Managers (`ConnectionManager`, `SessionManager`, `StreamManager`) are now exclusively available via `from pywebtransport.manager import ...`.
+  - Pools (`ConnectionPool`, `SessionPool`, `StreamPool`) are now exclusively available via `from pywebtransport.pool import ...`.
+  - Monitors (`ClientMonitor`, `ServerMonitor`, `DatagramMonitor`) are now exclusively available via `from pywebtransport.monitor import ...`.
+  - The `client` subpackage's `ClientPool` has been renamed to `ClientFleet`.
+  - The buggy `client.PooledClient` has been removed and replaced by the robust `pool.SessionPool`.
   - Internal helper classes (like `StreamBuffer`) and application-level utilities (like `server.utils.create_development_server`, `stream.utils.echo_stream`) are no longer exposed.
   - Low-level types (like `EventType`, `ConnectionState`, etc.) and specific exceptions are no longer exported from the top-level `pywebtransport` namespace and must be imported from their respective modules (e.g., `pywebtransport.types`, `pywebtransport.exceptions`).
 - **Configuration API Simplification**: The redundant `ConfigBuilder` class and `merge()` methods on `ClientConfig` and `ServerConfig` have been removed. Use standard `dataclass` initialization, `from_dict()`, or `update()` instead. The generic `.create()` factory methods on config classes have also been removed; use direct initialization or specific `create_for_*()` methods.
@@ -1004,11 +1021,11 @@ This is a hardening release focused on improving the stability and robustness of
 
 ### Added
 
-- **Added a configurable concurrency limit to the RPC framework.** The new `rpc_concurrency_limit` option in `ClientConfig` and `ServerConfig` allows applications to control the maximum number of simultaneous incoming RPC requests, enhancing server stability and providing essential back-pressure against high request loads.
+- Added a configurable concurrency limit to the RPC framework. The new `rpc_concurrency_limit` option in `ClientConfig` and `ServerConfig` allows applications to control the maximum number of simultaneous incoming RPC requests, enhancing server stability and providing essential back-pressure against high request loads.
 
 ### Fixed
 
-- **Fixed a critical bug in the RPC ingress loop** where all exceptions were silently swallowed. This ensures that unexpected errors are now correctly propagated and logged, significantly improving the framework's observability and robustness.
+- Fixed a critical bug in the RPC ingress loop where all exceptions were silently swallowed. This ensures that unexpected errors are now correctly propagated and logged, significantly improving the framework's observability and robustness.
 
 ## [0.7.0] - 2025-09-26
 
@@ -1016,21 +1033,21 @@ This is a major feature release that introduces a high-level application protoco
 
 ### Added
 
-- **Implemented a built-in RPC Framework** for high-performance, request-response communication. It features a JSON-RPC 2.0-like protocol over a dedicated bidirectional stream and a simple `session.rpc.call()` API.
-- **Implemented a built-in Publish/Subscribe Framework** for efficient, channel-based messaging. It uses a simple text-based protocol over a dedicated stream and offers a Pythonic API with `async with` for subscriptions and `async for` for message consumption.
-- **Added End-to-End Tests and API Documentation** for the new RPC and Pub/Sub frameworks.
-- **Introduced a `.codecov.yml` configuration** to enforce code coverage thresholds.
+- Implemented a built-in RPC Framework for high-performance, request-response communication. It features a JSON-RPC 2.0-like protocol over a dedicated bidirectional stream and a simple `session.rpc.call()` API.
+- Implemented a built-in Publish/Subscribe Framework for efficient, channel-based messaging. It uses a simple text-based protocol over a dedicated stream and offers a Pythonic API with `async with` for subscriptions and `async for` for message consumption.
+- Added End-to-End Tests and API Documentation for the new RPC and Pub/Sub frameworks.
+- Introduced a `.codecov.yml` configuration to enforce code coverage thresholds.
 
 ### Changed
 
-- **Unified the Client-Side Proxy Configuration**. The proxy settings are now integrated directly into `ClientConfig`, providing a single, consistent API. The old, separate `WebTransportProxy` component has been removed.
-- **Enhanced Reliability of All Core Managers**. Refactored `ConnectionManager`, `SessionManager`, `StreamManager` with a "supervisor" pattern to ensure they shut down safely if a background task fails unexpectedly, preventing resource leaks and improving the stability of long-running applications.
+- Unified the Client-Side Proxy Configuration. The proxy settings are now integrated directly into `ClientConfig`, providing a single, consistent API. The old, separate `WebTransportProxy` component has been removed.
+- Enhanced Reliability of All Core Managers. Refactored `ConnectionManager`, `SessionManager`, `StreamManager` with a "supervisor" pattern to ensure they shut down safely if a background task fails unexpectedly, preventing resource leaks and improving the stability of long-running applications.
 - **Modernized Codebase with Python Best Practices**:
   - Standardized all module docstrings to the single-line format (PEP 257).
   - Enforced `-> None` return type annotation on all `__init__` methods (PEP 484).
   - Replaced legacy `typing.Type` with the modern built-in `type` generic (PEP 585).
   - Standardized the instantiation of all custom exception classes to use keyword arguments.
-- **Improved Test Suite Rigor**. Enabled `strict` mode for `pytest-asyncio` to enforce explicit `@pytest.mark.asyncio` markers for all asynchronous tests and fixtures, eliminating ambiguity.
+- Improved Test Suite Rigor. Enabled `strict` mode for `pytest-asyncio` to enforce explicit `@pytest.mark.asyncio` markers for all asynchronous tests and fixtures, eliminating ambiguity.
 
 ## [0.6.1] - 2025-09-20
 
@@ -1053,13 +1070,13 @@ This is a critical protocol conformance release that aligns the library strictly
 
 ### BREAKING CHANGE
 
-- **The entire datagrams API has been refactored for conceptual clarity.** The primary class `WebTransportDatagramDuplexStream` is renamed to `WebTransportDatagramTransport`. All related components (`DatagramBroadcaster`, `DatagramMonitor`, `DatagramReliabilityLayer`, `StructuredDatagramTransport`) and methods have been updated to use the "Transport" terminology, improving API consistency.
+- The entire datagrams API has been refactored for conceptual clarity. The primary class `WebTransportDatagramDuplexStream` is renamed to `WebTransportDatagramTransport`. All related components (`DatagramBroadcaster`, `DatagramMonitor`, `DatagramReliabilityLayer`, `StructuredDatagramTransport`) and methods have been updated to use the "Transport" terminology, improving API consistency.
 
 ### Added
 
-- **Implemented a complete, spec-compliant session-level flow control system.** This includes not only enforcing data and stream limits but also a **reactive credit management** mechanism that automatically issues `MAX_DATA` and `MAX_STREAMS` updates to prevent deadlocks, ensuring robust communication even with conservative initial settings.
-- **Added a resource-limited buffering mechanism for out-of-order datagrams and streams** that arrive before their session is fully established, significantly improving connection reliability on complex networks.
-- **Implemented the protocol-mandated mapping of 32-bit application error codes** to the reserved HTTP/3 error code space, enabling more granular and interoperable error signaling.
+- Implemented a complete, spec-compliant session-level flow control system. This includes not only enforcing data and stream limits but also a reactive credit management mechanism that automatically issues `MAX_DATA` and `MAX_STREAMS` updates to prevent deadlocks, ensuring robust communication even with conservative initial settings.
+- Added a resource-limited buffering mechanism for out-of-order datagrams and streams that arrive before their session is fully established, significantly improving connection reliability on complex networks.
+- Implemented the protocol-mandated mapping of 32-bit application error codes to the reserved HTTP/3 error code space, enabling more granular and interoperable error signaling.
 
 ### Changed
 
@@ -1089,26 +1106,26 @@ This is a major feature release that significantly enhances the library's usabil
 
 ### BREAKING CHANGE
 
-- **The entire public API of the library has been refactored to enforce keyword-only arguments.** Positional arguments in constructors and method calls are no longer supported and will raise a `TypeError`. All user code must be updated to use keyword arguments.
-- **The `MiddlewareProtocol` has been changed from a session processor that returns a session to a boolean validator.** Existing middleware implementations must be updated to conform to this new, simpler interface.
-- **The `WebTransportConstants` class in the `constants.py` module has been removed.** All constants are now defined at the module level and must be imported directly (e.g., `from pywebtransport.constants import SOME_CONSTANT`).
+- The entire public API of the library has been refactored to enforce keyword-only arguments. Positional arguments in constructors and method calls are no longer supported and will raise a `TypeError`. All user code must be updated to use keyword arguments.
+- The `MiddlewareProtocol` has been changed from a session processor that returns a session to a boolean validator. Existing middleware implementations must be updated to conform to this new, simpler interface.
+- The `WebTransportConstants` class in the `constants.py` module has been removed. All constants are now defined at the module level and must be imported directly (e.g., `from pywebtransport.constants import SOME_CONSTANT`).
 
 ### Added
 
-- **Implemented a Structured Message Layer** for transmitting typed Python objects, which includes:
-  - A pluggable `Serializer` abstraction with out-of-the-box support for **JSON**, **MsgPack**, and **Protobuf**.
+- Implemented a Structured Message Layer for transmitting typed Python objects, which includes:
+  - A pluggable `Serializer` abstraction with out-of-the-box support for JSON, MsgPack, and Protobuf.
   - `StructuredStream` and `StructuredDatagramStream` wrappers that add object-level `send()` and `receive()` capabilities.
   - New `WebTransportSession.create_structured_stream()` and `create_structured_datagram_stream()` factory methods for easy access.
-- **Implemented a configurable client-side auto-reconnect strategy.** The client can now automatically recover from transient network failures using an exponential backoff policy, controlled via new `ClientConfig` parameters.
-- **Implemented a congestion control algorithm selection.** Users can now choose the desired algorithm (e.g., 'cubic', 'reno') in `ClientConfig` and `ServerConfig` for performance tuning.
+- Implemented a configurable client-side auto-reconnect strategy. The client can now automatically recover from transient network failures using an exponential backoff policy, controlled via new `ClientConfig` parameters.
+- Implemented a congestion control algorithm selection. Users can now choose the desired algorithm (e.g., 'cubic', 'reno') in `ClientConfig` and `ServerConfig` for performance tuning.
 
 ### Changed
 
-- **Standardized the entire public API to enforce keyword-only arguments**, improving clarity and preventing common errors from incorrect argument order.
-- **Refactored `WebTransportClient.create` into a factory method** that transparently returns a specialized `ReconnectingClient` when auto-reconnect is enabled, simplifying the user experience.
-- **Refactored the `ReconnectingClient`** to be fully driven by `ClientConfig`, improving its lifecycle management and robustness.
-- **Simplified the server-side `MiddlewareProtocol`** to be a boolean validator, making middleware implementation more straightforward.
-- **Refactored the `constants` module** to use a flattened, module-level namespace for simpler and more direct imports.
+- Standardized the entire public API to enforce keyword-only arguments, improving clarity and preventing common errors from incorrect argument order.
+- Refactored `WebTransportClient.create` into a factory method that transparently returns a specialized `ReconnectingClient` when auto-reconnect is enabled, simplifying the user experience.
+- Refactored the `ReconnectingClient` to be fully driven by `ClientConfig`, improving its lifecycle management and robustness.
+- Simplified the server-side `MiddlewareProtocol` to be a boolean validator, making middleware implementation more straightforward.
+- Refactored the `constants` module to use a flattened, module-level namespace for simpler and more direct imports.
 
 ## [0.4.1] - 2025-09-01
 
@@ -1126,7 +1143,7 @@ This is a critical stability and quality release focused on hardening the librar
 ### Fixed
 
 - **Fixed Critical Concurrency Flaws in All Pooling Mechanisms**:
-  - Re-architected `client.PooledClient`, `connection.ConnectionPool`, and `stream.StreamPool` to use a robust **`asyncio.Condition`**-based pattern. This resolves fundamental correctness issues, properly enforces resource limits (`pool_size`/`max_size`), and eliminates performance bottlenecks caused by "thundering herd" problems in previous implementations.
+  - Re-architected `client.PooledClient`, `connection.ConnectionPool`, and `stream.StreamPool` to use a robust `asyncio.Condition`-based pattern. This resolves fundamental correctness issues, properly enforces resource limits (`pool_size`/`max_size`), and eliminates performance bottlenecks caused by "thundering herd" problems in previous implementations.
 - **Improved Robustness of the Core Protocol Engine**:
   - Fixed multiple correctness and robustness issues in the `WebTransportH3Engine`, including correctly handling the non-fatal `pylsqpack.StreamBlocked` signal, improving the logical flow of unidirectional stream parsing, and propagating more specific error codes.
 - **Improved Error Handling Consistency and Usability**:
@@ -1139,7 +1156,7 @@ This is a critical stability and quality release focused on hardening the librar
 
 This is a major architectural release that marks a significant milestone in the library's maturity. The core of this update is the complete re-architecture of the protocol layer, replacing the generic, `aioquic`-derived H3 component with a specialized, in-house `WebTransportH3Engine`. This change dramatically improves maintainability, reduces complexity, and perfectly aligns the protocol implementation with the specific needs of WebTransport, solidifying the library's foundation as a truly independent and production-grade solution.
 
-**Note on Versioning:** While originally slated as a patch release (`v0.3.2`), the complete re-architecture of the core protocol engine represents a major architectural milestone for the library. To accurately reflect the significance and value of this change, it has been designated as `v0.4.0`.
+**Note on Versioning**: While originally slated as a patch release (`v0.3.2`), the complete re-architecture of the core protocol engine represents a major architectural milestone for the library. To accurately reflect the significance and value of this change, it has been designated as `v0.4.0`.
 
 ### Added
 
@@ -1166,34 +1183,34 @@ This is a landmark release focused on solidifying the library's architecture for
 
 ### Added
 
-- **Enhanced Testing Capability** by adding the `pytest-repeat` dependency, a powerful tool for identifying and fixing non-deterministic, flaky tests in complex asynchronous code.
+- Enhanced Testing Capability by adding the `pytest-repeat` dependency, a powerful tool for identifying and fixing non-deterministic, flaky tests in complex asynchronous code.
 
 ### Changed
 
 - **Refined CI/CD and Quality Assurance Infrastructure**:
   - Migrated the test coverage reporting and Codecov upload functionality from GitLab CI to GitHub Actions to consolidate quality checks for community contributions.
 - **Modernized Concurrency Model across the Entire Library**:
-  - Systematically refactored all concurrent operations (lifecycle management, cleanup, batch processing) in all high-level components to use the more robust **`asyncio.TaskGroup`** (Python 3.11+).
-  - Re-architected the `WebTransportSendStream` to use a robust **producer-consumer pattern** with proper locking and events for writing data and handling backpressure.
+  - Systematically refactored all concurrent operations (lifecycle management, cleanup, batch processing) in all high-level components to use the more robust `asyncio.TaskGroup` (Python 3.11+).
+  - Re-architected the `WebTransportSendStream` to use a robust producer-consumer pattern with proper locking and events for writing data and handling backpressure.
 - **Vastly Improved Concurrency Performance**:
-  - Re-architected `ConnectionPool` and `PooledClient` from a single global lock to a highly concurrent **per-key locking mechanism**, eliminating a major performance bottleneck when handling multiple endpoints.
-  - Drastically improved the performance of all manager classes (`ConnectionManager`, `SessionManager`, `StreamManager`) by making their periodic cleanup operations **atomic and efficient** with a single-lock strategy.
-  - Optimized the `ConnectionLoadBalancer`'s health checks and the `StreamPool`'s filling mechanism by making them **fully concurrent**.
+  - Re-architected `ConnectionPool` and `PooledClient` from a single global lock to a highly concurrent per-key locking mechanism, eliminating a major performance bottleneck when handling multiple endpoints.
+  - Drastically improved the performance of all manager classes (`ConnectionManager`, `SessionManager`, `StreamManager`) by making their periodic cleanup operations atomic and efficient with a single-lock strategy.
+  - Optimized the `ConnectionLoadBalancer`'s health checks and the `StreamPool`'s filling mechanism by making them fully concurrent.
   - Made the `DatagramReliabilityLayer`'s retry mechanism concurrent for faster recovery from packet loss.
 - **Modernized Codebase Style**:
-  - Upgraded all `Enum` classes to **`StrEnum`** and simplified all dependent code by removing redundant `.value` calls, improving ergonomics.
-  - Modernized conditional logic throughout the codebase to use **`match-case`** syntax for improved clarity and readability.
+  - Upgraded all `Enum` classes to `StrEnum` and simplified all dependent code by removing redundant `.value` calls, improving ergonomics.
+  - Modernized conditional logic throughout the codebase to use `match-case` syntax for improved clarity and readability.
 - **Updated Test Suites and Documentation**:
   - Comprehensively updated the entire test suite (unit, integration, E2E) and API documentation to align with the extensive architectural refactoring and ensure full coverage of the new concurrency models and fixed behaviors.
 
 ### Fixed
 
 - **Fixed Critical Race Conditions in Core Protocol Handling**:
-  - Eliminated a major stability issue in the low-level QUIC event processing loop (for both client and server) by implementing a robust, ordered **`asyncio.Queue`-based pipeline**, which replaced a fragile "fire-and-forget" task creation model. This change ensures strict event ordering, which, after performance evaluation, was proven to be more stable and performant than a parallelized model for this specific workload.
+  - Eliminated a major stability issue in the low-level QUIC event processing loop (for both client and server) by implementing a robust, ordered `asyncio.Queue`-based pipeline, which replaced a fragile "fire-and-forget" task creation model. This change ensures strict event ordering, which, after performance evaluation, was proven to be more stable and performant than a parallelized model for this specific workload.
   - Fixed a race condition in the protocol handler's `StreamReset` processing by ensuring it is handled synchronously before other events.
-  - Resolved a race condition where data on a new stream could be discarded. The protocol handler now reliably associates new streams by **correctly using the parent session context already provided in H3 protocol events**.
+  - Resolved a race condition where data on a new stream could be discarded. The protocol handler now reliably associates new streams by correctly using the parent session context already provided in H3 protocol events.
 - **Fixed Critical Concurrency Bugs in High-Level Components**:
-  - Resolved a severe **"thundering herd"** problem in `ConnectionLoadBalancer`, `ConnectionPool`, and `PooledClient` that caused redundant, wasteful resource creation under concurrent demand.
+  - Resolved a severe "thundering herd" problem in `ConnectionLoadBalancer`, `ConnectionPool`, and `PooledClient` that caused redundant, wasteful resource creation under concurrent demand.
   - Fixed a critical concurrency flaw in the `DatagramReliabilityLayer` by adding proper `asyncio.Lock` protection for all shared state.
 - **Fixed Major Resource and Stability Issues**:
   - Fixed a critical stability issue in `StreamBuffer` by replacing a fragile recursive implementation with a robust iterative one, preventing potential `RecursionError` crashes.
@@ -1204,36 +1221,36 @@ This is a landmark release focused on solidifying the library's architecture for
 
 This is a major release focused on production-readiness, significantly enhancing the library's robustness, resource management, performance, and configurability.
 
-**Note on Versioning:**
+**Note on Versioning**:
 While building the performance test suite for v0.2.2, we discovered a series of deep-seated resource management and robustness defects. As ensuring the library's stability in production environments is paramount, we decided to prioritize addressing these issues over the originally planned functional refactoring and release the fixes as version v0.3.0.
 
 ### BREAKING CHANGE
 
-- **The `StreamManager` now fails immediately if the stream limit is reached.** Previously, an attempt to create a stream beyond the configured limit would block indefinitely. It now raises a `StreamError`, making resource exhaustion explicit and allowing applications to handle it gracefully.
-- **`WebTransportSession.close()` now closes the underlying `WebTransportConnection` by default.** This provides a more intuitive default behavior. To close only the session without terminating the connection, use `session.close(close_connection=False)`.
+- The `StreamManager` now fails immediately if the stream limit is reached. Previously, an attempt to create a stream beyond the configured limit would block indefinitely. It now raises a `StreamError`, making resource exhaustion explicit and allowing applications to handle it gracefully.
+- `WebTransportSession.close()` now closes the underlying `WebTransportConnection` by default. This provides a more intuitive default behavior. To close only the session without terminating the connection, use `session.close(close_connection=False)`.
 
 ### Added
 
-- **Implemented a server-side idle connection timeout.** The server can now be configured to automatically close connections that have been inactive for a specified duration, a critical feature for production environments.
-- **Introduced a performance-oriented "fire-and-forget" write mode.** The `WebTransportSendStream.write()` method now accepts a `wait_flush=False` parameter to allow high-throughput applications to buffer data without waiting for network I/O on every call.
-- **Added a new `CONNECTION_CLOSED` event** to distinguish graceful connection closures from unexpected losses (`CONNECTION_LOST`), enabling more precise lifecycle management.
-- **Added a comprehensive integration test suite** to validate the end-to-end behavior of the client, server, and application framework.
-- **Added a new performance test suite** to measure and benchmark key metrics like connection latency, stream throughput, and resource usage.
+- Implemented a server-side idle connection timeout. The server can now be configured to automatically close connections that have been inactive for a specified duration, a critical feature for production environments.
+- Introduced a performance-oriented "fire-and-forget" write mode. The `WebTransportSendStream.write()` method now accepts a `wait_flush=False` parameter to allow high-throughput applications to buffer data without waiting for network I/O on every call.
+- Added a new `CONNECTION_CLOSED` event to distinguish graceful connection closures from unexpected losses (`CONNECTION_LOST`), enabling more precise lifecycle management.
+- Added a comprehensive integration test suite to validate the end-to-end behavior of the client, server, and application framework.
+- Added a new performance test suite to measure and benchmark key metrics like connection latency, stream throughput, and resource usage.
 
 ### Changed
 
-- **Overhauled the resource management architecture to be event-driven.** Managers (`ConnectionManager`, `SessionManager`) now use event listeners and `weakref` to clean up closed resources almost instantaneously, replacing the less efficient polling mechanism and improving responsiveness.
-- **Enhanced the entire configuration system.** The `ClientConfig` and `ServerConfig` objects now include a wide range of new, fully validated parameters. This configuration is now correctly propagated from the top-level client/server down to every new session and stream.
-- **Refactored background task management.** Responsibility for periodic cleanup and idle checks has been delegated from the main `WebTransportServer` to the specialized `ConnectionManager` and `SessionManager` components, improving architectural separation of concerns.
-- **Updated API documentation** for 13 core components to reflect the new features, lifecycle behaviors, and configuration options.
+- Overhauled the resource management architecture to be event-driven. Managers (`ConnectionManager`, `SessionManager`) now use event listeners and `weakref` to clean up closed resources almost instantaneously, replacing the less efficient polling mechanism and improving responsiveness.
+- Enhanced the entire configuration system. The `ClientConfig` and `ServerConfig` objects now include a wide range of new, fully validated parameters. This configuration is now correctly propagated from the top-level client/server down to every new session and stream.
+- Refactored background task management. Responsibility for periodic cleanup and idle checks has been delegated from the main `WebTransportServer` to the specialized `ConnectionManager` and `SessionManager` components, improving architectural separation of concerns.
+- Updated API documentation for 13 core components to reflect the new features, lifecycle behaviors, and configuration options.
 
 ### Fixed
 
-- **Fixed a critical memory leak** in the protocol handler caused by a circular reference between the `WebTransportConnection` and `WebTransportProtocolHandler` objects.
-- **Fixed a severe resource leak** in the `StreamManager` where the `asyncio.Semaphore` controlling the stream limit was not released upon shutdown, which could lead to deadlocks.
-- **Eliminated "zombie sessions"** by correctly linking the `WebTransportSession` lifecycle to its parent `WebTransportConnection`. Sessions are now automatically cleaned up when the underlying connection is lost or closed.
-- **Fixed a bug in the CI/CD pipeline** that caused inaccurate code coverage reporting for parallel test jobs.
-- **Fixed bugs in the client and server application layers** where configuration values from `ClientConfig` and `ServerConfig` were not being correctly applied to new connections and sessions.
+- Fixed a critical memory leak in the protocol handler caused by a circular reference between the `WebTransportConnection` and `WebTransportProtocolHandler` objects.
+- Fixed a severe resource leak in the `StreamManager` where the `asyncio.Semaphore` controlling the stream limit was not released upon shutdown, which could lead to deadlocks.
+- Eliminated "zombie sessions" by correctly linking the `WebTransportSession` lifecycle to its parent `WebTransportConnection`. Sessions are now automatically cleaned up when the underlying connection is lost or closed.
+- Fixed a bug in the CI/CD pipeline that caused inaccurate code coverage reporting for parallel test jobs.
+- Fixed bugs in the client and server application layers where configuration values from `ClientConfig` and `ServerConfig` were not being correctly applied to new connections and sessions.
 
 ## [0.2.1] - 2025-08-07
 
@@ -1241,13 +1258,13 @@ This is a patch release focused on improving the reliability of the protocol han
 
 ### Changed
 
-- **Hardened the CI/CD pipeline** by fixing parallel coverage reporting, resolving Codecov repository detection issues, and ensuring the GitHub sync step is more robust.
-- **Refined development dependencies** by removing `pre-commit` from the core dev setup and updated the `dev-requirements.txt` lock file.
-- **Improved package metadata** in `pyproject.toml` for better discoverability on PyPI.
+- Hardened the CI/CD pipeline by fixing parallel coverage reporting, resolving Codecov repository detection issues, and ensuring the GitHub sync step is more robust.
+- Refined development dependencies by removing `pre-commit` from the core dev setup and updated the `dev-requirements.txt` lock file.
+- Improved package metadata in `pyproject.toml` for better discoverability on PyPI.
 
 ### Fixed
 
-- **Eliminated race condition warnings during session shutdown.** A race condition that occurred during rapid connection teardown would cause false positive warnings for late-arriving packets (both datagrams and streams). The handler now correctly and silently drops these packets, aligning with best practices and improving log clarity.
+- Eliminated race condition warnings during session shutdown. A race condition that occurred during rapid connection teardown would cause false positive warnings for late-arriving packets (both datagrams and streams). The handler now correctly and silently drops these packets, aligning with best practices and improving log clarity.
 
 ## [0.2.0] - 2025-08-06
 
@@ -1263,7 +1280,7 @@ This is a major release focused on enhancing runtime safety and modernizing the 
 
 ### Changed
 
-- **Upgraded the minimum required Python version from 3.8 to 3.11.**
+- Upgraded the minimum required Python version from 3.8 to 3.11.
 - Modernized the entire codebase to use modern type hint syntax (`X | Y`, built-in generics, `typing.Self`) available in Python 3.11+.
 - Refactored all core components to defer the initialization of `asyncio` primitives until runtime, decoupling object instantiation from a running event loop.
 - Introduced an `initialize()` pattern for resource-like objects (Streams, Sessions) to restore a convenient "get-and-use" API while maintaining runtime safety.
@@ -1331,7 +1348,8 @@ This is a major release focused on enhancing runtime safety and modernizing the 
 - cryptography (>=45.0.4,<46.0.0) for SSL/TLS operations
 - typing-extensions (>=4.14.0,<5.0.0) for Python <3.10 support
 
-[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/wtransport/pywebtransport/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/wtransport/pywebtransport/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/wtransport/pywebtransport/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/wtransport/pywebtransport/compare/v0.22.1...v0.23.0

@@ -16,4 +16,4 @@ Technical summary and rationale.
 
 ## Compliance
 
-- [ ] I have signed off every commit via git commit -s.
+- [ ] I have signed off every commit via `git commit -s`.

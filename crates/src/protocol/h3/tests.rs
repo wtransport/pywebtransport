@@ -32,10 +32,9 @@ fn create_h3(is_client: bool) -> H3 {
 }
 
 fn create_headers_frame(header_block: &[u8]) -> Bytes {
-    let header = encode_frame_header(H3_FRAME_TYPE_HEADERS, header_block.len());
-
-    let mut frame = BytesMut::with_capacity(header.len() + header_block.len());
-    frame.put(header);
+    let mut frame = BytesMut::new();
+    utils::write_varint(&mut frame, H3_FRAME_TYPE_HEADERS);
+    utils::write_varint(&mut frame, header_block.len() as u64);
     frame.put_slice(header_block);
     frame.freeze()
 }
@@ -94,10 +93,10 @@ fn valid_settings_frame() -> Bytes {
     };
 
     let payload = encode_settings(&settings);
-    let header = encode_frame_header(H3_FRAME_TYPE_SETTINGS, payload.len());
 
-    let mut frame = BytesMut::with_capacity(header.len() + payload.len());
-    frame.put(header);
+    let mut frame = BytesMut::new();
+    utils::write_varint(&mut frame, H3_FRAME_TYPE_SETTINGS);
+    utils::write_varint(&mut frame, payload.len() as u64);
     frame.put(payload);
     frame.freeze()
 }

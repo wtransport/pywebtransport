@@ -59,7 +59,7 @@ async def test_small_data() -> bool:
                 logger.info("SUCCESS: All small data transfers completed successfully")
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -96,7 +96,7 @@ async def test_medium_data() -> bool:
                 logger.info("SUCCESS: All medium data transfers completed successfully")
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -137,7 +137,7 @@ async def test_chunked_transfer() -> bool:
                 logger.info("SUCCESS: Chunked transfer completed successfully")
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -170,7 +170,7 @@ async def test_binary_data() -> bool:
                 logger.info("SUCCESS: Binary data transfer completed without corruption")
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -210,7 +210,7 @@ async def test_performance_benchmark() -> bool:
                 logger.info("   - Aggregate throughput: %.2f MB/s", throughput)
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)

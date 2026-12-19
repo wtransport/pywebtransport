@@ -60,7 +60,8 @@ impl TransportConnection {
         now: f64,
         now_instant: Instant,
     ) {
-        self.dispatch_protocol_event(event, now, now_instant);
+        let effects = self.engine.handle_event(event, now);
+        self.dispatch_effects(effects, now, now_instant);
 
         self.process_quic_events(now, now_instant);
     }
@@ -80,7 +81,10 @@ impl TransportConnection {
         if let Some((prune_time, early_event_ttl)) = self.early_event_prune
             && now_instant >= prune_time
         {
-            self.dispatch_protocol_event(ProtocolEvent::InternalPruneEarlyEvents, now, now_instant);
+            let effects = self
+                .engine
+                .handle_event(ProtocolEvent::InternalPruneEarlyEvents, now);
+            self.dispatch_effects(effects, now, now_instant);
 
             self.early_event_prune = Some((now_instant + early_event_ttl, early_event_ttl));
         }
@@ -152,12 +156,6 @@ impl TransportConnection {
             let effects = self.engine.handle_event(event, now);
             self.process_effects(effects, &mut event_queue, now_instant);
         }
-    }
-
-    fn dispatch_protocol_event(&mut self, event: ProtocolEvent, now: f64, now_instant: Instant) {
-        let effects = self.engine.handle_event(event, now);
-
-        self.dispatch_effects(effects, now, now_instant);
     }
 
     fn flush_stream(&mut self, stream_id: QuicStreamId) -> Option<ProtocolEvent> {
@@ -475,13 +473,13 @@ impl TransportConnection {
                     let max_datagram_frame_size_received =
                         self.connection.datagrams().max_size().is_some();
 
-                    self.dispatch_protocol_event(
+                    let effects = self.engine.handle_event(
                         ProtocolEvent::QuicConnectionEstablished {
                             max_datagram_frame_size_received,
                         },
                         now,
-                        now_instant,
                     );
+                    self.dispatch_effects(effects, now, now_instant);
                 }
                 QuicEvent::ConnectionLost { reason } => {
                     let error_code: ErrorCode = match &reason {
@@ -496,50 +494,62 @@ impl TransportConnection {
                     };
 
                     self.pending_close = None;
-                    self.dispatch_protocol_event(
+                    let effects = self.engine.handle_event(
                         ProtocolEvent::QuicConnectionClosed {
                             error_code,
                             reason: reason.to_string().into(),
                         },
                         now,
-                        now_instant,
                     );
+                    self.dispatch_effects(effects, now, now_instant);
                 }
                 QuicEvent::DatagramReceived => {
-                    self.receive_datagrams(now, now_instant);
+                    let mut datagrams = Vec::new();
+
+                    while let Some(datagram) = self.connection.datagrams().recv() {
+                        datagrams.push(datagram);
+                    }
+
+                    for data in datagrams {
+                        let effects = self
+                            .engine
+                            .handle_event(ProtocolEvent::QuicDatagramReceived { data }, now);
+                        self.dispatch_effects(effects, now, now_instant);
+                    }
                 }
                 QuicEvent::Stream(QuicStreamEvent::Available { dir: direction }) => {
-                    self.dispatch_protocol_event(
+                    let effects = self.engine.handle_event(
                         ProtocolEvent::QuicMaxStreamsReceived {
                             is_unidirectional: direction == QuicDir::Uni,
                         },
                         now,
-                        now_instant,
                     );
+                    self.dispatch_effects(effects, now, now_instant);
                 }
                 QuicEvent::Stream(QuicStreamEvent::Finished { id: stream_id }) => {
-                    self.dispatch_protocol_event(
+                    let effects = self.engine.handle_event(
                         ProtocolEvent::QuicStreamDataAcknowledged {
                             stream_id: u64::from(stream_id),
                         },
                         now,
-                        now_instant,
                     );
+                    self.dispatch_effects(effects, now, now_instant);
                 }
                 QuicEvent::Stream(QuicStreamEvent::Opened { dir: direction }) => {
                     while let Some(stream_id) = self.connection.streams().accept(direction) {
-                        self.dispatch_protocol_event(
+                        let effects = self.engine.handle_event(
                             ProtocolEvent::QuicStreamReceived {
                                 stream_id: u64::from(stream_id),
                             },
                             now,
-                            now_instant,
                         );
+                        self.dispatch_effects(effects, now, now_instant);
                     }
                 }
                 QuicEvent::Stream(QuicStreamEvent::Readable { id: stream_id }) => {
                     if let Some(event) = self.receive_stream_data(stream_id) {
-                        self.dispatch_protocol_event(event, now, now_instant);
+                        let effects = self.engine.handle_event(event, now);
+                        self.dispatch_effects(effects, now, now_instant);
                     }
                 }
                 QuicEvent::Stream(QuicStreamEvent::Stopped {
@@ -547,38 +557,23 @@ impl TransportConnection {
                     error_code,
                 }) => {
                     self.send_buffers.remove(&stream_id);
-                    self.dispatch_protocol_event(
+                    let effects = self.engine.handle_event(
                         ProtocolEvent::QuicStopSendingReceived {
                             error_code: error_code.into_inner(),
                             stream_id: u64::from(stream_id),
                         },
                         now,
-                        now_instant,
                     );
+                    self.dispatch_effects(effects, now, now_instant);
                 }
                 QuicEvent::Stream(QuicStreamEvent::Writable { id: stream_id }) => {
                     if let Some(event) = self.flush_stream(stream_id) {
-                        self.dispatch_protocol_event(event, now, now_instant);
+                        let effects = self.engine.handle_event(event, now);
+                        self.dispatch_effects(effects, now, now_instant);
                     }
                 }
                 _ => {}
             }
-        }
-    }
-
-    fn receive_datagrams(&mut self, now: f64, now_instant: Instant) {
-        let mut datagrams = Vec::new();
-
-        while let Some(datagram) = self.connection.datagrams().recv() {
-            datagrams.push(datagram);
-        }
-
-        for data in datagrams {
-            self.dispatch_protocol_event(
-                ProtocolEvent::QuicDatagramReceived { data },
-                now,
-                now_instant,
-            );
         }
     }
 

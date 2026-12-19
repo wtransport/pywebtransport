@@ -25,6 +25,8 @@ use rustls::{
 };
 use time::{Duration, OffsetDateTime};
 
+const NOT_BEFORE_OFFSET: Duration = Duration::hours(1);
+
 #[derive(Debug)]
 pub(crate) struct NoCertificateVerification {
     signature_verification_algorithms: WebPkiSupportedAlgorithms,
@@ -170,7 +172,7 @@ pub(crate) fn generate_certificate(
     validity_days: u32,
 ) -> io::Result<()> {
     let now = OffsetDateTime::now_utc();
-    let not_before = now - Duration::hours(1);
+    let not_before = now - NOT_BEFORE_OFFSET;
     let not_after = now
         .checked_add(Duration::days(i64::from(validity_days)))
         .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;

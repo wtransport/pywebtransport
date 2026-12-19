@@ -1,6 +1,6 @@
 # Implementation Philosophy
 
-PyWebTransport is engineered as a **standards-compliant and deterministic** implementation of the WebTransport protocol. The design prioritizes protocol correctness, architectural purity, and long-term maintainability over transient compatibility.
+PyWebTransport is engineered as a standards-compliant and deterministic implementation of the WebTransport protocol. The design prioritizes protocol correctness, architectural purity, and long-term maintainability over transient compatibility.
 
 ## Core Tenets
 

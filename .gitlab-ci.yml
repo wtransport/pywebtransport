@@ -116,10 +116,8 @@ delivery:
   dependencies: []
   before_script:
     - apt-get update && apt-get install -y git gnupg
-    - export GPG_TTY=$(tty)
     - gpg --batch --import "$GITHUB_GPG_PRIVATE_KEY"
     - 'git config user.signingkey $(gpg --list-secret-keys --with-colons | grep "^sec:" | cut -d: -f5 | head -n1)'
-    - git config commit.gpgsign true
     - git config user.name "WTransport Bot"
     - git config user.email "251935624+wtransport-bot@users.noreply.github.com"
   script:

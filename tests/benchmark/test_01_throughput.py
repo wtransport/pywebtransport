@@ -92,7 +92,7 @@ class TestStreamThroughput:
     ) -> None:
         url = f"{SERVER_URL_BASE}{endpoint}"
 
-        with self._sync_session(config=client_config, url=url) as (loop, session):
+        with self._synchronous_session(config=client_config, url=url) as (loop, session):
 
             async def run_scenario() -> int:
                 results = await asyncio.gather(*[stream_handler(session) for _ in range(STREAMS_PER_ROUND)])
@@ -104,15 +104,15 @@ class TestStreamThroughput:
 
             transferred = benchmark(function_to_benchmark=lambda: loop.run_until_complete(future=run_scenario()))
 
-        stats = cast(dict[str, Any], benchmark.stats)
-        mean_time = stats["mean"]
+        statistics = cast(dict[str, Any], benchmark.stats)
+        mean_time = statistics["mean"]
 
         total_mb = transferred / (1024 * 1024)
         throughput = total_mb / mean_time if mean_time > 0 else 0
         benchmark.extra_info["throughput_mb_s"] = throughput
 
     @contextlib.contextmanager
-    def _sync_session(
+    def _synchronous_session(
         self, *, config: ClientConfig, url: str
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportSession], None, None]:
         with asyncio.Runner() as runner:

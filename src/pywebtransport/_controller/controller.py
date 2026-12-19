@@ -86,7 +86,9 @@ class EndpointController:
 
         def dispatch(command_id: CommandId) -> None:
             try:
-                self._require_endpoint().create_connection(
+                if self._endpoint is None:
+                    raise RuntimeError("rt validate failed")
+                self._endpoint.create_connection(
                     command_id=command_id,
                     authority=authority,
                     remote_addresses=remote_addresses,
@@ -99,7 +101,9 @@ class EndpointController:
 
         def cancel(command_id: CommandId) -> None:
             try:
-                self._require_endpoint().cancel_create_connection_command(command_id=command_id)
+                if self._endpoint is None:
+                    raise RuntimeError("rt validate failed")
+                self._endpoint.cancel_create_connection_command(command_id=command_id)
             except Exception as e:
                 raise ConnectionError.from_cause(message="rt_event send failed", cause=e) from e
 
@@ -158,7 +162,9 @@ class EndpointController:
     def send_protocol_event(self, *, handle: ConnectionHandle, command_id: CommandId, event: ProtocolEvent) -> None:
         try:
             event_tuple = conversion.convert_protocol_event(event=event)
-            self._require_endpoint().handle_protocol_event(handle=handle, command_id=command_id, event=event_tuple)
+            if self._endpoint is None:
+                raise RuntimeError("rt validate failed")
+            self._endpoint.handle_protocol_event(handle=handle, command_id=command_id, event=event_tuple)
         except Exception as e:
             raise ConnectionError.from_cause(
                 message=f"rt_event send failed actual={type(event).__name__} connection_handle={handle}",
@@ -291,12 +297,7 @@ class EndpointController:
                     try:
                         pipe_socket.close()
                     except OSError as e:
-                        _logger.debug("sys_socket destroy failed err=%s", e)
-
-    def _require_endpoint(self) -> Endpoint:
-        if self._endpoint is None:
-            raise RuntimeError("rt validate failed")
-        return self._endpoint
+                        _logger.debug("sys_socket destroy failed err=%s", e, exc_info=True)
 
     async def _run_waker_loop(self, *, endpoint: Endpoint, waker: Waker, read_socket: socket.socket) -> None:
         try:
@@ -322,4 +323,4 @@ class EndpointController:
                     _logger.warning("rt_event receive failed err=%s", e, exc_info=True)
         except OSError as e:
             if not self._is_closed:
-                _logger.debug("sys_socket drain failed err=%s", e)
+                _logger.debug("sys_socket drain failed err=%s", e, exc_info=True)

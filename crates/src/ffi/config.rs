@@ -87,6 +87,10 @@ impl<'a> TryFrom<&Bound<'a, PyAny>> for RustClientConfig {
             config.getattr("server_certificate_hashes")?.extract()?;
         let verify_mode: i32 = config.getattr("verify_mode")?.extract()?;
 
+        let ssl = config.py().import("ssl")?;
+        let verify_server_certificate =
+            verify_mode != ssl.getattr("CERT_NONE")?.extract::<i32>()?;
+
         Ok(RustClientConfig {
             base,
             cafile: cafile.map(PathBuf::from),
@@ -95,7 +99,7 @@ impl<'a> TryFrom<&Bound<'a, PyAny>> for RustClientConfig {
             keep_alive_interval: keep_alive_interval.map(Duration::from_secs_f64),
             keyfile: keyfile.map(PathBuf::from),
             server_certificate_hashes,
-            verify_server_certificate: verify_mode != 0,
+            verify_server_certificate,
         })
     }
 }
@@ -118,6 +122,12 @@ impl<'a> TryFrom<&Bound<'a, PyAny>> for RustServerConfig {
             config.getattr("max_session_early_events")?.extract()?;
         let verify_mode: i32 = config.getattr("verify_mode")?.extract()?;
 
+        let ssl = config.py().import("ssl")?;
+        let require_client_certificate =
+            verify_mode == ssl.getattr("CERT_REQUIRED")?.extract::<i32>()?;
+        let verify_client_certificate =
+            verify_mode != ssl.getattr("CERT_NONE")?.extract::<i32>()?;
+
         Ok(RustServerConfig {
             base,
             bind_host,
@@ -128,8 +138,8 @@ impl<'a> TryFrom<&Bound<'a, PyAny>> for RustServerConfig {
             keyfile: PathBuf::from(keyfile),
             max_connection_early_events,
             max_session_early_events,
-            require_client_certificate: verify_mode == 2,
-            verify_client_certificate: verify_mode != 0,
+            require_client_certificate,
+            verify_client_certificate,
         })
     }
 }

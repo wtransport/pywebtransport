@@ -7,7 +7,7 @@
 
 # PyWebTransport
 
-_An async-native WebTransport stack_
+An async-native WebTransport stack
 
   <br />
 
@@ -33,16 +33,15 @@ pip install pywebtransport
 
 ## Interoperability
 
-**Infrastructure**
+### Infrastructure
 
-- [**Public Instance**](https://interop.wtransport.org): `https://interop.wtransport.org`, _Native Dual-Stack_
-- [**Container Image**](https://github.com/wtransport/pywebtransport/pkgs/container/interop-server): `ghcr.io/wtransport/interop-server:latest`, _UDP Port 4433_
+- [**Public Instance**](https://interop.wtransport.org): `https://interop.wtransport.org`, native dual-stack
+- [**Container Image**](https://github.com/wtransport/pywebtransport/pkgs/container/interop-server): `ghcr.io/wtransport/interop-server:latest`, UDP port 4433
 
-**Endpoints**
+### Endpoints
 
-- **/echo**: Bidirectional stream and datagram reflection.
-- **/stats**: Current session statistics and negotiated parameters.
-- **/webtransport/devious-baton**: Devious Baton protocol state transition validation.
+- **`/echo`**: Bidirectional stream and datagram reflection.
+- **`/webtransport/devious-baton`**: Devious Baton protocol state transition validation.
 
 ## Sponsors
 

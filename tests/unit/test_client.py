@@ -339,10 +339,12 @@ class TestWebTransportClient:
 
         assert client.is_closed
 
-    def test_create_connection_success(
-        self, client: WebTransportClient, mock_controller: Any, mock_connection_class: Any
+    def test_initialization_connection_factory(
+        self, client: WebTransportClient, mock_controller: Any, mock_controller_class: Any, mock_connection_class: Any
     ) -> None:
-        result = client._create_connection(mock_controller, 7)
+        connection_factory = mock_controller_class.call_args.kwargs["connection_factory"]
+
+        result = connection_factory(mock_controller, 7)
 
         assert result is mock_connection_class.return_value
         mock_connection_class.assert_called_once_with(
@@ -357,9 +359,7 @@ class TestWebTransportClient:
         client = WebTransportClient(config=mock_config)
 
         assert client.config is mock_config
-        mock_controller_class.assert_called_once_with(
-            connection_factory=client._create_connection, config=mock_config, is_client=True
-        )
+        mock_controller_class.assert_called_once_with(connection_factory=mocker.ANY, config=mock_config, is_client=True)
         assert client._controller is mock_controller
         assert not client.is_closed
 

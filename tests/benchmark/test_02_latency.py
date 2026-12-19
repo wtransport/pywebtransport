@@ -32,7 +32,7 @@ class TestLatency:
     def test_handshake_latency(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
         url = f"{SERVER_URL_BASE}/latency"
 
-        with self._sync_client(config=client_config) as (loop, client):
+        with self._synchronous_client(config=client_config) as (loop, client):
             sessions: list[WebTransportSession] = []
 
             async def run_handshake() -> None:
@@ -54,10 +54,10 @@ class TestLatency:
                 rounds=MEASUREMENT_ROUNDS,
             )  # type: ignore[no-untyped-call]
 
-        stats = cast(dict[str, Any], benchmark.stats)
-        benchmark.extra_info["median_ms"] = stats["median"] * 1000
-        benchmark.extra_info["max_ms"] = stats["max"] * 1000
-        benchmark.extra_info["min_ms"] = stats["min"] * 1000
+        statistics = cast(dict[str, Any], benchmark.stats)
+        benchmark.extra_info["median_ms"] = statistics["median"] * 1000
+        benchmark.extra_info["max_ms"] = statistics["max"] * 1000
+        benchmark.extra_info["min_ms"] = statistics["min"] * 1000
 
     @pytest.mark.parametrize(
         argnames="payload,label", argvalues=[(PAYLOAD_64B, "64b"), (PAYLOAD_1KB, "1kb")], ids=["64b", "1kb"]
@@ -67,7 +67,7 @@ class TestLatency:
     ) -> None:
         url = f"{SERVER_URL_BASE}/latency"
 
-        with self._sync_session(config=client_config, url=url) as (loop, session):
+        with self._synchronous_session(config=client_config, url=url) as (loop, session):
 
             async def run_request_response() -> None:
                 stream = await session.create_bidirectional_stream()
@@ -80,16 +80,16 @@ class TestLatency:
 
             benchmark(function_to_benchmark=lambda: loop.run_until_complete(future=run_request_response()))
 
-        stats = cast(dict[str, Any], benchmark.stats)
-        benchmark.extra_info[f"request_response_{label}_median_ms"] = stats["median"] * 1000
-        benchmark.extra_info[f"request_response_{label}_max_ms"] = stats["max"] * 1000
-        benchmark.extra_info[f"request_response_{label}_min_ms"] = stats["min"] * 1000
+        statistics = cast(dict[str, Any], benchmark.stats)
+        benchmark.extra_info[f"request_response_{label}_median_ms"] = statistics["median"] * 1000
+        benchmark.extra_info[f"request_response_{label}_max_ms"] = statistics["max"] * 1000
+        benchmark.extra_info[f"request_response_{label}_min_ms"] = statistics["min"] * 1000
 
     def test_datagram_rtt(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
         url = f"{SERVER_URL_BASE}/echo"
         payload = PAYLOAD_64B
 
-        with self._sync_session(config=client_config, url=url) as (loop, session):
+        with self._synchronous_session(config=client_config, url=url) as (loop, session):
 
             async def run_datagram_rtt() -> None:
                 await session.send_datagram(data=payload)
@@ -101,13 +101,13 @@ class TestLatency:
 
             benchmark(function_to_benchmark=lambda: loop.run_until_complete(future=run_datagram_rtt()))
 
-        stats = cast(dict[str, Any], benchmark.stats)
-        benchmark.extra_info["datagram_rtt_median_ms"] = stats["median"] * 1000
-        benchmark.extra_info["datagram_rtt_max_ms"] = stats["max"] * 1000
-        benchmark.extra_info["datagram_rtt_min_ms"] = stats["min"] * 1000
+        statistics = cast(dict[str, Any], benchmark.stats)
+        benchmark.extra_info["datagram_rtt_median_ms"] = statistics["median"] * 1000
+        benchmark.extra_info["datagram_rtt_max_ms"] = statistics["max"] * 1000
+        benchmark.extra_info["datagram_rtt_min_ms"] = statistics["min"] * 1000
 
     @contextlib.contextmanager
-    def _sync_client(
+    def _synchronous_client(
         self, *, config: ClientConfig
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportClient], None, None]:
         with asyncio.Runner() as runner:
@@ -121,7 +121,7 @@ class TestLatency:
                 loop.run_until_complete(future=stack.aclose())
 
     @contextlib.contextmanager
-    def _sync_session(
+    def _synchronous_session(
         self, *, config: ClientConfig, url: str
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportSession], None, None]:
         with asyncio.Runner() as runner:

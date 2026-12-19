@@ -313,7 +313,7 @@ async def test_server_datagram_overflow_drop() -> bool:
                     async with asyncio.timeout(delay=10.0):
                         await session.wait_ready()
                 except Exception as e:
-                    logger.error("FAILURE: Session did not become ready after the datagram burst: %s", e)
+                    logger.error("FAILURE: Session did not become ready after the datagram burst: %s", e, exc_info=True)
                     return False
 
                 received_datagrams: list[bytes] = []

@@ -30,11 +30,11 @@ use crate::tls::certificate;
 use crate::transport::endpoint::{TransportEndpoint, TransportEvent};
 
 static CERTIFICATE_PATHS: LazyLock<(PathBuf, PathBuf)> = LazyLock::new(|| {
-    let output_dir = env::temp_dir().join("pywebtransport_test_runtime_reactor");
-    let ca_path = output_dir.join("ca.pem");
-    let certificate_path = output_dir.join("cert.pem");
-    let key_path = output_dir.join("key.pem");
-    let Ok(()) = fs::create_dir_all(&output_dir) else {
+    let output_directory = env::temp_dir().join("pywebtransport_test_runtime_reactor");
+    let ca_path = output_directory.join("ca.pem");
+    let certificate_path = output_directory.join("cert.pem");
+    let key_path = output_directory.join("key.pem");
+    let Ok(()) = fs::create_dir_all(&output_directory) else {
         assert_eq!("ok", "err");
         unreachable!()
     };
@@ -537,30 +537,6 @@ async fn test_handle_command_shutdown_reports_final_effects() {
 }
 
 #[tokio_test]
-async fn test_notify_shutdown_emits_event() {
-    let (reactor, _, event_tx, waker_called) = create_test_reactor();
-
-    reactor.notify_shutdown();
-
-    let Some(event) = event_tx.pop() else {
-        assert_eq!("some", "none");
-        unreachable!()
-    };
-    assert!(waker_called.load(Ordering::SeqCst));
-    assert!(matches!(event, RuntimeEvent::ReactorShutdown));
-}
-
-#[tokio_test]
-async fn test_now_context_returns_valid_timestamps() {
-    let (reactor, _, _, _) = create_test_reactor();
-
-    let (now, now_instant) = reactor.now_context();
-
-    assert!(now >= 0.0);
-    assert!(now_instant >= reactor.start_instant);
-}
-
-#[tokio_test]
 async fn test_reactor_run_loop_emits_final_effects_on_shutdown() {
     let (reactor, command_tx, event_tx, waker_called) = create_client_reactor();
     let command_create = RuntimeCommand::CreateConnection {
@@ -781,7 +757,7 @@ async fn test_reactor_run_loop_processes_multiple_datagrams() {
 
 #[tokio_test]
 async fn test_reactor_run_loop_terminates_on_shutdown() {
-    let (reactor, command_tx, event_tx, _) = create_test_reactor();
+    let (reactor, command_tx, event_tx, waker_called) = create_test_reactor();
     let local = LocalSet::new();
     let command_shutdown = RuntimeCommand::ShutdownReactor;
 
@@ -803,6 +779,7 @@ async fn test_reactor_run_loop_terminates_on_shutdown() {
         assert_eq!("some", "none");
         unreachable!()
     };
+    assert!(waker_called.load(Ordering::SeqCst));
     assert!(matches!(event, RuntimeEvent::ReactorShutdown));
 }
 

@@ -27,7 +27,7 @@ impl<'py> IntoPyObject<'py> for ConnectionState {
             Self::Handshaking => "handshaking",
         };
 
-        enum_to_py(py, "ConnectionState", value)
+        enumeration_to_py(py, "ConnectionState", value)
     }
 }
 
@@ -45,7 +45,7 @@ impl<'py> IntoPyObject<'py> for SessionState {
             Self::Draining => "draining",
         };
 
-        enum_to_py(py, "SessionState", value)
+        enumeration_to_py(py, "SessionState", value)
     }
 }
 
@@ -61,7 +61,7 @@ impl<'py> IntoPyObject<'py> for StreamDirection {
             Self::SendOnly => "send_only",
         };
 
-        enum_to_py(py, "StreamDirection", value)
+        enumeration_to_py(py, "StreamDirection", value)
     }
 }
 
@@ -78,7 +78,7 @@ impl<'py> IntoPyObject<'py> for StreamReceiveState {
             Self::ResetRead => "reset_read",
         };
 
-        enum_to_py(py, "StreamReceiveState", value)
+        enumeration_to_py(py, "StreamReceiveState", value)
     }
 }
 
@@ -95,7 +95,7 @@ impl<'py> IntoPyObject<'py> for StreamSendState {
             Self::ResetSent => "reset_sent",
         };
 
-        enum_to_py(py, "StreamSendState", value)
+        enumeration_to_py(py, "StreamSendState", value)
     }
 }
 
@@ -144,7 +144,11 @@ pub(super) fn socket_address_to_py(
     }
 }
 
-fn enum_to_py<'py>(py: Python<'py>, class_name: &str, value: &str) -> PyResult<Bound<'py, PyAny>> {
+fn enumeration_to_py<'py>(
+    py: Python<'py>,
+    class_name: &str,
+    value: &str,
+) -> PyResult<Bound<'py, PyAny>> {
     TYPE_MODULE
         .get_or_try_init(py, || py.import("pywebtransport.types").map(Into::into))?
         .bind(py)

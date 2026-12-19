@@ -63,7 +63,7 @@ async def test_sequential_streams() -> bool:
                 logger.info("SUCCESS: All sequential streams worked correctly")
                 return True
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -95,7 +95,7 @@ async def test_concurrent_streams() -> bool:
                 logger.error("Task %d: Echo failed", task_id)
                 return False
         except Exception as e:
-            logger.error("Task %d: Failed with an exception: %s", task_id, e)
+            logger.error("Task %d: Failed with an exception: %s", task_id, e, exc_info=True)
             return False
 
     try:
@@ -121,7 +121,7 @@ async def test_concurrent_streams() -> bool:
                     logger.error("FAILURE: %d/%d concurrent streams failed", stream_count - success_count, stream_count)
                     return False
     except (ConnectionError, TimeoutError) as e:
-        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e)
+        logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
@@ -154,7 +154,7 @@ async def test_stream_lifecycle() -> bool:
                     logger.info("SUCCESS: Write on a half-closed stream correctly failed")
                     return True
                 except Exception as e:
-                    logger.error("FAILURE: Unexpected error on second write: %s", e)
+                    logger.error("FAILURE: Unexpected error on second write: %s", e, exc_info=True)
                     return False
     except Exception as e:
         logger.error("FAILURE: An unexpected error occurred: %s", e, exc_info=True)
