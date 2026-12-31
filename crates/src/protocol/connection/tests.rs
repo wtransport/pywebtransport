@@ -1,22 +1,44 @@
 //! Unit tests for the `crate::protocol::connection` module.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use rstest::{fixture, rstest};
 
 use super::*;
 use crate::common::constants::{
-    ERR_APP_NO_ERROR, ERR_H3_MESSAGE_ERROR, ERR_H3_NO_ERROR, ERR_H3_REQUEST_CANCELLED,
-    ERR_H3_REQUEST_REJECTED, ERR_LIB_CONNECTION_STATE_ERROR, ERR_LIB_SESSION_STATE_ERROR,
-    ERR_LIB_STREAM_STATE_ERROR, ERR_WT_ALPN_ERROR, ERR_WT_BUFFERED_STREAM_REJECTED,
+    ERR_H3_GREASE, ERR_H3_MESSAGE_ERROR, ERR_H3_NO_ERROR, ERR_H3_REQUEST_CANCELLED,
+    ERR_H3_REQUEST_REJECTED, ERR_WT_ALPN_ERROR, ERR_WT_BUFFERED_STREAM_REJECTED,
     ERR_WT_FLOW_CONTROL_ERROR, ERR_WT_REQUIREMENTS_NOT_MET, ERR_WT_SESSION_GONE,
-    H3_FIELD_STRING_SIZE_LIMIT, WT_AVAILABLE_PROTOCOLS, WT_PROTOCOL, WT_UPGRADE_TOKEN,
+    WT_AVAILABLE_PROTOCOLS, WT_PROTOCOL, WT_UPGRADE_TOKEN,
 };
-use crate::common::types::{ConnectionState, ErrorSource, Headers};
-use crate::protocol::events::{CommandResult, Effect};
+use crate::common::types::{ConnectionState, ConnectionTermination, H3ErrorCode, Headers};
+use crate::protocol::events::{CommandError, CommandResult, ConnectionError, Effect};
 use crate::protocol::h3::{H3Capsule, H3Settings};
 use crate::protocol::session::SessionEvent;
 use crate::protocol::stream::StreamEvent;
-use crate::protocol::utils;
+use crate::protocol::utilities;
+
+fn create_client_connection(random_value: u64) -> Connection {
+    Connection::new(
+        42,
+        Some("example.com".into()),
+        ConnectionParameters {
+            close_timeout: 5.0,
+            early_event_parameters: None,
+            initial_max_data: 4 * 1024 * 1024,
+            initial_max_streams_bidi: 10,
+            initial_max_streams_uni: 10,
+            max_pending_datagrams: 100,
+            max_pending_streams: 10,
+            max_sessions: 10,
+            max_streams_bidi: 100,
+            pending_datagram_ttl: None,
+            session_receive_window: 4 * 1024 * 1024,
+        },
+        random_value,
+    )
+}
 
 fn create_session_request(
     headers: Headers,
@@ -32,24 +54,17 @@ fn create_session_request(
 
 #[fixture]
 fn fixture_client_connection() -> Connection {
-    Connection::new(
-        42,
-        Some("example.com".into()),
-        ConnectionParameters {
-            close_timeout: 5.0,
-            early_event_parameters: None,
-            initial_max_data: 4 * 1024 * 1024,
-            initial_max_streams_bidi: 10,
-            initial_max_streams_uni: 10,
-            max_pending_datagrams: 100,
-            max_pending_streams: 10,
-            max_sessions: 10,
-            max_streams_bidi: 100,
-            max_write_buffer_size: 1024 * 1024,
-            pending_datagram_ttl: None,
-            session_receive_window: 4 * 1024 * 1024,
-        },
-    )
+    create_client_connection(0)
+}
+
+#[fixture]
+fn fixture_connection_error() -> Arc<ConnectionError> {
+    Arc::new(ConnectionError {
+        h3_error_code: None,
+        quic_error_code: None,
+        reason: None,
+        termination: ConnectionTermination::IdleTimeout,
+    })
 }
 
 #[fixture]
@@ -111,10 +126,10 @@ fn fixture_server_connection() -> Connection {
             max_pending_streams: 10,
             max_sessions: 10,
             max_streams_bidi: 100,
-            max_write_buffer_size: 1024 * 1024,
             pending_datagram_ttl: None,
             session_receive_window: 4 * 1024 * 1024,
         },
+        0,
     );
     connection.peer_h3_datagram = 1;
     connection.peer_max_datagram_frame_size_received = true;
@@ -214,7 +229,7 @@ fn test_accept_session_field_section_exceeding_peer_limit_failure(
 ) {
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.peer_max_field_section_size =
-        Some(utils::field_size(b":status", b"200"));
+        Some(utilities::field_size(b":status", b"200"));
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
     let headers = vec![(Bytes::from_static(b"server"), Bytes::from_static(b"test"))];
 
@@ -224,10 +239,9 @@ fn test_accept_session_field_section_exceeding_peer_limit_failure(
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 100,
-            error_code: None,
+            error: CommandError::Invalid,
             reason,
-            source: ErrorSource::Session,
-        }] if reason == "h3_field_section validate exceeded"
+        }] if reason == "h3_headers validate exceeded"
     ));
 }
 
@@ -237,11 +251,7 @@ fn test_accept_session_not_found(mut fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -288,10 +298,10 @@ fn test_accessors(mut fixture_server_connection: Connection) {
 #[rstest]
 fn test_cancel_create_session_command_fails_command(mut fixture_client_connection: Connection) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
-    fixture_client_connection.handle_request_stream_blocked(100, 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
+    fixture_client_connection.handle_request_stream_blocked(100);
 
-    let effects = fixture_client_connection.cancel_create_session_command(100, 1.0);
+    let effects = fixture_client_connection.cancel_create_session_command(100);
 
     assert!(
         fixture_client_connection
@@ -309,12 +319,11 @@ fn test_cancel_create_session_command_fails_command(mut fixture_client_connectio
         [
             Effect::FailUserCommand {
                 command_id: 100,
-                error_code: None,
+                error: CommandError::Cancelled,
                 reason,
-                source: ErrorSource::Connection,
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -325,9 +334,9 @@ fn test_cancel_create_session_command_fails_command(mut fixture_client_connectio
 #[rstest]
 fn test_cancel_create_session_command_not_blocked(mut fixture_client_connection: Connection) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
-    let effects = fixture_client_connection.cancel_create_session_command(100, 1.0);
+    let effects = fixture_client_connection.cancel_create_session_command(100);
 
     assert!(
         fixture_client_connection
@@ -354,9 +363,8 @@ fn test_cancel_create_stream_command_delegates(
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 200,
-            error_code: None,
+            error: CommandError::Cancelled,
             reason,
-            source: ErrorSource::Session,
         }] if reason == "wt_stream create failed"
     ));
 }
@@ -375,13 +383,13 @@ fn test_client_create_session_limit_excludes_terminated_session(
     fixture_client_connection.state = ConnectionState::Connected;
     fixture_client_connection.peer_initial_max_data = 100;
     fixture_client_connection.max_sessions = 2;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
-    fixture_client_connection.create_session(101, create_session_request(vec![], None), 1.0);
-    fixture_client_connection.close_session(0, 102, 0, None, 1.5);
+    fixture_client_connection.create_session(101, create_session_request(vec![], None));
+    fixture_client_connection.close_session(0, 102, 0, None);
 
     let effects =
-        fixture_client_connection.create_session(103, create_session_request(vec![], None), 2.0);
+        fixture_client_connection.create_session(103, create_session_request(vec![], None));
 
     assert!(!fixture_client_connection.sessions.contains_key(&0));
     assert!(matches!(
@@ -401,16 +409,15 @@ fn test_client_create_session_limit_reached(mut fixture_client_connection: Conne
     fixture_client_connection.state = ConnectionState::Connected;
     fixture_client_connection.peer_initial_max_data = 100;
     fixture_client_connection.max_sessions = 1;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
     let effects =
-        fixture_client_connection.create_session(101, create_session_request(vec![], None), 1.0);
+        fixture_client_connection.create_session(101, create_session_request(vec![], None));
 
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            source: ErrorSource::Connection,
+            error: CommandError::SessionTerminated { error: None },
             ..
         }]
     ));
@@ -424,16 +431,15 @@ fn test_client_create_session_no_flow_control_limit_reached(
     fixture_client_connection.peer_initial_max_data = 0;
     fixture_client_connection.peer_initial_max_streams_bidi = 0;
     fixture_client_connection.peer_initial_max_streams_uni = 0;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
     let effects =
-        fixture_client_connection.create_session(101, create_session_request(vec![], None), 1.0);
+        fixture_client_connection.create_session(101, create_session_request(vec![], None));
 
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            source: ErrorSource::Connection,
+            error: CommandError::SessionTerminated { error: None },
             ..
         }]
     ));
@@ -445,13 +451,12 @@ fn test_client_create_session_peer_goaway_rejects(mut fixture_client_connection:
     fixture_client_connection.peer_goaway_received = true;
 
     let effects =
-        fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+        fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            source: ErrorSource::Connection,
+            error: CommandError::ConnectionTerminated { error: None },
             ..
         }]
     ));
@@ -471,7 +476,7 @@ fn test_client_create_session_success(
     expected_headers.extend_from_slice(&headers);
 
     let effects =
-        fixture_client_connection.create_session(100, create_session_request(headers, None), 1.0);
+        fixture_client_connection.create_session(100, create_session_request(headers, None));
 
     assert_eq!(
         fixture_client_connection
@@ -487,6 +492,30 @@ fn test_client_create_session_success(
 }
 
 #[rstest]
+fn test_client_create_session_with_empty_wt_available_protocols(
+    mut fixture_client_connection: Connection,
+    fixture_request_headers: Headers,
+) {
+    fixture_client_connection.state = ConnectionState::Connected;
+
+    let effects =
+        fixture_client_connection.create_session(100, create_session_request(vec![], Some(vec![])));
+
+    assert!(matches!(
+        fixture_client_connection.session_requests.get(&100),
+        Some(SessionRequest {
+            headers,
+            wt_available_protocols: None,
+            ..
+        }) if *headers == fixture_request_headers
+    ));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CreateH3RequestStream { command_id: 100 }]
+    ));
+}
+
+#[rstest]
 fn test_client_create_session_with_field_section_exceeding_peer_limit_failure(
     mut fixture_client_connection: Connection,
     fixture_request_headers: Headers,
@@ -494,12 +523,12 @@ fn test_client_create_session_with_field_section_exceeding_peer_limit_failure(
     fixture_client_connection.state = ConnectionState::Connected;
     let field_section_size: u64 = fixture_request_headers
         .iter()
-        .map(|(key, value)| utils::field_size(key, value))
+        .map(|(key, value)| utilities::field_size(key, value))
         .sum();
     fixture_client_connection.peer_max_field_section_size = Some(field_section_size - 1);
 
     let effects =
-        fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+        fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
     assert!(
         !fixture_client_connection
@@ -509,14 +538,13 @@ fn test_client_create_session_with_field_section_exceeding_peer_limit_failure(
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: None,
-            source: ErrorSource::Connection,
+            error: CommandError::Invalid,
             ..
         }]
     ));
 
     if let [Effect::FailUserCommand { reason, .. }] = effects.as_slice() {
-        assert_eq!(reason, "h3_field_section validate exceeded");
+        assert_eq!(reason, "h3_headers validate exceeded");
     }
 }
 
@@ -528,12 +556,12 @@ fn test_client_create_session_with_field_section_within_peer_limit_success(
     fixture_client_connection.state = ConnectionState::Connected;
     let field_section_size: u64 = fixture_request_headers
         .iter()
-        .map(|(key, value)| utils::field_size(key, value))
+        .map(|(key, value)| utilities::field_size(key, value))
         .sum();
     fixture_client_connection.peer_max_field_section_size = Some(field_section_size);
 
     let effects =
-        fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+        fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
     assert!(
         fixture_client_connection
@@ -547,49 +575,14 @@ fn test_client_create_session_with_field_section_within_peer_limit_success(
 }
 
 #[rstest]
-fn test_client_create_session_with_headers_exceeding_size_limit_failure(
-    mut fixture_client_connection: Connection,
-) {
-    fixture_client_connection.state = ConnectionState::Connected;
-    let headers = vec![(
-        Bytes::from_static(b"user-agent"),
-        Bytes::from(vec![b'a'; H3_FIELD_STRING_SIZE_LIMIT + 1]),
-    )];
-
-    let effects =
-        fixture_client_connection.create_session(100, create_session_request(headers, None), 1.0);
-
-    assert!(
-        !fixture_client_connection
-            .session_requests
-            .contains_key(&100)
-    );
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::FailUserCommand {
-            error_code: None,
-            source: ErrorSource::Connection,
-            ..
-        }]
-    ));
-
-    if let [Effect::FailUserCommand { reason, .. }] = effects.as_slice() {
-        assert_eq!(reason, "h3_headers validate exceeded");
-    }
-}
-
-#[rstest]
 fn test_client_create_session_with_invalid_headers_failure(
     mut fixture_client_connection: Connection,
     fixture_headers: Headers,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
 
-    let effects = fixture_client_connection.create_session(
-        100,
-        create_session_request(fixture_headers, None),
-        1.0,
-    );
+    let effects = fixture_client_connection
+        .create_session(100, create_session_request(fixture_headers, None));
 
     assert!(
         !fixture_client_connection
@@ -599,8 +592,7 @@ fn test_client_create_session_with_invalid_headers_failure(
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: None,
-            source: ErrorSource::Connection,
+            error: CommandError::Invalid,
             ..
         }]
     ));
@@ -618,7 +610,7 @@ fn test_client_create_session_with_invalid_path_failure(mut fixture_client_conne
         ..create_session_request(vec![], None)
     };
 
-    let effects = fixture_client_connection.create_session(100, session_request, 1.0);
+    let effects = fixture_client_connection.create_session(100, session_request);
 
     assert!(
         !fixture_client_connection
@@ -628,8 +620,7 @@ fn test_client_create_session_with_invalid_path_failure(mut fixture_client_conne
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: None,
-            source: ErrorSource::Connection,
+            error: CommandError::Invalid,
             ..
         }]
     ));
@@ -646,11 +637,8 @@ fn test_client_create_session_with_invalid_wt_available_protocols(
     fixture_client_connection.state = ConnectionState::Connected;
     let wt_available_protocols = Some(vec!["bad\nproto".into()]);
 
-    let effects = fixture_client_connection.create_session(
-        100,
-        create_session_request(vec![], wt_available_protocols),
-        1.0,
-    );
+    let effects = fixture_client_connection
+        .create_session(100, create_session_request(vec![], wt_available_protocols));
 
     assert!(
         !fixture_client_connection
@@ -660,11 +648,14 @@ fn test_client_create_session_with_invalid_wt_available_protocols(
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: None,
-            source: ErrorSource::Connection,
+            error: CommandError::Invalid,
             ..
         }]
     ));
+
+    if let [Effect::FailUserCommand { reason, .. }] = effects.as_slice() {
+        assert_eq!(reason, "wt_available_protocols encode invalid");
+    }
 }
 
 #[rstest]
@@ -674,11 +665,8 @@ fn test_client_create_session_with_wt_available_protocols(
     fixture_client_connection.state = ConnectionState::Connected;
     let wt_available_protocols = Some(vec!["h3".into()]);
 
-    let effects = fixture_client_connection.create_session(
-        100,
-        create_session_request(vec![], wt_available_protocols),
-        1.0,
-    );
+    let effects = fixture_client_connection
+        .create_session(100, create_session_request(vec![], wt_available_protocols));
 
     assert!(
         fixture_client_connection
@@ -694,15 +682,21 @@ fn test_client_create_session_with_wt_available_protocols(
 }
 
 #[rstest]
-fn test_client_create_session_wrong_state(mut fixture_client_connection: Connection) {
+#[case(ConnectionState::Connecting)]
+#[case(ConnectionState::Handshaking)]
+fn test_client_create_session_wrong_state(
+    mut fixture_client_connection: Connection,
+    #[case] state: ConnectionState,
+) {
+    fixture_client_connection.state = state;
+
     let effects =
-        fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+        fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            source: ErrorSource::Connection,
+            error: CommandError::Invalid,
             ..
         }]
     ));
@@ -727,7 +721,7 @@ fn test_client_receive_headers_accepts_session(
     #[case] status_code: u16,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
     let response_headers = vec![(
         Bytes::from_static(b":status"),
@@ -757,7 +751,7 @@ fn test_client_receive_headers_after_local_goaway_drains_session(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
     fixture_client_connection.local_goaway_sent = true;
     let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"200"))];
@@ -790,7 +784,7 @@ fn test_client_receive_headers_after_peer_goaway_drains_session(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
     fixture_client_connection.peer_goaway_received = true;
     let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"200"))];
@@ -818,11 +812,8 @@ fn test_client_receive_headers_duplicate_wt_protocol_aborts_session(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(
-        100,
-        create_session_request(vec![], Some(vec!["h3".into()])),
-        1.0,
-    );
+    fixture_client_connection
+        .create_session(100, create_session_request(vec![], Some(vec!["h3".into()])));
     fixture_client_connection.handle_request_stream_created(0, 100);
 
     let response_headers = vec![
@@ -856,7 +847,7 @@ fn test_client_receive_headers_duplicate_wt_protocol_aborts_session(
                 session_id: 0,
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -869,7 +860,7 @@ fn test_client_receive_headers_missing_status_closes_session(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
 
     let effects = fixture_client_connection.receive_headers(0, vec![], 2.0);
@@ -881,6 +872,7 @@ fn test_client_receive_headers_missing_status_closes_session(
         [
             Effect::EmitSessionEvent {
                 event: SessionEvent::Closed {
+                    connection_error: None,
                     error_code: None,
                     reason: None,
                     response_headers: Some(emitted_response_headers),
@@ -889,7 +881,7 @@ fn test_client_receive_headers_missing_status_closes_session(
                 session_id: 0,
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -900,7 +892,7 @@ fn test_client_receive_headers_missing_status_closes_session(
 #[rstest]
 fn test_client_receive_headers_non_2xx_closes_session(mut fixture_client_connection: Connection) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
 
     let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"404"))];
@@ -913,6 +905,7 @@ fn test_client_receive_headers_non_2xx_closes_session(mut fixture_client_connect
         [
             Effect::EmitSessionEvent {
                 event: SessionEvent::Closed {
+                    connection_error: None,
                     error_code: None,
                     reason: None,
                     response_headers: Some(emitted_response_headers),
@@ -921,7 +914,7 @@ fn test_client_receive_headers_non_2xx_closes_session(mut fixture_client_connect
                 session_id: 0,
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -941,11 +934,8 @@ fn test_client_receive_headers_with_negotiated_protocol_success(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(
-        100,
-        create_session_request(vec![], Some(vec!["h3".into()])),
-        1.0,
-    );
+    fixture_client_connection
+        .create_session(100, create_session_request(vec![], Some(vec!["h3".into()])));
     fixture_client_connection.handle_request_stream_created(0, 100);
 
     let response_headers = vec![
@@ -1000,16 +990,20 @@ fn test_client_receive_stream_on_unknown_session_rejected(
 }
 
 #[rstest]
+#[case::abort(ERR_H3_MESSAGE_ERROR, "wt_connection abort")]
+#[case::close(42, "wt_connection close")]
 fn test_close_aborts_active_sessions_and_fails_session_requests(
     mut fixture_client_connection: Connection,
+    #[case] error_code: H3ErrorCode,
+    #[case] expected_reason: &str,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
     fixture_client_connection.peer_initial_max_data = 100;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
-    fixture_client_connection.create_session(101, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(101, create_session_request(vec![], None));
 
-    let effects = fixture_client_connection.close(Some(102), 42, Some("bye".into()), 2.0);
+    let effects = fixture_client_connection.close(Some(102), error_code, Some("bye".into()));
 
     assert_eq!(fixture_client_connection.state, ConnectionState::Closing);
     assert!(fixture_client_connection.sessions.is_empty());
@@ -1026,17 +1020,19 @@ fn test_close_aborts_active_sessions_and_fails_session_requests(
                 stream_id: 0,
             },
             Effect::EmitSessionEvent {
-                event: SessionEvent::Closed { .. },
+                event: SessionEvent::Closed {
+                    connection_error: Some(_),
+                    ..
+                },
                 session_id: 0,
             },
             Effect::FailUserCommand {
                 command_id: 101,
-                error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                error: CommandError::ConnectionTerminated { error: Some(_) },
                 reason: failure_reason,
-                source: ErrorSource::Connection,
             },
             Effect::CloseQuicConnection {
-                error_code: 42,
+                error_code: close_error_code,
                 reason: Some(close_reason),
                 timeout: None,
             },
@@ -1044,17 +1040,26 @@ fn test_close_aborts_active_sessions_and_fails_session_requests(
                 command_id: 102,
                 result: CommandResult::None,
             }
-        ] if failure_reason == "wt_connection close" && close_reason == "bye"
+        ] if failure_reason == expected_reason
+            && *close_error_code == error_code
+            && close_reason == "bye"
     ));
 }
 
 #[rstest]
 fn test_close_connection_lifecycle(mut fixture_server_connection: Connection) {
-    let effects = fixture_server_connection.close(Some(100), 42, Some("bye".into()), 1.0);
+    let effects = fixture_server_connection.close(Some(100), 42, Some("bye".into()));
 
     assert_eq!(fixture_server_connection.state, ConnectionState::Closing);
-    assert_eq!(fixture_server_connection.close_code, Some(42));
-    assert_eq!(fixture_server_connection.close_reason, Some("bye".into()));
+    assert!(matches!(
+        fixture_server_connection.error.as_deref(),
+        Some(ConnectionError {
+            h3_error_code: Some(42),
+            quic_error_code: None,
+            reason: Some(reason),
+            termination: ConnectionTermination::LocalClose,
+        }) if reason == "bye"
+    ));
     assert!(matches!(
         effects.as_slice(),
         [
@@ -1068,7 +1073,7 @@ fn test_close_connection_lifecycle(mut fixture_server_connection: Connection) {
 fn test_close_idempotent_when_closing_or_closed(mut fixture_server_connection: Connection) {
     fixture_server_connection.state = ConnectionState::Closing;
 
-    let effects1 = fixture_server_connection.close(Some(100), 0, None, 1.0);
+    let effects1 = fixture_server_connection.close(Some(100), 0, None);
 
     assert!(matches!(
         effects1.as_slice(),
@@ -1077,12 +1082,16 @@ fn test_close_idempotent_when_closing_or_closed(mut fixture_server_connection: C
 
     fixture_server_connection.state = ConnectionState::Closed;
 
-    let effects2 = fixture_server_connection.close(Some(100), 0, None, 1.0);
+    let effects2 = fixture_server_connection.close(Some(100), 0, None);
 
     assert!(matches!(
         effects2.as_slice(),
         [Effect::CompleteUserCommand { .. }]
     ));
+
+    let effects3 = fixture_server_connection.close(None, 0, None);
+
+    assert!(effects3.is_empty());
 }
 
 #[rstest]
@@ -1092,15 +1101,15 @@ fn test_close_session_closes_connection_after_last_session(
     let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"200"))];
     fixture_client_connection.state = ConnectionState::Connected;
     fixture_client_connection.peer_initial_max_data = 100;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
     fixture_client_connection.receive_headers(0, response_headers.clone(), 1.0);
-    fixture_client_connection.create_session(101, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(101, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(4, 101);
     fixture_client_connection.receive_headers(4, response_headers, 1.0);
 
-    let effects1 = fixture_client_connection.close_session(0, 102, 0, None, 2.0);
-    let effects2 = fixture_client_connection.close_session(4, 103, 0, None, 2.0);
+    let effects1 = fixture_client_connection.close_session(0, 102, 0, None);
+    let effects2 = fixture_client_connection.close_session(4, 103, 0, None);
     let effects3 = fixture_client_connection.handle_request_stream_closed(0, None, 3.0);
     let effects4 = fixture_client_connection.handle_request_stream_closed(4, None, 3.0);
 
@@ -1118,7 +1127,7 @@ fn test_close_session_closes_connection_after_last_session(
         assert_eq!("some", "none");
         unreachable!()
     };
-    assert_eq!(*error_code, ERR_H3_NO_ERROR);
+    assert_eq!(*error_code, ERR_H3_GREASE);
     assert!(reason.is_none());
     assert_eq!(*timeout, Some(5.0));
     assert!(effects3.is_empty());
@@ -1126,10 +1135,10 @@ fn test_close_session_closes_connection_after_last_session(
     assert!(matches!(
         effects4.as_slice(),
         [Effect::CloseQuicConnection {
-            error_code: ERR_H3_NO_ERROR,
-            reason: None,
+            error_code: ERR_H3_GREASE,
+            reason: Some(reason),
             timeout: None,
-        }]
+        }] if reason.is_empty()
     ));
 }
 
@@ -1141,7 +1150,7 @@ fn test_close_session_delegates(
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
 
-    let effects = fixture_server_connection.close_session(0, 100, 0, None, 2.0);
+    let effects = fixture_server_connection.close_session(0, 100, 0, None);
 
     assert!(!fixture_server_connection.sessions.contains_key(&0));
     assert!(!effects.is_empty());
@@ -1149,11 +1158,35 @@ fn test_close_session_delegates(
 
 #[rstest]
 fn test_close_session_not_found(mut fixture_server_connection: Connection) {
-    let effects = fixture_server_connection.close_session(999, 100, 0, None, 1.0);
+    let effects = fixture_server_connection.close_session(999, 100, 0, None);
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserCommand { .. }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
+    ));
+}
+
+#[rstest]
+#[case(1, ERR_H3_NO_ERROR)]
+#[case(2, ERR_H3_GREASE)]
+fn test_close_without_error_uses_selected_error_code(
+    #[case] random_value: u64,
+    #[case] expected_error_code: H3ErrorCode,
+) {
+    let mut connection = create_client_connection(random_value);
+
+    let effects = connection.close(None, ERR_H3_NO_ERROR, None);
+
+    assert!(matches!(
+        connection.error.as_deref(),
+        Some(ConnectionError {
+            h3_error_code: Some(error_code),
+            ..
+        }) if *error_code == expected_error_code
+    ));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CloseQuicConnection { error_code, .. }] if *error_code == expected_error_code
     ));
 }
 
@@ -1169,20 +1202,59 @@ fn test_connection_initialization(fixture_server_connection: Connection) {
 
 #[rstest]
 fn test_create_session_server_failure(mut fixture_server_connection: Connection) {
+    fixture_server_connection.state = ConnectionState::Connected;
+
     let effects =
-        fixture_server_connection.create_session(100, create_session_request(vec![], None), 1.0);
+        fixture_server_connection.create_session(100, create_session_request(vec![], None));
 
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
-            source: ErrorSource::Connection,
-            ..
-        }]
+            command_id: 100,
+            error: CommandError::Invalid,
+            reason,
+        }] if reason == "wt_connection validate invalid"
     ));
+}
 
-    if let [Effect::FailUserCommand { reason, .. }] = effects.as_slice() {
-        assert_eq!(reason, "wt_connection validate failed");
-    }
+#[rstest]
+fn test_create_session_server_wrong_state(mut fixture_server_connection: Connection) {
+    let effects =
+        fixture_server_connection.create_session(100, create_session_request(vec![], None));
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::FailUserCommand {
+            command_id: 100,
+            error: CommandError::Invalid,
+            reason,
+        }] if reason == "wt_connection validate failed"
+    ));
+}
+
+#[rstest]
+#[case(ConnectionState::Closed)]
+#[case(ConnectionState::Closing)]
+fn test_create_session_terminated(
+    mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+    #[case] state: ConnectionState,
+) {
+    fixture_server_connection.error = Some(fixture_connection_error);
+    fixture_server_connection.state = state;
+
+    let effects =
+        fixture_server_connection.create_session(100, create_session_request(vec![], None));
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::FailUserCommand {
+            command_id: 100,
+            error: CommandError::ConnectionTerminated { error: Some(error) },
+            reason,
+        }] if error.termination == ConnectionTermination::IdleTimeout
+            && reason == "wt_connection validate failed"
+    ));
 }
 
 #[rstest]
@@ -1209,10 +1281,7 @@ fn test_create_stream_not_found(mut fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -1343,15 +1412,21 @@ fn test_drain_session_not_found(mut fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
 #[rstest]
-fn test_drain_when_not_connected(mut fixture_server_connection: Connection) {
+#[case(ConnectionState::Closed)]
+#[case(ConnectionState::Closing)]
+fn test_drain_terminated(
+    mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+    #[case] state: ConnectionState,
+) {
+    fixture_server_connection.error = Some(fixture_connection_error);
+    fixture_server_connection.state = state;
+
     let effects = fixture_server_connection.drain(100, 1.0);
 
     assert!(!fixture_server_connection.local_goaway_sent);
@@ -1359,9 +1434,31 @@ fn test_drain_when_not_connected(mut fixture_server_connection: Connection) {
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 100,
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+            error: CommandError::ConnectionTerminated { error: Some(error) },
             reason,
-            source: ErrorSource::Connection,
+        }] if error.termination == ConnectionTermination::IdleTimeout
+            && reason == "wt_connection validate failed"
+    ));
+}
+
+#[rstest]
+#[case(ConnectionState::Connecting)]
+#[case(ConnectionState::Handshaking)]
+fn test_drain_when_not_connected(
+    mut fixture_server_connection: Connection,
+    #[case] state: ConnectionState,
+) {
+    fixture_server_connection.state = state;
+
+    let effects = fixture_server_connection.drain(100, 1.0);
+
+    assert!(!fixture_server_connection.local_goaway_sent);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::FailUserCommand {
+            command_id: 100,
+            error: CommandError::Invalid,
+            reason,
         }] if reason == "wt_connection validate failed"
     ));
 }
@@ -1400,7 +1497,13 @@ fn test_early_buffer_global_limit(mut fixture_server_connection: Connection) {
 }
 
 #[rstest]
-fn test_get_diagnostics(fixture_server_connection: Connection) {
+#[case(ConnectionState::Closing)]
+#[case(ConnectionState::Connected)]
+#[case(ConnectionState::Connecting)]
+#[case(ConnectionState::Handshaking)]
+fn test_get_diagnostics(mut fixture_server_connection: Connection, #[case] state: ConnectionState) {
+    fixture_server_connection.state = state;
+
     let effects = fixture_server_connection.get_diagnostics(100);
 
     assert!(matches!(
@@ -1412,13 +1515,57 @@ fn test_get_diagnostics(fixture_server_connection: Connection) {
             && diagnostics.peer_h3_datagram == 1
             && diagnostics.peer_max_datagram_frame_size_received
             && diagnostics.peer_wt_enabled == 0
+            && diagnostics.state == state
+    ));
+}
+
+#[rstest]
+fn test_get_diagnostics_reports_error(
+    mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+) {
+    fixture_server_connection.error = Some(fixture_connection_error);
+    fixture_server_connection.state = ConnectionState::Closing;
+
+    let effects = fixture_server_connection.get_diagnostics(100);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::CompleteUserCommand {
+            result: CommandResult::ConnectionDiagnostics(diagnostics),
+            ..
+        }] if diagnostics
+            .error
+            .as_ref()
+            .is_some_and(|error| error.termination == ConnectionTermination::IdleTimeout)
+    ));
+}
+
+#[rstest]
+fn test_get_diagnostics_wrong_state(
+    mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+) {
+    fixture_server_connection.error = Some(fixture_connection_error);
+    fixture_server_connection.state = ConnectionState::Closed;
+
+    let effects = fixture_server_connection.get_diagnostics(100);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::FailUserCommand {
+            command_id: 100,
+            error: CommandError::ConnectionTerminated { error: Some(error) },
+            reason,
+        }] if error.termination == ConnectionTermination::IdleTimeout
+            && reason == "wt_connection validate failed"
     ));
 }
 
 #[rstest]
 fn test_get_keying_material_delegates(mut fixture_client_connection: Connection) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
     let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"200"))];
     fixture_client_connection.receive_headers(0, response_headers, 2.0);
@@ -1437,10 +1584,7 @@ fn test_get_keying_material_not_found(fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -1469,12 +1613,7 @@ fn test_get_max_datagram_size_not_found(fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            command_id: 100,
-            error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -1496,6 +1635,30 @@ fn test_get_peer_certificates(
 }
 
 #[rstest]
+#[case(ConnectionState::Closed)]
+#[case(ConnectionState::Closing)]
+fn test_get_peer_certificates_terminated(
+    mut fixture_client_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+    #[case] state: ConnectionState,
+) {
+    fixture_client_connection.error = Some(fixture_connection_error);
+    fixture_client_connection.state = state;
+
+    let effects = fixture_client_connection.get_peer_certificates(100);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::FailUserCommand {
+            command_id: 100,
+            error: CommandError::ConnectionTerminated { error: Some(error) },
+            reason,
+        }] if error.termination == ConnectionTermination::IdleTimeout
+            && reason == "wt_connection validate failed"
+    ));
+}
+
+#[rstest]
 fn test_get_peer_certificates_wrong_state(fixture_client_connection: Connection) {
     let effects = fixture_client_connection.get_peer_certificates(100);
 
@@ -1503,10 +1666,51 @@ fn test_get_peer_certificates_wrong_state(fixture_client_connection: Connection)
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 100,
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+            error: CommandError::Invalid,
             reason,
-            source: ErrorSource::Connection,
         }] if reason == "wt_connection validate failed"
+    ));
+}
+
+#[rstest]
+#[case(ConnectionState::Connected)]
+#[case(ConnectionState::Connecting)]
+#[case(ConnectionState::Handshaking)]
+fn test_get_remote_address(
+    mut fixture_client_connection: Connection,
+    #[case] state: ConnectionState,
+) {
+    fixture_client_connection.state = state;
+
+    let effects = fixture_client_connection.get_remote_address(100);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::GetQuicRemoteAddress { command_id: 100 }]
+    ));
+}
+
+#[rstest]
+#[case(ConnectionState::Closed)]
+#[case(ConnectionState::Closing)]
+fn test_get_remote_address_terminated(
+    mut fixture_client_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+    #[case] state: ConnectionState,
+) {
+    fixture_client_connection.error = Some(fixture_connection_error);
+    fixture_client_connection.state = state;
+
+    let effects = fixture_client_connection.get_remote_address(100);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::FailUserCommand {
+            command_id: 100,
+            error: CommandError::ConnectionTerminated { error: Some(error) },
+            reason,
+        }] if error.termination == ConnectionTermination::IdleTimeout
+            && reason == "wt_connection validate failed"
     ));
 }
 
@@ -1535,10 +1739,7 @@ fn test_get_session_diagnostics_not_found(fixture_server_connection: Connection)
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -1569,44 +1770,64 @@ fn test_get_stream_diagnostics_not_found(fixture_server_connection: Connection) 
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
-            source: ErrorSource::Stream,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
 #[rstest]
 fn test_handle_closed_cleans_up(
     mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
     fixture_headers: Headers,
 ) {
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
 
-    let effects = fixture_server_connection.handle_closed(0, "reset".into(), 2.0);
+    let effects = fixture_server_connection.handle_closed(&fixture_connection_error, 2.0);
 
     assert_eq!(fixture_server_connection.state, ConnectionState::Closed);
     assert!(fixture_server_connection.sessions.is_empty());
     assert!(matches!(
-        effects.last(),
-        Some(Effect::EmitConnectionEvent {
-            event: ConnectionEvent::Closed { .. },
-            ..
-        })
+        effects.as_slice(),
+        [
+            Effect::ResetH3RequestStream {
+                error_code: ERR_H3_REQUEST_CANCELLED,
+                stream_id: 0,
+            },
+            Effect::StopH3RequestStream {
+                error_code: ERR_H3_REQUEST_CANCELLED,
+                stream_id: 0,
+            },
+            Effect::EmitSessionEvent {
+                event: SessionEvent::Closed {
+                    connection_error: Some(_),
+                    error_code: None,
+                    reason: None,
+                    ..
+                },
+                session_id: 0,
+            },
+            Effect::EmitConnectionEvent {
+                event: ConnectionEvent::Closed {
+                    termination: ConnectionTermination::IdleTimeout,
+                    ..
+                },
+                ..
+            }
+        ]
     ));
 }
 
 #[rstest]
 fn test_handle_closed_discards_pending_headers(
     mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
     fixture_headers: Headers,
 ) {
     fixture_server_connection.state = ConnectionState::Connecting;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
 
-    let effects = fixture_server_connection.handle_closed(0, "reset".into(), 2.0);
+    let effects = fixture_server_connection.handle_closed(&fixture_connection_error, 2.0);
 
     assert!(fixture_server_connection.pending_headers.is_empty());
     assert!(matches!(
@@ -1619,39 +1840,58 @@ fn test_handle_closed_discards_pending_headers(
 }
 
 #[rstest]
-fn test_handle_closed_fails_create_session_commands(mut fixture_client_connection: Connection) {
+#[case::h3_error(Some(ERR_H3_MESSAGE_ERROR), "wt_connection abort")]
+#[case::no_error(Some(ERR_H3_NO_ERROR), "wt_connection close")]
+#[case::quic_error(None, "wt_connection abort")]
+fn test_handle_closed_fails_create_session_commands(
+    mut fixture_client_connection: Connection,
+    #[case] h3_error_code: Option<H3ErrorCode>,
+    #[case] expected_reason: &str,
+) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
+    let error = Arc::new(ConnectionError {
+        h3_error_code,
+        quic_error_code: None,
+        reason: None,
+        termination: ConnectionTermination::PeerClose,
+    });
 
-    let effects = fixture_client_connection.handle_closed(0, "reset".into(), 2.0);
+    let effects = fixture_client_connection.handle_closed(&error, 2.0);
 
     assert!(fixture_client_connection.session_requests.is_empty());
     assert!(matches!(
         effects.last(),
         Some(Effect::FailUserCommand {
             command_id: 100,
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            ..
-        })
+            error: CommandError::ConnectionTerminated { error: Some(_) },
+            reason,
+        }) if reason == expected_reason
     ));
 }
 
 #[rstest]
-fn test_handle_closed_idempotent(mut fixture_server_connection: Connection) {
+fn test_handle_closed_idempotent(
+    mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+) {
     fixture_server_connection.state = ConnectionState::Closed;
 
-    let effects = fixture_server_connection.handle_closed(0, "".into(), 1.0);
+    let effects = fixture_server_connection.handle_closed(&fixture_connection_error, 1.0);
 
     assert!(effects.is_empty());
 }
 
 #[rstest]
-fn test_handle_closed_rejects_early_events(mut fixture_server_connection: Connection) {
+fn test_handle_closed_rejects_early_events(
+    mut fixture_server_connection: Connection,
+    fixture_connection_error: Arc<ConnectionError>,
+) {
     fixture_server_connection.receive_datagram(4, Bytes::from_static(b"early"), 0.5, 0.5);
     fixture_server_connection.receive_stream(4, 12, 0.5);
     fixture_server_connection.receive_stream(8, 10, 0.5);
 
-    let effects = fixture_server_connection.handle_closed(0, "reset".into(), 1.0);
+    let effects = fixture_server_connection.handle_closed(&fixture_connection_error, 1.0);
 
     assert_eq!(fixture_server_connection.early_event_count, 0);
     assert!(fixture_server_connection.early_event_buffer.is_empty());
@@ -1679,27 +1919,36 @@ fn test_handle_closed_rejects_early_events(mut fixture_server_connection: Connec
 }
 
 #[rstest]
-fn test_handle_closed_when_closing_preserves_reason(mut fixture_server_connection: Connection) {
-    fixture_server_connection.state = ConnectionState::Closing;
-    fixture_server_connection.close_code = Some(999);
-    fixture_server_connection.close_reason = Some("app close".into());
-    fixture_server_connection.closed_at = Some(1.0);
+fn test_handle_closed_when_closing_records_termination(mut fixture_server_connection: Connection) {
+    fixture_server_connection.close(None, 999, Some("app close".into()));
+    let error = Arc::new(ConnectionError {
+        h3_error_code: Some(0),
+        quic_error_code: None,
+        reason: Some("closed by peer".into()),
+        termination: ConnectionTermination::PeerClose,
+    });
 
-    let effects = fixture_server_connection.handle_closed(0, "network error".into(), 2.0);
+    let effects = fixture_server_connection.handle_closed(&error, 2.0);
 
     assert_eq!(fixture_server_connection.state, ConnectionState::Closed);
-    assert_eq!(fixture_server_connection.close_code, Some(999));
-    assert_eq!(
-        fixture_server_connection.close_reason,
-        Some("app close".into())
-    );
-    assert_eq!(fixture_server_connection.closed_at, Some(1.0));
+    assert!(matches!(
+        fixture_server_connection.error.as_deref(),
+        Some(ConnectionError {
+            termination: ConnectionTermination::PeerClose,
+            ..
+        })
+    ));
     assert!(matches!(
         effects.last(),
         Some(Effect::EmitConnectionEvent {
-            event: ConnectionEvent::Closed { error_code: 0, .. },
+            event: ConnectionEvent::Closed {
+                h3_error_code: Some(0),
+                quic_error_code: None,
+                reason: Some(reason),
+                termination: ConnectionTermination::PeerClose,
+            },
             ..
-        })
+        }) if reason == "closed by peer"
     ));
 }
 
@@ -1755,17 +2004,20 @@ fn test_handle_established_client_requirements_not_met_closes(
     let effects = fixture_client_connection.handle_established(false, 1.0);
 
     assert_eq!(fixture_client_connection.state, ConnectionState::Closing);
-    assert_eq!(
-        fixture_client_connection.close_code,
-        Some(ERR_WT_REQUIREMENTS_NOT_MET)
-    );
+    assert!(matches!(
+        fixture_client_connection.error.as_deref(),
+        Some(ConnectionError {
+            h3_error_code: Some(ERR_WT_REQUIREMENTS_NOT_MET),
+            ..
+        })
+    ));
     assert!(matches!(
         effects.as_slice(),
         [Effect::CloseQuicConnection {
             error_code: ERR_WT_REQUIREMENTS_NOT_MET,
             reason: Some(reason),
             timeout: None,
-        }] if reason == "wt_connection validate failed"
+        }] if reason == "wt_connection validate invalid"
     ));
 }
 
@@ -1798,10 +2050,10 @@ fn test_handle_request_stream_blocked_after_goaway_fails(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.peer_goaway_received = true;
 
-    let effects = fixture_client_connection.handle_request_stream_blocked(100, 1.0);
+    let effects = fixture_client_connection.handle_request_stream_blocked(100);
 
     assert!(
         fixture_client_connection
@@ -1818,12 +2070,11 @@ fn test_handle_request_stream_blocked_after_goaway_fails(
         [
             Effect::FailUserCommand {
                 command_id: 100,
-                error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                error: CommandError::ConnectionTerminated { error: None },
                 reason,
-                source: ErrorSource::Connection,
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -1849,7 +2100,7 @@ fn test_handle_request_stream_closed(
             Effect::CloseH3RequestStream { stream_id: 0 },
             Effect::EmitSessionEvent {
                 event: SessionEvent::Closed {
-                    error_code: Some(ERR_APP_NO_ERROR),
+                    error_code: Some(0),
                     ..
                 },
                 session_id: 0,
@@ -1957,7 +2208,7 @@ fn test_handle_request_stream_closed_removes_session_streams(
     fixture_server_connection.receive_headers(8, fixture_headers, 2.5);
     fixture_server_connection.accept_session(8, 101, vec![], None, 3.0);
     fixture_server_connection.receive_stream(8, 12, 3.5);
-    fixture_server_connection.close_session(0, 102, 0, None, 4.0);
+    fixture_server_connection.close_session(0, 102, 0, None);
 
     fixture_server_connection.handle_request_stream_closed(0, None, 4.5);
 
@@ -1990,7 +2241,6 @@ fn test_handle_request_stream_created(
     fixture_client_connection.create_session(
         100,
         create_session_request(headers, wt_available_protocols.clone()),
-        1.0,
     );
 
     let effects = fixture_client_connection.handle_request_stream_created(0, 100);
@@ -2043,7 +2293,7 @@ fn test_handle_request_stream_created_replenishes_data_credit(
     fixture_client_connection.state = ConnectionState::Connected;
     fixture_client_connection.initial_max_data = 0;
     fixture_client_connection.peer_initial_max_data = 100;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
 
     let effects = fixture_client_connection.handle_request_stream_created(0, 100);
 
@@ -2071,10 +2321,10 @@ fn test_handle_request_stream_created_replenishes_data_credit(
 #[rstest]
 fn test_handle_request_stream_rejected_aborts_session(mut fixture_client_connection: Connection) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
     fixture_client_connection.handle_request_stream_created(0, 100);
 
-    let effects = fixture_client_connection.handle_request_stream_rejected(0, 2.0);
+    let effects = fixture_client_connection.handle_request_stream_rejected(0);
 
     assert!(!fixture_client_connection.sessions.contains_key(&0));
     assert!(matches!(
@@ -2096,7 +2346,7 @@ fn test_handle_request_stream_rejected_aborts_session(mut fixture_client_connect
                 session_id: 0,
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -2106,7 +2356,7 @@ fn test_handle_request_stream_rejected_aborts_session(mut fixture_client_connect
 
 #[rstest]
 fn test_handle_request_stream_rejected_not_found(mut fixture_client_connection: Connection) {
-    let effects = fixture_client_connection.handle_request_stream_rejected(0, 1.0);
+    let effects = fixture_client_connection.handle_request_stream_rejected(0);
 
     assert!(effects.is_empty());
 }
@@ -2127,7 +2377,7 @@ fn test_handle_session_closed_limit_reached(mut fixture_server_connection: Conne
 fn test_handle_session_terminated_not_found(mut fixture_client_connection: Connection) {
     fixture_client_connection.state = ConnectionState::Connected;
 
-    let effects = fixture_client_connection.handle_session_terminated(0, 1.0);
+    let effects = fixture_client_connection.handle_session_terminated(0);
 
     assert_eq!(fixture_client_connection.state, ConnectionState::Connected);
     assert!(effects.is_empty());
@@ -2139,11 +2389,7 @@ fn test_handle_stream_blocked_session_not_found(mut fixture_server_connection: C
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            command_id: 200,
-            error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 200 }]
     ));
 }
 
@@ -2162,11 +2408,7 @@ fn test_handle_stream_created_not_found(mut fixture_server_connection: Connectio
                 error_code: ERR_WT_SESSION_GONE,
                 stream_id: 1,
             },
-            Effect::FailUserCommand {
-                command_id: 100,
-                source: ErrorSource::Session,
-                ..
-            }
+            Effect::ReturnUserCommand { command_id: 100 }
         ]
     ));
 }
@@ -2178,7 +2420,7 @@ fn test_handle_stream_created_on_closed_session_not_mapped(
 ) {
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
-    fixture_server_connection.reject_session(0, 100, vec![], 403, 1.5);
+    fixture_server_connection.reject_session(0, 100, vec![], 403);
 
     let effects = fixture_server_connection.handle_stream_created(0, 3, 101, true, 2.0);
 
@@ -2190,11 +2432,30 @@ fn test_handle_stream_created_on_closed_session_not_mapped(
                 error_code: ERR_WT_SESSION_GONE,
                 stream_id: 3,
             },
-            Effect::FailUserCommand {
-                command_id: 101,
-                ..
-            }
+            Effect::ReturnUserCommand { command_id: 101 }
         ]
+    ));
+}
+
+#[rstest]
+fn test_handle_stream_created_on_closing_session_not_mapped(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+) {
+    fixture_server_connection.state = ConnectionState::Connected;
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+    fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
+    fixture_server_connection.receive_stop_sending(0, ERR_WT_SESSION_GONE, 2.0);
+
+    let effects = fixture_server_connection.handle_stream_created(0, 3, 101, true, 2.5);
+
+    assert!(!fixture_server_connection.has_stream(3));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ResetQuicStream {
+            error_code: ERR_WT_SESSION_GONE,
+            stream_id: 3,
+        }]
     ));
 }
 
@@ -2217,8 +2478,33 @@ fn test_handle_stream_created_updates_map(
         effects.as_slice(),
         [
             Effect::EmitStreamEvent { .. },
-            Effect::CompleteUserCommand { .. }
+            Effect::CompleteUserCommand { .. },
+            Effect::ReceiveQuicResetStream { stream_id: 1 }
         ]
+    ));
+}
+
+#[rstest]
+fn test_handle_stream_data_acknowledged_keeps_open_stream(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+) {
+    fixture_server_connection.state = ConnectionState::Connected;
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+    fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
+    fixture_server_connection.handle_stream_created(0, 1, 101, false, 2.0);
+    fixture_server_connection.write_stream(1, 102, Bytes::new(), true);
+    fixture_server_connection.handle_stream_data_sent(1);
+
+    let effects = fixture_server_connection.handle_stream_data_acknowledged(1);
+
+    assert!(fixture_server_connection.has_stream(1));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::EmitStreamEvent {
+            event: StreamEvent::AllDataCommitted,
+            stream_id: 1,
+        }]
     ));
 }
 
@@ -2252,11 +2538,64 @@ fn test_handle_stream_data_acknowledged_removes_closed_stream(
                 stream_id: 3,
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 3,
             }
         ]
     ));
+}
+
+#[rstest]
+fn test_handle_stream_data_blocked_delegates(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+) {
+    fixture_server_connection.peer_initial_max_data = 4;
+    fixture_server_connection.state = ConnectionState::Connected;
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+    fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
+    fixture_server_connection.receive_stream(0, 4, 2.0);
+    fixture_server_connection.receive_stream(0, 8, 2.0);
+    fixture_server_connection.write_stream(4, 101, Bytes::from_static(b"data"), false);
+    fixture_server_connection.write_stream(8, 102, Bytes::from_static(b"data"), false);
+
+    let effects = fixture_server_connection.handle_stream_data_blocked(4, 3);
+
+    assert!(fixture_server_connection.has_stream(4));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SendQuicStreamData {
+            command_id: Some(102),
+            data,
+            end_stream: false,
+            stream_id: 8,
+        }] if data.as_ref() == b"dat"
+    ));
+}
+
+#[rstest]
+fn test_handle_stream_data_blocked_not_found(mut fixture_server_connection: Connection) {
+    let effects = fixture_server_connection.handle_stream_data_blocked(4, 4);
+
+    assert!(effects.is_empty());
+}
+
+#[rstest]
+fn test_handle_stream_data_blocked_removes_stale_stream(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+) {
+    fixture_server_connection.state = ConnectionState::Connected;
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+    fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
+    fixture_server_connection.receive_stream(0, 4, 2.0);
+    fixture_server_connection.close_session(0, 101, 0, None);
+    assert!(fixture_server_connection.has_stream(4));
+
+    let effects = fixture_server_connection.handle_stream_data_blocked(4, 4);
+
+    assert!(effects.is_empty());
+    assert!(!fixture_server_connection.has_stream(4));
 }
 
 #[rstest]
@@ -2298,10 +2637,61 @@ fn test_handle_stream_data_sent_removes_stale_stream(
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
     fixture_server_connection.receive_stream(0, 4, 2.0);
-    fixture_server_connection.close_session(0, 101, 0, None, 2.5);
+    fixture_server_connection.close_session(0, 101, 0, None);
     assert!(fixture_server_connection.has_stream(4));
 
     let effects = fixture_server_connection.handle_stream_data_sent(4);
+
+    assert!(effects.is_empty());
+    assert!(!fixture_server_connection.has_stream(4));
+}
+
+#[rstest]
+fn test_handle_stream_data_unblocked_delegates(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+) {
+    fixture_server_connection.state = ConnectionState::Connected;
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+    fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
+    fixture_server_connection.receive_stream(0, 4, 2.0);
+    fixture_server_connection.write_stream(4, 101, Bytes::from_static(b"data"), false);
+    fixture_server_connection.handle_stream_data_blocked(4, 4);
+
+    let effects = fixture_server_connection.handle_stream_data_unblocked(4);
+
+    assert!(fixture_server_connection.has_stream(4));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SendQuicStreamData {
+            command_id: Some(101),
+            data,
+            end_stream: false,
+            stream_id: 4,
+        }] if data.as_ref() == b"data"
+    ));
+}
+
+#[rstest]
+fn test_handle_stream_data_unblocked_not_found(mut fixture_server_connection: Connection) {
+    let effects = fixture_server_connection.handle_stream_data_unblocked(4);
+
+    assert!(effects.is_empty());
+}
+
+#[rstest]
+fn test_handle_stream_data_unblocked_removes_stale_stream(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+) {
+    fixture_server_connection.state = ConnectionState::Connected;
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+    fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
+    fixture_server_connection.receive_stream(0, 4, 2.0);
+    fixture_server_connection.close_session(0, 101, 0, None);
+    assert!(fixture_server_connection.has_stream(4));
+
+    let effects = fixture_server_connection.handle_stream_data_unblocked(4);
 
     assert!(effects.is_empty());
     assert!(!fixture_server_connection.has_stream(4));
@@ -2486,11 +2876,7 @@ fn test_read_datagram_not_found(mut fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            command_id: 100,
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -2518,11 +2904,7 @@ fn test_read_stream_not_found(mut fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
-            source: ErrorSource::Stream,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -2536,7 +2918,7 @@ fn test_read_stream_removes_closed_stream(
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
     fixture_server_connection.receive_stream(0, 4, 2.0);
     fixture_server_connection.reset_stream(4, 101, 0);
-    fixture_server_connection.receive_stream_data(4, Bytes::new(), true, 2.5);
+    fixture_server_connection.receive_stream_data(4, Bytes::new(), true);
 
     let effects = fixture_server_connection.read_stream(4, 102, 1024);
 
@@ -2549,7 +2931,7 @@ fn test_read_stream_removes_closed_stream(
                 result: CommandResult::StreamData(data),
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 4,
             }
         ] if data.is_empty()
@@ -2564,14 +2946,14 @@ fn test_receive_capsule_delegates(
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
 
-    let effects = fixture_server_connection.receive_capsule(0, H3Capsule::DrainSession, 2.0);
+    let effects = fixture_server_connection.receive_capsule(0, H3Capsule::DrainSession);
 
     assert!(effects.is_empty());
 }
 
 #[rstest]
 fn test_receive_capsule_not_found(mut fixture_server_connection: Connection) {
-    let effects = fixture_server_connection.receive_capsule(999, H3Capsule::DrainSession, 1.0);
+    let effects = fixture_server_connection.receive_capsule(999, H3Capsule::DrainSession);
 
     assert!(effects.is_empty());
 }
@@ -2626,7 +3008,7 @@ fn test_receive_datagram_on_gone_session_dropped(
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
-    fixture_server_connection.close_session(0, 101, 0, None, 2.0);
+    fixture_server_connection.close_session(0, 101, 0, None);
     fixture_server_connection.handle_request_stream_closed(0, None, 2.5);
 
     let effects =
@@ -2643,7 +3025,7 @@ fn test_receive_datagram_on_rejected_session_dropped(
 ) {
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
-    fixture_server_connection.reject_session(0, 100, vec![], 403, 1.5);
+    fixture_server_connection.reject_session(0, 100, vec![], 403);
 
     let effects =
         fixture_server_connection.receive_datagram(0, Bytes::from_static(b"late"), 2.0, 2.0);
@@ -2688,7 +3070,7 @@ fn test_receive_goaway_drains_sessions(
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
 
-    let effects = fixture_server_connection.receive_goaway(1.0);
+    let effects = fixture_server_connection.receive_goaway();
 
     assert!(fixture_server_connection.peer_goaway_received);
     assert!(matches!(
@@ -2705,10 +3087,10 @@ fn test_receive_goaway_fails_blocked_create_session_commands(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
-    fixture_client_connection.handle_request_stream_blocked(100, 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
+    fixture_client_connection.handle_request_stream_blocked(100);
 
-    let effects = fixture_client_connection.receive_goaway(1.0);
+    let effects = fixture_client_connection.receive_goaway();
 
     assert!(fixture_client_connection.peer_goaway_received);
     assert!(
@@ -2721,16 +3103,56 @@ fn test_receive_goaway_fails_blocked_create_session_commands(
         [
             Effect::FailUserCommand {
                 command_id: 100,
-                error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                error: CommandError::ConnectionTerminated { error: None },
                 reason,
-                ..
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
-        ] if reason == "wt_connection validate failed"
+        ] if reason == "wt_connection drain"
+    ));
+}
+
+#[rstest]
+fn test_receive_max_streams_releases_blocked_commands_in_command_order(
+    mut fixture_client_connection: Connection,
+) {
+    fixture_client_connection.state = ConnectionState::Connected;
+    fixture_client_connection.peer_initial_max_streams_bidi = 10;
+    for (command_id, stream_id) in [(100, 0), (101, 4)] {
+        fixture_client_connection.create_session(command_id, create_session_request(vec![], None));
+        fixture_client_connection.handle_request_stream_created(stream_id, command_id);
+    }
+    fixture_client_connection.create_stream(4, 102, false);
+    fixture_client_connection.handle_stream_blocked(4, 102, false);
+    fixture_client_connection.create_session(103, create_session_request(vec![], None));
+    fixture_client_connection.handle_request_stream_blocked(103);
+    fixture_client_connection.create_stream(0, 104, false);
+    fixture_client_connection.handle_stream_blocked(0, 104, false);
+
+    let effects = fixture_client_connection.receive_max_streams(false);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::EmitConnectionEvent {
+                connection_handle: 42,
+                event: ConnectionEvent::MaxStreamsBidiUpdated,
+            },
+            Effect::CreateH3WebTransportStream {
+                command_id: 102,
+                is_unidirectional: false,
+                session_id: 4,
+            },
+            Effect::CreateH3RequestStream { command_id: 103 },
+            Effect::CreateH3WebTransportStream {
+                command_id: 104,
+                is_unidirectional: false,
+                session_id: 0,
+            }
+        ]
     ));
 }
 
@@ -2739,8 +3161,8 @@ fn test_receive_max_streams_releases_blocked_create_session_commands(
     mut fixture_client_connection: Connection,
 ) {
     fixture_client_connection.state = ConnectionState::Connected;
-    fixture_client_connection.create_session(100, create_session_request(vec![], None), 1.0);
-    let blocked_effects = fixture_client_connection.handle_request_stream_blocked(100, 1.0);
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
+    let blocked_effects = fixture_client_connection.handle_request_stream_blocked(100);
 
     let effects = fixture_client_connection.receive_max_streams(false);
 
@@ -2865,6 +3287,38 @@ fn test_receive_reset_stream_not_found(mut fixture_server_connection: Connection
 }
 
 #[rstest]
+fn test_receive_reset_stream_rejects_pending_headers(
+    mut fixture_server_connection: Connection,
+    fixture_headers: Headers,
+) {
+    fixture_server_connection.state = ConnectionState::Connecting;
+    fixture_server_connection.receive_stream(0, 4, 0.5);
+    fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
+
+    let effects = fixture_server_connection.receive_reset_stream(0, ERR_H3_REQUEST_CANCELLED, 2.0);
+
+    assert!(fixture_server_connection.pending_headers.is_empty());
+    assert_eq!(fixture_server_connection.early_event_count, 0);
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::ResetH3RequestStream {
+                error_code: ERR_H3_REQUEST_REJECTED,
+                stream_id: 0,
+            },
+            Effect::ResetQuicStream {
+                error_code: ERR_WT_BUFFERED_STREAM_REJECTED,
+                stream_id: 4,
+            },
+            Effect::StopQuicStream {
+                error_code: ERR_WT_BUFFERED_STREAM_REJECTED,
+                stream_id: 4,
+            }
+        ]
+    ));
+}
+
+#[rstest]
 fn test_receive_reset_stream_removes_closed_stream(
     mut fixture_server_connection: Connection,
     fixture_headers: Headers,
@@ -2885,8 +3339,36 @@ fn test_receive_reset_stream_removes_closed_stream(
                 stream_id: 2,
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 2,
+            }
+        ]
+    ));
+}
+
+#[rstest]
+fn test_receive_reset_stream_session_gone_closes_client_connection(
+    mut fixture_client_connection: Connection,
+) {
+    let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"200"))];
+    fixture_client_connection.state = ConnectionState::Connected;
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
+    fixture_client_connection.handle_request_stream_created(0, 100);
+    fixture_client_connection.receive_headers(0, response_headers, 1.0);
+    fixture_client_connection.handle_stream_created(0, 4, 101, false, 2.0);
+
+    let effects = fixture_client_connection.receive_reset_stream(4, ERR_WT_SESSION_GONE, 3.0);
+
+    assert!(fixture_client_connection.sessions.contains_key(&0));
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            ..,
+            Effect::CloseH3RequestStream { stream_id: 0 },
+            Effect::CloseQuicConnection {
+                error_code: ERR_H3_GREASE,
+                timeout: Some(_),
+                ..
             }
         ]
     ));
@@ -3091,8 +3573,36 @@ fn test_receive_stop_sending_removes_closed_stream(
             },
             Effect::ResetQuicStream { stream_id: 3, .. },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 3,
+            }
+        ]
+    ));
+}
+
+#[rstest]
+fn test_receive_stop_sending_session_gone_closes_client_connection(
+    mut fixture_client_connection: Connection,
+) {
+    let response_headers = vec![(Bytes::from_static(b":status"), Bytes::from_static(b"200"))];
+    fixture_client_connection.state = ConnectionState::Connected;
+    fixture_client_connection.create_session(100, create_session_request(vec![], None));
+    fixture_client_connection.handle_request_stream_created(0, 100);
+    fixture_client_connection.receive_headers(0, response_headers, 1.0);
+    fixture_client_connection.handle_stream_created(0, 4, 101, false, 2.0);
+
+    let effects = fixture_client_connection.receive_stop_sending(4, ERR_WT_SESSION_GONE, 3.0);
+
+    assert!(fixture_client_connection.sessions.contains_key(&0));
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            ..,
+            Effect::CloseH3RequestStream { stream_id: 0 },
+            Effect::CloseQuicConnection {
+                error_code: ERR_H3_GREASE,
+                timeout: Some(_),
+                ..
             }
         ]
     ));
@@ -3151,22 +3661,25 @@ fn test_receive_stream_data_delegates(
     fixture_server_connection.read_stream(4, 101, 1024);
 
     let effects =
-        fixture_server_connection.receive_stream_data(4, Bytes::from_static(b"data"), false, 3.0);
+        fixture_server_connection.receive_stream_data(4, Bytes::from_static(b"data"), false);
 
     assert!(fixture_server_connection.has_stream(4));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserCommand {
-            command_id: 101,
-            result: CommandResult::StreamData(data),
-        }] if data.as_ref() == b"data"
+        [
+            Effect::CompleteUserCommand {
+                command_id: 101,
+                result: CommandResult::StreamData(data),
+            },
+            Effect::ReceiveQuicResetStream { stream_id: 4 }
+        ] if data.as_ref() == b"data"
     ));
 }
 
 #[rstest]
 fn test_receive_stream_data_not_found(mut fixture_server_connection: Connection) {
     let effects =
-        fixture_server_connection.receive_stream_data(4, Bytes::from_static(b"data"), false, 1.0);
+        fixture_server_connection.receive_stream_data(4, Bytes::from_static(b"data"), false);
 
     assert!(effects.is_empty());
     assert_eq!(fixture_server_connection.early_event_count, 0);
@@ -3184,7 +3697,7 @@ fn test_receive_stream_data_removes_closed_stream(
     fixture_server_connection.reset_stream(4, 101, 0);
     fixture_server_connection.read_stream(4, 102, 1024);
 
-    let effects = fixture_server_connection.receive_stream_data(4, Bytes::new(), true, 3.0);
+    let effects = fixture_server_connection.receive_stream_data(4, Bytes::new(), true);
 
     assert!(!fixture_server_connection.has_stream(4));
     assert!(matches!(
@@ -3195,7 +3708,7 @@ fn test_receive_stream_data_removes_closed_stream(
                 result: CommandResult::StreamData(data),
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 4,
             }
         ] if data.is_empty()
@@ -3289,7 +3802,7 @@ fn test_receive_stream_on_gone_session_rejected(
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
-    fixture_server_connection.close_session(0, 101, 0, None, 2.0);
+    fixture_server_connection.close_session(0, 101, 0, None);
     fixture_server_connection.handle_request_stream_closed(0, None, 2.5);
 
     let effects = fixture_server_connection.receive_stream(0, 4, 3.0);
@@ -3318,7 +3831,7 @@ fn test_receive_stream_on_rejected_session_rejected(
 ) {
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
-    fixture_server_connection.reject_session(0, 100, vec![], 403, 1.5);
+    fixture_server_connection.reject_session(0, 100, vec![], 403);
 
     let effects = fixture_server_connection.receive_stream(0, 4, 2.0);
 
@@ -3340,23 +3853,6 @@ fn test_receive_stream_on_rejected_session_rejected(
 }
 
 #[rstest]
-fn test_reject_session_client_failure(mut fixture_client_connection: Connection) {
-    let effects = fixture_client_connection.reject_session(0, 100, vec![], 403, 1.0);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::FailUserCommand {
-            source: ErrorSource::Session,
-            ..
-        }]
-    ));
-
-    if let [Effect::FailUserCommand { reason, .. }] = effects.as_slice() {
-        assert_eq!(reason, "wt_session resolve failed");
-    }
-}
-
-#[rstest]
 fn test_reject_session_delegates(
     mut fixture_server_connection: Connection,
     fixture_headers: Headers,
@@ -3364,10 +3860,20 @@ fn test_reject_session_delegates(
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
 
-    let effects = fixture_server_connection.reject_session(0, 100, vec![], 403, 2.0);
+    let effects = fixture_server_connection.reject_session(0, 100, vec![], 403);
 
     assert!(!fixture_server_connection.sessions.contains_key(&0));
-    assert!(!effects.is_empty());
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::SendH3Headers { .. },
+            Effect::StopH3RequestStream {
+                error_code: ERR_H3_GREASE,
+                stream_id: 0,
+            },
+            ..
+        ]
+    ));
 }
 
 #[rstest]
@@ -3377,33 +3883,29 @@ fn test_reject_session_field_section_exceeding_peer_limit_failure(
 ) {
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.peer_max_field_section_size =
-        Some(utils::field_size(b":status", b"403"));
+        Some(utilities::field_size(b":status", b"403"));
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
     let headers = vec![(Bytes::from_static(b"server"), Bytes::from_static(b"test"))];
 
-    let effects = fixture_server_connection.reject_session(0, 100, headers, 403, 2.0);
+    let effects = fixture_server_connection.reject_session(0, 100, headers, 403);
 
     assert!(matches!(
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 100,
-            error_code: None,
+            error: CommandError::Invalid,
             reason,
-            source: ErrorSource::Session,
-        }] if reason == "h3_field_section validate exceeded"
+        }] if reason == "h3_headers validate exceeded"
     ));
 }
 
 #[rstest]
 fn test_reject_session_not_found(mut fixture_server_connection: Connection) {
-    let effects = fixture_server_connection.reject_session(999, 100, vec![], 403, 1.0);
+    let effects = fixture_server_connection.reject_session(999, 100, vec![], 403);
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -3438,10 +3940,7 @@ fn test_reset_stream_not_found(mut fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserCommand {
-            command_id: 100,
-            result: CommandResult::None,
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -3467,7 +3966,7 @@ fn test_reset_stream_removes_closed_stream(
                 ..
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 3,
             }
         ]
@@ -3502,10 +4001,7 @@ fn test_send_datagram_not_found(fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            source: ErrorSource::Session,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -3745,7 +4241,7 @@ fn test_server_receive_headers_max_sessions_excludes_terminated_session(
     fixture_server_connection.max_sessions = 1;
     fixture_server_connection.receive_headers(0, fixture_headers.clone(), 1.0);
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
-    fixture_server_connection.close_session(0, 101, 0, None, 2.0);
+    fixture_server_connection.close_session(0, 101, 0, None);
 
     let effects = fixture_server_connection.receive_headers(4, fixture_headers, 2.5);
 
@@ -3776,10 +4272,10 @@ fn test_server_receive_headers_max_sessions_prunes_lowest_terminated_session(
     fixture_server_connection.max_sessions = 2;
     fixture_server_connection.receive_headers(0, fixture_headers.clone(), 1.0);
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
-    fixture_server_connection.close_session(0, 101, 0, None, 2.0);
+    fixture_server_connection.close_session(0, 101, 0, None);
     fixture_server_connection.receive_headers(4, fixture_headers.clone(), 2.5);
     fixture_server_connection.accept_session(4, 102, vec![], None, 3.0);
-    fixture_server_connection.close_session(4, 103, 0, None, 3.5);
+    fixture_server_connection.close_session(4, 103, 0, None);
 
     let effects = fixture_server_connection.receive_headers(8, fixture_headers, 4.0);
 
@@ -3953,7 +4449,7 @@ fn test_server_receive_headers_rejects_insufficient_peer_field_section_limit(
 ) {
     fixture_server_connection.state = ConnectionState::Connected;
     fixture_server_connection.peer_max_field_section_size =
-        Some(utils::field_size(b":status", b"200") - 1);
+        Some(utilities::field_size(b":status", b"200") - 1);
     fixture_server_connection.receive_stream(0, 4, 0.5);
 
     let effects = fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
@@ -4002,7 +4498,10 @@ fn test_server_receive_headers_rejects_max_sessions(
         effects.as_slice(),
         [
             Effect::SendH3Headers { .. },
-            Effect::StopH3RequestStream { .. },
+            Effect::StopH3RequestStream {
+                error_code: ERR_H3_GREASE,
+                stream_id: 4,
+            },
             Effect::ResetQuicStream {
                 error_code: ERR_WT_BUFFERED_STREAM_REJECTED,
                 stream_id: 8,
@@ -4089,7 +4588,7 @@ fn test_server_receive_headers_rejects_non_https_scheme_before_session_limit(
                 stream_id: 4,
             },
             Effect::StopH3RequestStream {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 stream_id: 4,
             },
             Effect::ResetQuicStream {
@@ -4160,7 +4659,7 @@ fn test_server_receive_headers_rejects_unsupported_request(
                 stream_id: 0,
             },
             Effect::StopH3RequestStream {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 stream_id: 0,
             },
             Effect::ResetQuicStream {
@@ -4315,10 +4814,7 @@ fn test_stop_stream_not_found(mut fixture_server_connection: Connection) {
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserCommand {
-            command_id: 100,
-            result: CommandResult::None,
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -4344,7 +4840,7 @@ fn test_stop_stream_removes_closed_stream(
                 ..
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 2,
             }
         ]
@@ -4369,6 +4865,7 @@ fn test_write_stream_delegates(
     assert!(matches!(
         effects.as_slice(),
         [Effect::SendQuicStreamData {
+            command_id: Some(102),
             data,
             end_stream: false,
             stream_id: 1,
@@ -4377,29 +4874,12 @@ fn test_write_stream_delegates(
 }
 
 #[rstest]
-fn test_write_stream_end_stream_not_found(mut fixture_server_connection: Connection) {
+fn test_write_stream_not_found(mut fixture_server_connection: Connection) {
     let effects = fixture_server_connection.write_stream(4, 100, Bytes::new(), true);
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::CompleteUserCommand {
-            command_id: 100,
-            result: CommandResult::None,
-        }]
-    ));
-}
-
-#[rstest]
-fn test_write_stream_not_found(mut fixture_server_connection: Connection) {
-    let effects = fixture_server_connection.write_stream(4, 100, Bytes::new(), false);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::FailUserCommand {
-            error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
-            source: ErrorSource::Stream,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -4412,7 +4892,7 @@ fn test_write_stream_removes_stale_stream(
     fixture_server_connection.receive_headers(0, fixture_headers, 1.0);
     fixture_server_connection.accept_session(0, 100, vec![], None, 1.5);
     fixture_server_connection.receive_stream(0, 4, 2.0);
-    fixture_server_connection.close_session(0, 101, 0, None, 2.5);
+    fixture_server_connection.close_session(0, 101, 0, None);
     assert!(fixture_server_connection.has_stream(4));
 
     let effects =
@@ -4421,11 +4901,6 @@ fn test_write_stream_removes_stale_stream(
     assert!(!fixture_server_connection.has_stream(4));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            command_id: 102,
-            error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
-            source: ErrorSource::Stream,
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 102 }]
     ));
 }

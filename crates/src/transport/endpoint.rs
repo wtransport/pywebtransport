@@ -10,91 +10,105 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use quinn_proto::{
-    ClientConfig as QuicClientConfig, Connection as QuicConnection,
-    ConnectionHandle as QuicConnectionHandle, DatagramEvent as QuicDatagramEvent,
-    EcnCodepoint as QuicEcnCodepoint, Endpoint as QuicEndpoint, Transmit as QuicTransmit,
+    ClientConfig as QuicClientConfig, ConnectError as QuicConnectError,
+    Connection as QuicConnection, ConnectionHandle as QuicConnectionHandle,
+    DatagramEvent as QuicDatagramEvent, EcnCodepoint as QuicEcnCodepoint, Endpoint as QuicEndpoint,
+    Transmit as QuicTransmit,
 };
 use rustc_hash::FxHashMap;
-use tracing::debug;
+use tracing::{debug, debug_span};
 
-use crate::common::config::{RustBaseConfig, RustClientConfig, RustServerConfig};
-use crate::common::constants::{
-    ERR_LIB_CONNECTION_LIMIT_EXCEEDED, ERR_LIB_CONNECTION_STATE_ERROR, ERR_LIB_INTERNAL_ERROR,
+use crate::common::configuration::{
+    RustBaseConfiguration, RustClientConfiguration, RustServerConfiguration,
 };
-use crate::common::types::{CommandId, ErrorCode};
+use crate::common::types::{CommandId, ConnectionHandle};
 use crate::protocol::EarlyEventParameters;
 use crate::protocol::engine::{EngineParameters, WebTransportEngine};
-use crate::protocol::events::{CommandResult, Effect, ProtocolEvent};
-use crate::transport::config;
+use crate::protocol::events::{
+    CommandError, CommandResult, ConnectionError, Effect, ProtocolEvent,
+};
+use crate::transport::configuration;
 use crate::transport::connection::TransportConnection;
 
 pub(crate) struct TransportEndpoint {
-    base_config: RustBaseConfig,
-    client_config: Option<(QuicClientConfig, Duration)>,
-    connections: FxHashMap<QuicConnectionHandle, TransportConnection>,
+    base_configuration: RustBaseConfiguration,
+    client_configuration: Option<(QuicClientConfig, Duration)>,
+    connections: FxHashMap<ConnectionHandle, TransportConnection>,
     create_connection_commands: FxHashMap<CommandId, CreateConnectionCommand>,
     early_event_parameters: Option<EarlyEventParameters>,
     endpoint: QuicEndpoint,
-    handles_workspace: Vec<QuicConnectionHandle>,
+    handles: FxHashMap<QuicConnectionHandle, ConnectionHandle>,
+    handles_workspace: Vec<ConnectionHandle>,
     is_shutdown: bool,
     local_addresses: Vec<SocketAddr>,
+    next_handle: ConnectionHandle,
     transmit_workspace: Vec<u8>,
     transport_events: VecDeque<TransportEvent>,
 }
 
 impl TransportEndpoint {
     pub(crate) fn new_client(
-        config: RustClientConfig,
+        configuration: RustClientConfiguration,
         local_addresses: Vec<SocketAddr>,
         may_fragment: bool,
     ) -> io::Result<Self> {
-        let client_config = config::build_client_config(&config)?;
-        let endpoint_config = config::build_endpoint_config(&config.base)?;
-        let endpoint = QuicEndpoint::new(Arc::new(endpoint_config), None, !may_fragment, None);
+        let client_configuration = configuration::build_client_configuration(&configuration)?;
+        let endpoint_configuration =
+            configuration::build_endpoint_configuration(&configuration.base)?;
+        let endpoint =
+            QuicEndpoint::new(Arc::new(endpoint_configuration), None, !may_fragment, None);
 
         Ok(Self {
-            base_config: config.base,
-            client_config: Some((client_config, config.connection_attempt_delay)),
+            base_configuration: configuration.base,
+            client_configuration: Some((
+                client_configuration,
+                configuration.connection_attempt_delay,
+            )),
             connections: FxHashMap::default(),
             create_connection_commands: FxHashMap::default(),
             early_event_parameters: None,
             endpoint,
+            handles: FxHashMap::default(),
             handles_workspace: Vec::new(),
             is_shutdown: false,
             local_addresses,
+            next_handle: 0,
             transmit_workspace: Vec::new(),
             transport_events: VecDeque::new(),
         })
     }
 
     pub(crate) fn new_server(
-        config: RustServerConfig,
+        configuration: RustServerConfiguration,
         local_addresses: Vec<SocketAddr>,
         may_fragment: bool,
     ) -> io::Result<Self> {
-        let server_config = config::build_server_config(&config)?;
-        let endpoint_config = config::build_endpoint_config(&config.base)?;
+        let server_configuration = configuration::build_server_configuration(&configuration)?;
+        let endpoint_configuration =
+            configuration::build_endpoint_configuration(&configuration.base)?;
         let endpoint = QuicEndpoint::new(
-            Arc::new(endpoint_config),
-            Some(Arc::new(server_config)),
+            Arc::new(endpoint_configuration),
+            Some(Arc::new(server_configuration)),
             !may_fragment,
             None,
         );
 
         Ok(Self {
-            base_config: config.base,
-            client_config: None,
+            base_configuration: configuration.base,
+            client_configuration: None,
             connections: FxHashMap::default(),
             create_connection_commands: FxHashMap::default(),
             early_event_parameters: Some(EarlyEventParameters {
-                early_event_ttl: config.early_event_ttl.as_secs_f64(),
-                max_connection_early_events: config.max_connection_early_events,
-                max_session_early_events: config.max_session_early_events,
+                early_event_ttl: configuration.early_event_ttl.as_secs_f64(),
+                max_connection_early_events: configuration.max_connection_early_events,
+                max_session_early_events: configuration.max_session_early_events,
             }),
             endpoint,
+            handles: FxHashMap::default(),
             handles_workspace: Vec::new(),
             is_shutdown: false,
             local_addresses,
+            next_handle: 0,
             transmit_workspace: Vec::new(),
             transport_events: VecDeque::new(),
         })
@@ -110,16 +124,22 @@ impl TransportEndpoint {
             return;
         };
 
-        debug!("quic_connection open failed command_id={command_id}");
+        debug!("wt_connection establish failed command_id={command_id}");
         self.transport_events
             .push_back(TransportEvent::CommandFailed {
                 command_id,
-                error_code: None,
-                reason: "quic_connection open failed".into(),
+                error: CommandError::Cancelled,
+                reason: "wt_connection establish failed".into(),
             });
 
         for handle in command.attempt_handles {
-            self.close_connection(handle, now, now_instant);
+            self.handle_protocol_event(
+                handle,
+                None,
+                ProtocolEvent::InternalCloseConnection,
+                now,
+                now_instant,
+            );
         }
     }
 
@@ -131,30 +151,17 @@ impl TransportEndpoint {
         server_name: String,
         now_instant: Instant,
     ) {
-        let Some((config, connection_attempt_delay)) = self.client_config.clone() else {
-            debug!("quic_endpoint validate failed command_id={command_id}");
+        let Some((configuration, connection_attempt_delay)) = self.client_configuration.clone()
+        else {
+            debug!("quic_endpoint validate invalid command_id={command_id}");
             self.transport_events
                 .push_back(TransportEvent::CommandFailed {
                     command_id,
-                    error_code: Some(ERR_LIB_INTERNAL_ERROR),
-                    reason: "quic_endpoint validate failed".into(),
+                    error: CommandError::Invalid,
+                    reason: "quic_endpoint validate invalid".into(),
                 });
             return;
         };
-
-        if self.is_shutdown {
-            debug!(
-                "quic_endpoint validate failed actual={} command_id={command_id} expected=false",
-                self.is_shutdown
-            );
-            self.transport_events
-                .push_back(TransportEvent::CommandFailed {
-                    command_id,
-                    error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    reason: "quic_endpoint validate failed".into(),
-                });
-            return;
-        }
 
         remote_addresses.retain(|remote_address| {
             self.local_addresses
@@ -163,12 +170,12 @@ impl TransportEndpoint {
         });
 
         if remote_addresses.is_empty() {
-            debug!("quic_connection validate failed command_id={command_id}");
+            debug!("runtime_socket resolve failed command_id={command_id}");
             self.transport_events
                 .push_back(TransportEvent::CommandFailed {
                     command_id,
-                    error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    reason: "quic_connection validate failed".into(),
+                    error: CommandError::ConnectionTerminated { error: None },
+                    reason: "runtime_socket resolve failed".into(),
                 });
             return;
         }
@@ -184,7 +191,7 @@ impl TransportEndpoint {
         self.start_connection_attempt(
             command_id,
             command,
-            &config,
+            &configuration,
             connection_attempt_delay,
             now_instant,
         );
@@ -210,58 +217,28 @@ impl TransportEndpoint {
             &mut self.transmit_workspace,
         ) {
             None => None,
-            Some(QuicDatagramEvent::ConnectionEvent(handle, event)) => {
-                let mut is_drained = false;
-
+            Some(QuicDatagramEvent::ConnectionEvent(quic_handle, event)) => {
+                let handle = *self.handles.get(&quic_handle)?;
                 let connection = self.connections.get_mut(&handle)?;
 
-                connection.handle_quic_connection_event(event, now, now_instant);
-
-                let is_closed = connection.is_closed();
-                let is_handshaking = connection.is_handshaking();
-
-                while let Some(endpoint_event) = connection.poll_endpoint_events() {
-                    if endpoint_event.is_drained() {
-                        is_drained = true;
-                    }
-
-                    self.endpoint.handle_event(handle, endpoint_event);
-                }
-
-                let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
-
-                if is_drained {
-                    self.connections.remove(&handle);
-                }
-
-                if !effects.is_empty() {
-                    self.transport_events
-                        .push_back(TransportEvent::ConnectionEffects { effects, handle });
-                }
-
-                if is_closed {
-                    self.handle_connection_closed(handle);
-                } else if !is_handshaking {
-                    self.handle_connection_established(handle, now, now_instant);
-                }
+                connection.handle_quic_connection_event(event);
+                self.flush_connection(handle, now, now_instant);
 
                 None
             }
             Some(QuicDatagramEvent::NewConnection(incoming)) => {
                 if self.is_shutdown {
-                    debug!(
-                        "quic_endpoint validate failed actual={} expected=false",
-                        self.is_shutdown
-                    );
+                    debug!("quic_endpoint validate failed");
                     let transmit = self.endpoint.refuse(incoming, &mut self.transmit_workspace);
 
                     return Some(transmit);
                 }
 
-                if self.connections.len() as u64 >= self.base_config.max_connections {
+                if self.connections.len() as u64 >= self.base_configuration.max_connections {
                     debug!(
-                        "quic_connection validate exceeded actual={} expected=max_connections",
-                        self.connections.len()
+                        "wt_connection validate exceeded actual={:?} expected=max_connections limit={:?}",
+                        self.connections.len(),
+                        self.base_configuration.max_connections
                     );
                     let transmit = self.endpoint.refuse(incoming, &mut self.transmit_workspace);
 
@@ -274,9 +251,17 @@ impl TransportEndpoint {
                     &mut self.transmit_workspace,
                     None,
                 ) {
-                    Err(e) => e.response,
-                    Ok((handle, quic_connection)) => {
-                        self.spawn_connection(handle, None, quic_connection, now_instant);
+                    Err(e) => {
+                        debug!(
+                            "wt_connection create failed actual={remote_address:?} error={:?}",
+                            e.cause
+                        );
+                        e.response
+                    }
+                    Ok((quic_handle, quic_connection)) => {
+                        let handle =
+                            self.spawn_connection(quic_handle, None, quic_connection, now_instant);
+                        self.flush_connection(handle, now, now_instant);
 
                         None
                     }
@@ -288,104 +273,59 @@ impl TransportEndpoint {
 
     pub(crate) fn handle_protocol_event(
         &mut self,
-        handle: QuicConnectionHandle,
-        command_id: CommandId,
+        handle: ConnectionHandle,
+        command_id: Option<CommandId>,
         event: ProtocolEvent,
         now: f64,
         now_instant: Instant,
     ) {
-        let mut is_drained = false;
-
         let Some(connection) = self.connections.get_mut(&handle) else {
-            debug!(
-                "quic_connection resolve failed command_id={command_id} connection_handle={}",
-                handle.0
-            );
-            self.transport_events
-                .push_back(TransportEvent::CommandFailed {
-                    command_id,
-                    error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    reason: "quic_connection resolve failed".into(),
-                });
+            if let Some(command_id) = command_id {
+                debug!(
+                    "wt_connection resolve failed command_id={command_id} connection_handle={handle}"
+                );
+                self.transport_events
+                    .push_back(TransportEvent::ConnectionEffects {
+                        effects: vec![Effect::ReturnUserCommand { command_id }],
+                        handle,
+                    });
+            }
             return;
         };
 
+        let _entered =
+            debug_span!(parent: None, "connection", connection_handle = handle).entered();
         connection.handle_protocol_event(event, now, now_instant);
-
-        while let Some(endpoint_event) = connection.poll_endpoint_events() {
-            if endpoint_event.is_drained() {
-                is_drained = true;
-            }
-
-            self.endpoint.handle_event(handle, endpoint_event);
-        }
-
-        let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
-
-        if is_drained {
-            self.connections.remove(&handle);
-        }
-
-        if !effects.is_empty() {
-            self.transport_events
-                .push_back(TransportEvent::ConnectionEffects { effects, handle });
-        }
+        self.flush_connection(handle, now, now_instant);
     }
 
     pub(crate) fn handle_timeout(&mut self, now: f64, now_instant: Instant) {
-        let mut closed_handles = Vec::new();
-        let mut drained_handles = Vec::new();
+        let mut handles: Vec<ConnectionHandle> = self
+            .connections
+            .iter_mut()
+            .filter_map(|(handle, connection)| {
+                connection
+                    .poll_timeout()
+                    .is_some_and(|timeout| now_instant >= timeout)
+                    .then_some(*handle)
+            })
+            .collect();
+        handles.sort_unstable();
 
-        self.handles_workspace.clear();
-        self.handles_workspace
-            .extend(self.connections.keys().copied());
-        self.handles_workspace.sort_unstable();
-
-        for handle in &self.handles_workspace {
-            let Some(connection) = self.connections.get_mut(handle) else {
+        for handle in handles {
+            let Some(connection) = self.connections.get_mut(&handle) else {
                 continue;
             };
 
-            if connection
-                .poll_timeout()
-                .is_some_and(|timeout| now_instant >= timeout)
-            {
-                connection.handle_timeout(now, now_instant);
-
-                if connection.is_closed() {
-                    closed_handles.push(*handle);
-                }
-
-                let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
-
-                if !effects.is_empty() {
-                    self.transport_events
-                        .push_back(TransportEvent::ConnectionEffects {
-                            effects,
-                            handle: *handle,
-                        });
-                }
-            }
-
-            while let Some(endpoint_event) = connection.poll_endpoint_events() {
-                if endpoint_event.is_drained() {
-                    drained_handles.push(*handle);
-                }
-
-                self.endpoint.handle_event(*handle, endpoint_event);
-            }
-        }
-
-        for handle in drained_handles {
-            self.connections.remove(&handle);
-        }
-
-        for handle in closed_handles {
-            self.handle_connection_closed(handle);
+            let _entered =
+                debug_span!(parent: None, "connection", connection_handle = handle).entered();
+            connection.handle_timeout(now, now_instant);
+            self.flush_connection(handle, now, now_instant);
         }
 
         if !self.create_connection_commands.is_empty()
-            && let Some((config, connection_attempt_delay)) = self.client_config.clone()
+            && let Some((configuration, connection_attempt_delay)) =
+                self.client_configuration.clone()
         {
             let mut commands: Vec<(CommandId, CreateConnectionCommand)> = self
                 .create_connection_commands
@@ -399,7 +339,7 @@ impl TransportEndpoint {
                 self.start_connection_attempt(
                     command_id,
                     command,
-                    &config,
+                    &configuration,
                     connection_attempt_delay,
                     now_instant,
                 );
@@ -413,6 +353,10 @@ impl TransportEndpoint {
 
     pub(crate) fn is_shutdown(&self) -> bool {
         self.is_shutdown
+    }
+
+    pub(crate) fn local_addresses(&self) -> &[SocketAddr] {
+        &self.local_addresses
     }
 
     pub(crate) fn poll_timeout(&mut self) -> Option<Instant> {
@@ -446,8 +390,11 @@ impl TransportEndpoint {
     pub(crate) fn poll_transmit(
         &mut self,
         max_datagrams: usize,
+        now: f64,
         now_instant: Instant,
     ) -> Option<QuicTransmit> {
+        let mut drained_handles = Vec::new();
+
         self.transmit_workspace.clear();
 
         self.handles_workspace.clear();
@@ -456,15 +403,23 @@ impl TransportEndpoint {
         self.handles_workspace.sort_unstable();
 
         for handle in &self.handles_workspace {
-            if let Some(connection) = self.connections.get_mut(handle)
-                && let Some(transmit) = connection.poll_transmit(
-                    &mut self.transmit_workspace,
-                    max_datagrams,
-                    now_instant,
-                )
+            let Some(connection) = self.connections.get_mut(handle) else {
+                continue;
+            };
+
+            if let Some(transmit) =
+                connection.poll_transmit(&mut self.transmit_workspace, max_datagrams, now_instant)
             {
                 return Some(transmit);
             }
+
+            if connection.is_drained() {
+                drained_handles.push(*handle);
+            }
+        }
+
+        for handle in drained_handles {
+            self.flush_connection(handle, now, now_instant);
         }
 
         None
@@ -485,20 +440,26 @@ impl TransportEndpoint {
         command_ids.sort_unstable();
 
         for command_id in command_ids {
-            debug!("quic_connection open failed command_id={command_id}");
+            debug!("wt_connection establish failed command_id={command_id}");
             self.transport_events
                 .push_back(TransportEvent::CommandFailed {
                     command_id,
-                    error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    reason: "quic_connection open failed".into(),
+                    error: CommandError::ConnectionTerminated { error: None },
+                    reason: "wt_connection establish failed".into(),
                 });
         }
 
-        let mut handles: Vec<QuicConnectionHandle> = self.connections.keys().copied().collect();
+        let mut handles: Vec<ConnectionHandle> = self.connections.keys().copied().collect();
         handles.sort_unstable();
 
         for handle in handles {
-            self.close_connection(handle, now, now_instant);
+            self.handle_protocol_event(
+                handle,
+                None,
+                ProtocolEvent::InternalCloseConnection,
+                now,
+                now_instant,
+            );
         }
     }
 
@@ -506,36 +467,50 @@ impl TransportEndpoint {
         &self.transmit_workspace
     }
 
-    fn close_connection(&mut self, handle: QuicConnectionHandle, now: f64, now_instant: Instant) {
-        let mut is_drained = false;
-
+    fn flush_connection(&mut self, handle: ConnectionHandle, now: f64, now_instant: Instant) {
         let Some(connection) = self.connections.get_mut(&handle) else {
             return;
         };
+        let _entered =
+            debug_span!(parent: None, "connection", connection_handle = handle).entered();
+        let quic_handle = connection.quic_handle();
 
-        connection.handle_protocol_event(ProtocolEvent::InternalCloseConnection, now, now_instant);
+        loop {
+            connection.process_quic_events(now, now_instant);
+
+            let Some(endpoint_event) = connection.poll_endpoint_events() else {
+                break;
+            };
+
+            if let Some(event) = self.endpoint.handle_event(quic_handle, endpoint_event) {
+                connection.handle_quic_connection_event(event);
+            }
+        }
 
         let effects: Vec<Effect> = iter::from_fn(|| connection.poll_effect()).collect();
-
-        while let Some(endpoint_event) = connection.poll_endpoint_events() {
-            if endpoint_event.is_drained() {
-                is_drained = true;
-            }
-
-            self.endpoint.handle_event(handle, endpoint_event);
-        }
-
-        if is_drained {
-            self.connections.remove(&handle);
-        }
+        let error = connection.error().cloned();
+        let is_drained = connection.is_drained();
+        let is_handshaking = connection.is_handshaking();
 
         if !effects.is_empty() {
             self.transport_events
                 .push_back(TransportEvent::ConnectionEffects { effects, handle });
         }
+
+        if let Some(error) = error {
+            self.handle_connection_closed(handle, error);
+        } else if !is_handshaking {
+            self.handle_connection_established(handle, now, now_instant);
+        }
+
+        if is_drained {
+            debug!("wt_connection destroy");
+            self.handles.remove(&quic_handle);
+            self.connections.remove(&handle);
+        }
     }
 
-    fn handle_connection_closed(&mut self, handle: QuicConnectionHandle) {
+    fn handle_connection_closed(&mut self, handle: ConnectionHandle, error: Arc<ConnectionError>) {
         let Some((command_id, mut command)) = self
             .create_connection_commands
             .extract_if(|_, command| command.attempt_handles.contains(&handle))
@@ -549,12 +524,12 @@ impl TransportEndpoint {
             .retain(|attempt_handle| *attempt_handle != handle);
 
         if command.attempt_handles.is_empty() && command.remote_addresses.is_empty() {
-            debug!("quic_connection open failed command_id={command_id}");
+            debug!("wt_connection establish failed command_id={command_id} error={error:?}");
             self.transport_events
                 .push_back(TransportEvent::CommandFailed {
                     command_id,
-                    error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    reason: "quic_connection open failed".into(),
+                    error: CommandError::ConnectionTerminated { error: Some(error) },
+                    reason: "wt_connection establish failed".into(),
                 });
             return;
         }
@@ -564,7 +539,7 @@ impl TransportEndpoint {
 
     fn handle_connection_established(
         &mut self,
-        handle: QuicConnectionHandle,
+        handle: ConnectionHandle,
         now: f64,
         now_instant: Instant,
     ) {
@@ -576,22 +551,24 @@ impl TransportEndpoint {
             return;
         };
 
-        debug!(
-            "quic_connection open command_id={command_id} connection_handle={}",
-            handle.0
-        );
         self.transport_events
             .push_back(TransportEvent::ConnectionEffects {
                 effects: vec![Effect::CompleteUserCommand {
                     command_id,
-                    result: CommandResult::ConnectionHandle(handle.0 as u64),
+                    result: CommandResult::ConnectionHandle(handle),
                 }],
                 handle,
             });
 
         for attempt_handle in command.attempt_handles {
             if attempt_handle != handle {
-                self.close_connection(attempt_handle, now, now_instant);
+                self.handle_protocol_event(
+                    attempt_handle,
+                    None,
+                    ProtocolEvent::InternalCloseConnection,
+                    now,
+                    now_instant,
+                );
             }
         }
     }
@@ -619,36 +596,44 @@ impl TransportEndpoint {
 
     fn spawn_connection(
         &mut self,
-        handle: QuicConnectionHandle,
+        quic_handle: QuicConnectionHandle,
         authority: Option<String>,
         quic_connection: QuicConnection,
         now_instant: Instant,
-    ) {
-        let remote_address = quic_connection.remote_address();
+    ) -> ConnectionHandle {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+
+        let _entered =
+            debug_span!(parent: None, "connection", connection_handle = handle).entered();
+        debug!(
+            "wt_connection create actual={:?}",
+            quic_connection.remote_address()
+        );
 
         let parameters = EngineParameters {
-            close_timeout: self.base_config.close_timeout.as_secs_f64(),
+            close_timeout: self.base_configuration.close_timeout.as_secs_f64(),
             early_event_parameters: self.early_event_parameters,
-            initial_max_data: self.base_config.initial_max_data,
-            initial_max_streams_bidi: self.base_config.initial_max_streams_bidi,
-            initial_max_streams_uni: self.base_config.initial_max_streams_uni,
-            max_capsule_size: self.base_config.max_capsule_size,
-            max_field_section_size: self.base_config.max_field_section_size,
-            max_pending_datagrams: self.base_config.max_pending_datagrams,
-            max_pending_streams: self.base_config.max_pending_streams,
-            max_sessions: self.base_config.max_sessions,
-            max_streams_bidi: self.base_config.max_streams_bidi,
-            max_write_buffer_size: self.base_config.max_write_buffer_size,
+            initial_max_data: self.base_configuration.initial_max_data,
+            initial_max_streams_bidi: self.base_configuration.initial_max_streams_bidi,
+            initial_max_streams_uni: self.base_configuration.initial_max_streams_uni,
+            max_capsule_size: self.base_configuration.max_capsule_size,
+            max_field_section_size: self.base_configuration.max_field_section_size,
+            max_pending_datagrams: self.base_configuration.max_pending_datagrams,
+            max_pending_streams: self.base_configuration.max_pending_streams,
+            max_sessions: self.base_configuration.max_sessions,
+            max_streams_bidi: self.base_configuration.max_streams_bidi,
             pending_datagram_ttl: self
-                .base_config
+                .base_configuration
                 .pending_datagram_ttl
                 .map(|pending_datagram_ttl| pending_datagram_ttl.as_secs_f64()),
-            session_receive_window: self.base_config.session_receive_window,
+            session_receive_window: self.base_configuration.session_receive_window,
         };
 
-        let engine = WebTransportEngine::new(handle.0 as u64, authority, parameters);
+        let engine = WebTransportEngine::new(handle, authority, parameters, rand::random());
 
-        let mut transport_connection = TransportConnection::new(
+        let transport_connection = TransportConnection::new(
+            quic_handle,
             quic_connection,
             engine,
             self.early_event_parameters.map(|early_event_parameters| {
@@ -657,42 +642,35 @@ impl TransportEndpoint {
             now_instant,
         );
 
-        while let Some(endpoint_event) = transport_connection.poll_endpoint_events() {
-            self.endpoint.handle_event(handle, endpoint_event);
-        }
-
-        let effects: Vec<Effect> = iter::from_fn(|| transport_connection.poll_effect()).collect();
-
+        self.handles.insert(quic_handle, handle);
         self.connections.insert(handle, transport_connection);
 
         self.transport_events
-            .push_back(TransportEvent::ConnectionSpawned {
-                effects,
-                handle,
-                remote_address,
-            });
+            .push_back(TransportEvent::ConnectionSpawned { handle });
+
+        handle
     }
 
     fn start_connection_attempt(
         &mut self,
         command_id: CommandId,
         mut command: CreateConnectionCommand,
-        config: &QuicClientConfig,
+        configuration: &QuicClientConfig,
         connection_attempt_delay: Duration,
         now_instant: Instant,
     ) {
-        if self.connections.len() as u64 >= self.base_config.max_connections {
-            debug!(
-                "quic_connection validate exceeded actual={} command_id={command_id} expected=max_connections",
-                self.connections.len()
-            );
-
+        if self.connections.len() as u64 >= self.base_configuration.max_connections {
             if command.attempt_handles.is_empty() {
+                debug!(
+                    "wt_connection validate exceeded actual={:?} command_id={command_id} expected=max_connections limit={:?}",
+                    self.connections.len(),
+                    self.base_configuration.max_connections
+                );
                 self.transport_events
                     .push_back(TransportEvent::CommandFailed {
                         command_id,
-                        error_code: Some(ERR_LIB_CONNECTION_LIMIT_EXCEEDED),
-                        reason: "quic_connection validate exceeded".into(),
+                        error: CommandError::ConnectionTerminated { error: None },
+                        reason: "wt_connection validate exceeded".into(),
                     });
                 return;
             }
@@ -702,18 +680,31 @@ impl TransportEndpoint {
             while let Some(remote_address) = command.remote_addresses.pop_front() {
                 match self.endpoint.connect(
                     now_instant,
-                    config.clone(),
+                    configuration.clone(),
                     remote_address,
                     &command.server_name,
                 ) {
+                    Err(e @ QuicConnectError::InvalidServerName(_)) => {
+                        debug!(
+                            "tls_server_name validate invalid actual={:?} command_id={command_id} error={e:?}",
+                            command.server_name
+                        );
+                        self.transport_events
+                            .push_back(TransportEvent::CommandFailed {
+                                command_id,
+                                error: CommandError::Invalid,
+                                reason: "tls_server_name validate invalid".into(),
+                            });
+                        return;
+                    }
                     Err(e) => {
                         debug!(
-                            "quic_connection create failed actual={remote_address} command_id={command_id} err={e:?}"
+                            "wt_connection create failed actual={remote_address:?} command_id={command_id} error={e:?}"
                         );
                     }
-                    Ok((handle, quic_connection)) => {
-                        self.spawn_connection(
-                            handle,
+                    Ok((quic_handle, quic_connection)) => {
+                        let handle = self.spawn_connection(
+                            quic_handle,
                             Some(command.authority.clone()),
                             quic_connection,
                             now_instant,
@@ -730,8 +721,8 @@ impl TransportEndpoint {
                 self.transport_events
                     .push_back(TransportEvent::CommandFailed {
                         command_id,
-                        error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                        reason: "quic_connection create failed".into(),
+                        error: CommandError::ConnectionTerminated { error: None },
+                        reason: "wt_connection create failed".into(),
                     });
                 return;
             }
@@ -745,22 +736,20 @@ impl TransportEndpoint {
 pub(crate) enum TransportEvent {
     CommandFailed {
         command_id: CommandId,
-        error_code: Option<ErrorCode>,
+        error: CommandError,
         reason: Cow<'static, str>,
     },
     ConnectionEffects {
         effects: Vec<Effect>,
-        handle: QuicConnectionHandle,
+        handle: ConnectionHandle,
     },
     ConnectionSpawned {
-        effects: Vec<Effect>,
-        handle: QuicConnectionHandle,
-        remote_address: SocketAddr,
+        handle: ConnectionHandle,
     },
 }
 
 struct CreateConnectionCommand {
-    attempt_handles: Vec<QuicConnectionHandle>,
+    attempt_handles: Vec<ConnectionHandle>,
     authority: String,
     next_attempt_time: Instant,
     remote_addresses: VecDeque<SocketAddr>,

@@ -24,10 +24,7 @@ class TestControllerInit:
         mocker.patch(target="pywebtransport._controller.abi.ABI_VERSION", new=2)
         mocker.patch(target="pywebtransport._pywebtransport.ABI_VERSION", new=1)
 
-        with pytest.raises(
-            expected_exception=RuntimeError,
-            match="abi_version validate invalid actual=1 expected=python_abi_version",
-        ):
+        with pytest.raises(expected_exception=RuntimeError, match="runtime_abi_version validate invalid"):
             if "pywebtransport._controller" in sys.modules:
                 importlib.reload(module=sys.modules["pywebtransport._controller"])
             else:

@@ -29,12 +29,22 @@ from pywebtransport.events import (
     StreamResetReceived,
     StreamStopSendingReceived,
 )
-from pywebtransport.types import Address, Buffer, CommandId, ConnectionHandle, ErrorCode, Headers, SessionId, StreamId
+from pywebtransport.types import (
+    ApplicationErrorCode,
+    Buffer,
+    ConnectionHandle,
+    Headers,
+    SessionId,
+    StreamId,
+)
 
+type CommandId = int
 type ConnectionEvent = (
     ConnectionClosed | ConnectionEstablished | ConnectionMaxStreamsBidiUpdated | ConnectionMaxStreamsUniUpdated
 )
-type Effect = CompleteUserCommand | EmitConnectionEvent | EmitSessionEvent | EmitStreamEvent | FailUserCommand
+type Effect = (
+    CompleteUserCommand | EmitConnectionEvent | EmitSessionEvent | EmitStreamEvent | FailUserCommand | ReturnUserCommand
+)
 type ProtocolEvent = (
     UserAcceptSession
     | UserCancelCreateSessionCommand
@@ -49,6 +59,7 @@ type ProtocolEvent = (
     | UserGetKeyingMaterial
     | UserGetMaxDatagramSize
     | UserGetPeerCertificates
+    | UserGetRemoteAddress
     | UserGetSessionDiagnostics
     | UserGetStreamDiagnostics
     | UserReadDatagram
@@ -82,7 +93,7 @@ type StreamEvent = (
 class CommandFailed:
 
     command_id: CommandId
-    exception: Exception
+    exception: BaseException
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -102,9 +113,7 @@ class ConnectionEffects:
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ConnectionSpawned:
 
-    effects: list[tuple[int, Any]]
     handle: ConnectionHandle
-    remote_address: Address
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -129,12 +138,19 @@ class EmitStreamEvent:
 class FailUserCommand:
 
     command_id: CommandId
-    exception: Exception
+    exception: BaseException
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ReactorShutdown:
-    pass
+
+    is_panicking: bool
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ReturnUserCommand:
+
+    command_id: CommandId
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -163,7 +179,7 @@ class UserCancelCreateStreamCommand:
 class UserCloseConnection:
 
     command_id: CommandId
-    error_code: ErrorCode
+    error_code: int
     reason: str | None
 
 
@@ -171,7 +187,7 @@ class UserCloseConnection:
 class UserCloseSession:
 
     command_id: CommandId
-    error_code: ErrorCode
+    error_code: ApplicationErrorCode
     reason: str | None
     session_id: SessionId
 
@@ -236,6 +252,12 @@ class UserGetPeerCertificates:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
+class UserGetRemoteAddress:
+
+    command_id: CommandId
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
 class UserGetSessionDiagnostics:
 
     command_id: CommandId
@@ -277,7 +299,7 @@ class UserRejectSession:
 class UserResetStream:
 
     command_id: CommandId
-    error_code: ErrorCode
+    error_code: ApplicationErrorCode
     stream_id: StreamId
 
 
@@ -293,7 +315,7 @@ class UserSendDatagram:
 class UserStopStream:
 
     command_id: CommandId
-    error_code: ErrorCode
+    error_code: ApplicationErrorCode
     stream_id: StreamId
 
 

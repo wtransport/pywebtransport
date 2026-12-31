@@ -8,15 +8,15 @@ from collections.abc import Awaitable, Callable
 from typing import Final
 
 from pywebtransport import (
-    ClientConfig,
+    ClientConfiguration,
     SessionClosed,
-    SessionError,
     SessionReady,
+    SessionState,
     WebTransportClient,
     WebTransportSession,
+    WebTransportSessionError,
+    initialize_tracing,
 )
-from pywebtransport.types import SessionState
-from pywebtransport.utils import init_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -26,7 +26,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_optimistic_sending")
 
@@ -36,10 +36,10 @@ async def test_session_establishment() -> bool:
     logger.info("Test 10A: Session Establishment")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 state_before = (await session.diagnose()).state
                 logger.info("Session returned with state: %s", state_before)
@@ -68,10 +68,10 @@ async def test_lifecycle_events() -> bool:
     logger.info("Test 10B: Lifecycle Events")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             observed: list[type[SessionClosed | SessionReady]] = []
             session_closed = asyncio.Event()
 
@@ -106,10 +106,10 @@ async def test_optimistic_early_stream_write() -> bool:
     logger.info("Test 10C: Optimistic Early Stream Write")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Session state before write: %s", (await session.diagnose()).state)
 
@@ -140,10 +140,10 @@ async def test_optimistic_early_datagram_send() -> bool:
     logger.info("Test 10D: Optimistic Early Datagram Send")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Session state before send: %s", (await session.diagnose()).state)
 
@@ -175,10 +175,10 @@ async def test_optimistic_early_send_before_rejection() -> bool:
     logger.info("Test 10E: Optimistic Early Send Before Rejection")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["unknown-proto"]
             ) as session:
@@ -193,10 +193,10 @@ async def test_optimistic_early_send_before_rejection() -> bool:
                         await session.wait_ready()
                     logger.error("FAILURE: wait_ready should have raised for a rejected session")
                     return False
-                except SessionError as e:
-                    logger.info("SUCCESS: wait_ready correctly raised SessionError after early send: %s", e)
+                except WebTransportSessionError as e:
+                    logger.info("SUCCESS: wait_ready correctly raised WebTransportSessionError after early send: %s", e)
                     return True
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.error("FAILURE: wait_ready hung instead of raising promptly")
                     return False
     except Exception as e:
@@ -209,10 +209,10 @@ async def test_server_buffers_early_stream_data() -> bool:
     logger.info("Test 10F: Server Buffers Early Stream Data")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Session state before write: %s", (await session.diagnose()).state)
 
@@ -244,7 +244,7 @@ async def test_server_stream_overflow_drop() -> bool:
 
     filler_count = 8
     probe_count = 8
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     async def open_filler_stream(*, session: WebTransportSession) -> None:
         try:
@@ -265,7 +265,7 @@ async def test_server_stream_overflow_drop() -> bool:
         return response_data == b"ECHO: Overflow"
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Filling the pending stream buffer with %d unidirectional streams...", filler_count)
                 await asyncio.gather(*[open_filler_stream(session=session) for _ in range(filler_count)])
@@ -299,15 +299,18 @@ async def test_server_datagram_overflow_drop() -> bool:
     logger.info("-" * 50)
 
     burst_count = 150
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL + "acceptance-delay") as session:
                 logger.info("Sending a burst of %d datagrams before the server accepts...", burst_count)
 
                 tasks = [session.send_datagram(data=f"Overflow {index}".encode()) for index in range(burst_count)]
-                await asyncio.gather(*tasks)
+                sent_count = sum(await asyncio.gather(*tasks))
+                if sent_count != burst_count:
+                    logger.error("FAILURE: Only %d/%d datagrams were sent", sent_count, burst_count)
+                    return False
 
                 try:
                     async with asyncio.timeout(delay=10.0):
@@ -321,7 +324,7 @@ async def test_server_datagram_overflow_drop() -> bool:
                     async with asyncio.timeout(delay=1.0):
                         while True:
                             received_datagrams.append(await session.read_datagram())
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
 
                 if session.is_closed:

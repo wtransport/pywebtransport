@@ -7,17 +7,16 @@ from pathlib import Path
 from typing import Final
 
 from pywebtransport import (
-    ConnectionError,
-    DatagramError,
-    ServerConfig,
-    SessionError,
-    StreamError,
+    ServerConfiguration,
     WebTransportBidirectionalStream,
     WebTransportConnection,
+    WebTransportConnectionError,
+    WebTransportError,
     WebTransportServer,
     WebTransportSession,
+    WebTransportSessionError,
+    generate_certificate,
 )
-from pywebtransport.utils import generate_certificate
 
 CERTIFICATE_HOST: Final[str] = "localhost"
 CA_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}_ca.crt")
@@ -38,7 +37,7 @@ async def discard_stream(*, stream: WebTransportBidirectionalStream) -> None:
         while await stream.read(max_size=CHUNK_SIZE):
             pass
         await stream.write(data=b"", end_stream=True)
-    except (ConnectionError, StreamError):
+    except WebTransportError:
         pass
 
 
@@ -48,8 +47,8 @@ async def exchange_stream(*, stream: WebTransportBidirectionalStream) -> None:
             pass
 
     try:
-        await asyncio.gather(stream.write_all(data=STATIC_VIEW, end_stream=True), receive())
-    except (ConnectionError, StreamError):
+        await asyncio.gather(write_payload(stream=stream, data=STATIC_VIEW), receive())
+    except WebTransportError:
         pass
 
 
@@ -59,9 +58,9 @@ async def echo_datagrams(*, session: WebTransportSession) -> None:
             data = await session.read_datagram()
             try:
                 await session.send_datagram(data=data)
-            except DatagramError:
+            except ValueError:
                 pass
-    except (ConnectionError, SessionError):
+    except (WebTransportConnectionError, WebTransportSessionError):
         pass
 
 
@@ -70,22 +69,22 @@ async def echo_stream(*, stream: WebTransportBidirectionalStream) -> None:
         while data := await stream.read(max_size=CHUNK_SIZE):
             await stream.write(data=data)
         await stream.write(data=b"", end_stream=True)
-    except (ConnectionError, StreamError):
+    except WebTransportError:
         pass
 
 
 async def produce_stream(*, stream: WebTransportBidirectionalStream) -> None:
     try:
         size = int(await stream.read_all())
-        await stream.write_all(data=STATIC_VIEW[:size], end_stream=True)
-    except (ConnectionError, StreamError, ValueError):
+        await write_payload(stream=stream, data=STATIC_VIEW[:size])
+    except (ValueError, WebTransportError):
         pass
 
 
 async def respond_stream(*, stream: WebTransportBidirectionalStream) -> None:
     try:
-        await stream.write_all(data=await stream.read_all(), end_stream=True)
-    except (ConnectionError, StreamError):
+        await stream.write(data=await stream.read_all(), end_stream=True)
+    except WebTransportError:
         pass
 
 
@@ -127,8 +126,14 @@ async def serve_session(*, session: WebTransportSession) -> None:
                             task_group.create_task(coro=produce_stream(stream=stream))
                 case _:
                     await session.reject(headers=[("allow", "")], status_code=http.HTTPStatus.METHOD_NOT_ALLOWED)
-    except (ConnectionError, SessionError):
+    except (WebTransportConnectionError, WebTransportSessionError):
         pass
+
+
+async def write_payload(*, stream: WebTransportBidirectionalStream, data: memoryview) -> None:
+    for offset in range(0, len(data), CHUNK_SIZE):
+        await stream.write(data=data[offset : offset + CHUNK_SIZE])
+    await stream.write(data=b"", end_stream=True)
 
 
 async def main() -> None:
@@ -137,7 +142,7 @@ async def main() -> None:
             host=CERTIFICATE_HOST, cafile=str(CA_PATH), certfile=str(CERTIFICATE_PATH), keyfile=str(KEY_PATH)
         )
 
-    config = ServerConfig(
+    configuration = ServerConfiguration(
         max_connections=4000,
         bind_host=SERVER_HOST,
         bind_port=SERVER_PORT,
@@ -145,7 +150,7 @@ async def main() -> None:
         keyfile=str(KEY_PATH),
     )
 
-    async with WebTransportServer(config=config) as server:
+    async with WebTransportServer(configuration=configuration) as server:
         await server.listen()
 
         async with asyncio.TaskGroup() as task_group:

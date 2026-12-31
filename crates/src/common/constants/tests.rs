@@ -5,24 +5,6 @@ use rstest::rstest;
 use super::*;
 
 #[rstest]
-#[case(ERR_APP_AUTHENTICATION_FAILED, 0x1004)]
-#[case(ERR_APP_CANCELLED, 0x1000)]
-#[case(ERR_APP_CONNECTION_TIMEOUT, 0x1002)]
-#[case(ERR_APP_GENERIC_ERROR, 0x1001)]
-#[case(ERR_APP_INVALID_REQUEST, 0x1007)]
-#[case(ERR_APP_NO_ERROR, 0x0)]
-#[case(ERR_APP_OPERATION_TIMEOUT, 0x1003)]
-#[case(ERR_APP_PERMISSION_DENIED, 0x1005)]
-#[case(ERR_APP_RESOURCE_EXHAUSTED, 0x1006)]
-#[case(ERR_APP_SERVICE_UNAVAILABLE, 0x1008)]
-fn test_application_error_codes_match_specification(
-    #[case] error_code: u64,
-    #[case] expected: u64,
-) {
-    assert_eq!(error_code, expected);
-}
-
-#[rstest]
 #[case(DEFAULT_INITIAL_MAX_STREAMS_BIDI)]
 #[case(DEFAULT_INITIAL_MAX_STREAMS_UNI)]
 #[case(DEFAULT_MAX_CONNECTIONS)]
@@ -52,6 +34,7 @@ fn test_default_configuration_identity_values_are_valid() {
 #[case(ERR_H3_FRAME_ERROR, 0x106)]
 #[case(ERR_H3_FRAME_UNEXPECTED, 0x105)]
 #[case(ERR_H3_GENERAL_PROTOCOL_ERROR, 0x101)]
+#[case(ERR_H3_GREASE, 0x3FFF_FFFF_FFFF_FFFE)]
 #[case(ERR_H3_ID_ERROR, 0x108)]
 #[case(ERR_H3_INTERNAL_ERROR, 0x102)]
 #[case(ERR_H3_MESSAGE_ERROR, 0x10E)]
@@ -65,11 +48,6 @@ fn test_default_configuration_identity_values_are_valid() {
 #[case(ERR_H3_VERSION_FALLBACK, 0x110)]
 fn test_http3_error_codes_match_specification(#[case] error_code: u64, #[case] expected: u64) {
     assert_eq!(error_code, expected);
-}
-
-#[test]
-fn test_http3_field_string_size_limit() {
-    assert_eq!(H3_FIELD_STRING_SIZE_LIMIT, usize::from(u16::MAX));
 }
 
 #[rstest]
@@ -90,6 +68,11 @@ fn test_http3_frame_types_match_specification(
     #[case] expected_value: u64,
 ) {
     assert_eq!(frame_type, expected_value);
+}
+
+#[test]
+fn test_http3_min_stream_data_uni_limit() {
+    assert_eq!(H3_MIN_STREAM_DATA_UNI_LIMIT, 1024);
 }
 
 #[rstest]
@@ -163,16 +146,6 @@ fn test_infrastructure_stream_counts_match_specification(
     #[case] expected_value: u64,
 ) {
     assert_eq!(stream_count, expected_value);
-}
-
-#[rstest]
-#[case(ERR_LIB_CONNECTION_LIMIT_EXCEEDED, 0x1100_0002)]
-#[case(ERR_LIB_CONNECTION_STATE_ERROR, 0x1100_0001)]
-#[case(ERR_LIB_INTERNAL_ERROR, 0x1000_0001)]
-#[case(ERR_LIB_SESSION_STATE_ERROR, 0x1200_0001)]
-#[case(ERR_LIB_STREAM_STATE_ERROR, 0x1300_0001)]
-fn test_library_error_codes_match_specification(#[case] error_code: u64, #[case] expected: u64) {
-    assert_eq!(error_code, expected);
 }
 
 #[test]
@@ -255,7 +228,6 @@ fn test_quic_varint_limit() {
 #[case(DEFAULT_MAX_FIELD_SECTION_SIZE)]
 #[case(DEFAULT_MAX_SEND_UDP_PAYLOAD_SIZE)]
 #[case(DEFAULT_MAX_UDP_PAYLOAD_SIZE)]
-#[case(DEFAULT_MAX_WRITE_BUFFER_SIZE)]
 #[case(DEFAULT_SESSION_RECEIVE_WINDOW)]
 #[case(DEFAULT_STREAM_RECEIVE_WINDOW)]
 fn test_size_configuration_defaults_are_nonzero(#[case] size_value: u64) {
@@ -277,7 +249,6 @@ fn test_stream_direction_masks(#[case] mask: u64, #[case] expected: u64) {
 #[case(DEFAULT_INITIAL_RTT)]
 #[case(DEFAULT_KEEP_ALIVE_INTERVAL)]
 #[case(DEFAULT_MAX_IDLE_TIMEOUT)]
-#[case(DEFAULT_READ_TIMEOUT)]
 #[case(DEFAULT_STREAM_CREATE_TIMEOUT)]
 fn test_time_configuration_defaults_are_positive(#[case] timeout_value: f64) {
     assert!(timeout_value > 0.0);

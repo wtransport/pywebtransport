@@ -4,8 +4,9 @@ use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::panic;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -20,11 +21,12 @@ use tokio::test as tokio_test;
 use tokio::time;
 
 use super::*;
-use crate::common::config::{RustBaseConfig, RustClientConfig, RustServerConfig};
-use crate::common::constants::ERR_LIB_CONNECTION_STATE_ERROR;
-use crate::common::types::CommandId;
+use crate::common::configuration::{
+    RustBaseConfiguration, RustClientConfiguration, RustServerConfiguration,
+};
+use crate::common::types::{CommandId, ConnectionTermination};
 use crate::protocol::ConnectionEvent;
-use crate::protocol::events::{Effect, ProtocolEvent};
+use crate::protocol::events::{CommandError, Effect, ProtocolEvent};
 use crate::runtime::channel::{RuntimeCommand, RuntimeEvent};
 use crate::tls::certificate;
 use crate::transport::endpoint::{TransportEndpoint, TransportEvent};
@@ -101,13 +103,13 @@ fn create_client_reactor() -> (
 fn create_dummy_endpoint(is_server: bool) -> TransportEndpoint {
     let result = if is_server {
         TransportEndpoint::new_server(
-            mock_server_config(),
+            mock_server_configuration(),
             vec![create_dummy_socket_address()],
             false,
         )
     } else {
         TransportEndpoint::new_client(
-            mock_client_config(),
+            mock_client_configuration(),
             vec![create_dummy_socket_address()],
             false,
         )
@@ -137,11 +139,11 @@ fn create_idle_client_reactor() -> (
     let waker: WakerCallback = Arc::new(move || {
         waker_called_clone.store(true, Ordering::SeqCst);
     });
-    let mut config = mock_client_config();
-    config.base.initial_rtt = Duration::from_millis(1);
-    config.base.max_idle_timeout = Duration::from_millis(10);
+    let mut configuration = mock_client_configuration();
+    configuration.base.initial_rtt = Duration::from_millis(1);
+    configuration.base.max_idle_timeout = Duration::from_millis(10);
     let Ok(endpoint) =
-        TransportEndpoint::new_client(config, vec![create_dummy_socket_address()], false)
+        TransportEndpoint::new_client(configuration, vec![create_dummy_socket_address()], false)
     else {
         assert_eq!("ok", "err");
         unreachable!()
@@ -195,8 +197,8 @@ fn create_unsupported_version_datagram() -> Vec<u8> {
     datagram
 }
 
-fn mock_base_config() -> RustBaseConfig {
-    RustBaseConfig {
+fn mock_base_configuration() -> RustBaseConfiguration {
+    RustBaseConfiguration {
         close_timeout: Duration::from_secs_f64(5.0),
         congestion_control_algorithm: "cubic".to_owned(),
         connection_receive_window: 16 * 1024 * 1024,
@@ -217,16 +219,15 @@ fn mock_base_config() -> RustBaseConfig {
         max_streams_bidi: 100,
         max_streams_uni: 100,
         max_udp_payload_size: 1472,
-        max_write_buffer_size: 1024 * 1024,
         pending_datagram_ttl: None,
         session_receive_window: 4 * 1024 * 1024,
         stream_receive_window: 1024 * 1024,
     }
 }
 
-fn mock_client_config() -> RustClientConfig {
-    RustClientConfig {
-        base: mock_base_config(),
+fn mock_client_configuration() -> RustClientConfiguration {
+    RustClientConfiguration {
+        base: mock_base_configuration(),
         cafile: None,
         certfile: None,
         connection_attempt_delay: Duration::from_secs_f64(0.25),
@@ -237,11 +238,11 @@ fn mock_client_config() -> RustClientConfig {
     }
 }
 
-fn mock_server_config() -> RustServerConfig {
+fn mock_server_configuration() -> RustServerConfiguration {
     let (certfile, keyfile) = CERTIFICATE_PATHS.clone();
 
-    RustServerConfig {
-        base: mock_base_config(),
+    RustServerConfiguration {
+        base: mock_base_configuration(),
         bind_host: "127.0.0.1".to_owned(),
         bind_port: 0,
         cafile: None,
@@ -281,7 +282,7 @@ async fn wait_until_readable(reactor: &Reactor) {
 fn test_bind_sockets_duplicate_address_family_binds_first_address(#[case] ip: IpAddr) {
     let addresses = [SocketAddr::new(ip, 0), SocketAddr::new(ip, 0)];
 
-    let result = Reactor::bind_sockets(&addresses);
+    let result = Reactor::bind_sockets(&addresses, false);
 
     let Ok(sockets) = result else {
         assert_eq!("ok", "err");
@@ -305,7 +306,7 @@ fn test_bind_sockets_failed_address_falls_back_to_next_address() {
         SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
     ];
 
-    let result = Reactor::bind_sockets(&addresses);
+    let result = Reactor::bind_sockets(&addresses, false);
 
     let Ok(sockets) = result else {
         assert_eq!("ok", "err");
@@ -318,8 +319,31 @@ fn test_bind_sockets_failed_address_falls_back_to_next_address() {
 }
 
 #[test]
+fn test_bind_sockets_with_shared_port_binds_same_port() {
+    let addresses = [
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+        SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0),
+    ];
+
+    let result = Reactor::bind_sockets(&addresses, true);
+
+    let Ok(sockets) = result else {
+        assert_eq!("ok", "err");
+        unreachable!()
+    };
+    assert!(matches!(
+        sockets.as_slice(),
+        [(ipv4_socket, _), (ipv6_socket, _)] if ipv4_socket.local_addr().is_ok_and(|ipv4_address| {
+            ipv6_socket
+                .local_addr()
+                .is_ok_and(|ipv6_address| ipv6_address.port() == ipv4_address.port())
+        })
+    ));
+}
+
+#[test]
 fn test_bind_sockets_without_addresses_returns_error() {
-    let result = Reactor::bind_sockets(&[]);
+    let result = Reactor::bind_sockets(&[], false);
 
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
 }
@@ -332,7 +356,7 @@ fn test_bind_sockets_without_bindable_address_returns_last_error() {
         unreachable!()
     };
 
-    let result = Reactor::bind_sockets(&[occupied_address]);
+    let result = Reactor::bind_sockets(&[occupied_address], false);
 
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::AddrInUse));
 }
@@ -352,7 +376,12 @@ async fn test_flush_transmits_after_create_connection_sends_data() {
 
     reactor.flush_transmits().await;
 
-    assert!(reactor.endpoint.poll_transmit(usize::MAX, now).is_none());
+    assert!(
+        reactor
+            .endpoint
+            .poll_transmit(usize::MAX, 0.0, now)
+            .is_none()
+    );
 }
 
 #[tokio_test]
@@ -423,7 +452,7 @@ async fn test_handle_command_cancel_create_connection_reports_command_failed() {
         reactor.endpoint.poll_transport_event(),
         Some(TransportEvent::CommandFailed {
             command_id: 1,
-            error_code: None,
+            error: CommandError::Cancelled,
             ..
         })
     ));
@@ -459,14 +488,14 @@ async fn test_handle_command_protocol_dispatches_event() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) =
+    let Some(TransportEvent::ConnectionSpawned { handle }) =
         reactor.endpoint.poll_transport_event()
     else {
         assert_eq!("some", "none");
         unreachable!()
     };
     let command = RuntimeCommand::ProtocolEvent {
-        command_id: 100,
+        command_id: Some(100),
         event: ProtocolEvent::UserGetConnectionDiagnostics { command_id: 100 },
         handle,
     };
@@ -508,7 +537,7 @@ async fn test_handle_command_shutdown_reports_final_effects() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) =
+    let Some(TransportEvent::ConnectionSpawned { handle }) =
         reactor.endpoint.poll_transport_event()
     else {
         assert_eq!("some", "none");
@@ -593,7 +622,9 @@ async fn test_reactor_run_loop_emits_final_effects_on_shutdown() {
     ));
     assert!(matches!(
         event_tx.pop(),
-        Some(RuntimeEvent::ReactorShutdown)
+        Some(RuntimeEvent::ReactorShutdown {
+            is_panicking: false
+        })
     ));
 }
 
@@ -675,7 +706,7 @@ async fn test_reactor_run_loop_handles_timeout() {
                     effect,
                     Effect::EmitConnectionEvent {
                         event: ConnectionEvent::Closed {
-                            error_code: ERR_LIB_CONNECTION_STATE_ERROR,
+                            termination: ConnectionTermination::IdleTimeout,
                             ..
                         },
                         ..
@@ -752,7 +783,54 @@ async fn test_reactor_run_loop_processes_multiple_datagrams() {
         assert_eq!("some", "none");
         unreachable!()
     };
-    assert!(matches!(event, RuntimeEvent::ReactorShutdown));
+    assert!(matches!(
+        event,
+        RuntimeEvent::ReactorShutdown {
+            is_panicking: false
+        }
+    ));
+}
+
+#[tokio_test]
+async fn test_reactor_run_loop_reports_panic() {
+    let (mut reactor, command_tx, event_tx, _) = create_test_reactor();
+    let waker_calls = Arc::new(AtomicUsize::new(0));
+    let waker_calls_clone = Arc::clone(&waker_calls);
+    reactor.waker = Arc::new(move || {
+        if waker_calls_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic::resume_unwind(Box::new(()));
+        }
+    });
+    let command_create = RuntimeCommand::CreateConnection {
+        authority: "localhost".to_owned(),
+        command_id: CommandId::from(1u64),
+        remote_addresses: vec![create_dummy_socket_address()],
+        server_name: "localhost".to_owned(),
+    };
+    let local = LocalSet::new();
+
+    local
+        .run_until(async {
+            let handle = task::spawn_local(reactor.run());
+            let Ok(()) = command_tx.send(command_create) else {
+                assert_eq!("ok", "err");
+                unreachable!()
+            };
+            assert!(matches!(handle.await, Err(e) if e.is_panic()));
+        })
+        .await;
+
+    assert_eq!(waker_calls.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        event_tx.pop(),
+        Some(RuntimeEvent::TransportEvent(
+            TransportEvent::CommandFailed { command_id: 1, .. }
+        ))
+    ));
+    assert!(matches!(
+        event_tx.pop(),
+        Some(RuntimeEvent::ReactorShutdown { is_panicking: true })
+    ));
 }
 
 #[tokio_test]
@@ -780,7 +858,12 @@ async fn test_reactor_run_loop_terminates_on_shutdown() {
         unreachable!()
     };
     assert!(waker_called.load(Ordering::SeqCst));
-    assert!(matches!(event, RuntimeEvent::ReactorShutdown));
+    assert!(matches!(
+        event,
+        RuntimeEvent::ReactorShutdown {
+            is_panicking: false
+        }
+    ));
 }
 
 #[tokio_test]
@@ -912,7 +995,7 @@ async fn test_send_transmit_with_unsendable_destination_skipped() {
         "localhost".to_owned(),
         now,
     );
-    let Some(mut transmit) = reactor.endpoint.poll_transmit(usize::MAX, now) else {
+    let Some(mut transmit) = reactor.endpoint.poll_transmit(usize::MAX, 0.0, now) else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -934,7 +1017,7 @@ async fn test_send_transmit_without_matching_socket_skipped() {
         "localhost".to_owned(),
         now,
     );
-    let Some(mut transmit) = reactor.endpoint.poll_transmit(usize::MAX, now) else {
+    let Some(mut transmit) = reactor.endpoint.poll_transmit(usize::MAX, 0.0, now) else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -953,7 +1036,7 @@ fn test_start_client_binds_wildcard_addresses() {
 
     let result = Reactor::start_client(
         command_rx,
-        mock_client_config(),
+        mock_client_configuration(),
         Arc::clone(&event_tx),
         waker,
     );
@@ -975,19 +1058,21 @@ fn test_start_client_binds_wildcard_addresses() {
     assert!(matches!(reactor_thread.join(), Ok(())));
     assert!(matches!(
         event_tx.pop(),
-        Some(RuntimeEvent::ReactorShutdown)
+        Some(RuntimeEvent::ReactorShutdown {
+            is_panicking: false
+        })
     ));
 }
 
 #[test]
-fn test_start_client_with_invalid_config_returns_error() {
+fn test_start_client_with_invalid_configuration_returns_error() {
     let (_command_tx, command_rx) = mpsc::unbounded_channel();
     let waker: WakerCallback = Arc::new(|| {});
-    let mut config = mock_client_config();
-    config.cafile = Some(PathBuf::from("/non/existent/ca.pem"));
-    config.verify_server_certificate = true;
+    let mut configuration = mock_client_configuration();
+    configuration.cafile = Some(PathBuf::from("/non/existent/ca.pem"));
+    configuration.verify_server_certificate = true;
 
-    let result = Reactor::start_client(command_rx, config, Arc::new(SegQueue::new()), waker);
+    let result = Reactor::start_client(command_rx, configuration, Arc::new(SegQueue::new()), waker);
 
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::NotFound));
 }
@@ -999,7 +1084,7 @@ fn test_start_server_binds_configured_address() {
 
     let result = Reactor::start_server(
         command_rx,
-        mock_server_config(),
+        mock_server_configuration(),
         Arc::new(SegQueue::new()),
         waker,
     );
@@ -1020,13 +1105,13 @@ fn test_start_server_binds_configured_address() {
 }
 
 #[test]
-fn test_start_server_with_invalid_config_returns_error() {
+fn test_start_server_with_invalid_configuration_returns_error() {
     let (_command_tx, command_rx) = mpsc::unbounded_channel();
     let waker: WakerCallback = Arc::new(|| {});
-    let mut config = mock_server_config();
-    config.certfile = PathBuf::from("/non/existent/cert.pem");
+    let mut configuration = mock_server_configuration();
+    configuration.certfile = PathBuf::from("/non/existent/cert.pem");
 
-    let result = Reactor::start_server(command_rx, config, Arc::new(SegQueue::new()), waker);
+    let result = Reactor::start_server(command_rx, configuration, Arc::new(SegQueue::new()), waker);
 
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::NotFound));
 }
@@ -1035,10 +1120,10 @@ fn test_start_server_with_invalid_config_returns_error() {
 fn test_start_server_with_unresolvable_host_returns_error() {
     let (_command_tx, command_rx) = mpsc::unbounded_channel();
     let waker: WakerCallback = Arc::new(|| {});
-    let mut config = mock_server_config();
-    config.bind_host = "invalid host".to_owned();
+    let mut configuration = mock_server_configuration();
+    configuration.bind_host = "invalid host".to_owned();
 
-    let result = Reactor::start_server(command_rx, config, Arc::new(SegQueue::new()), waker);
+    let result = Reactor::start_server(command_rx, configuration, Arc::new(SegQueue::new()), waker);
 
     let Err(_) = result else {
         assert_eq!("err", "ok");

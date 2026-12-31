@@ -16,8 +16,7 @@ mod platform {
 
     #[inline]
     pub(super) fn write_waker(fd: usize) -> io::Result<()> {
-        let fd = RawFd::try_from(fd)
-            .map_err(|_e| Error::new(ErrorKind::InvalidInput, "sys_fd convert invalid"))?;
+        let fd = RawFd::try_from(fd).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
 
         let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
 
@@ -34,8 +33,7 @@ mod platform {
 
     #[inline]
     pub(super) fn write_waker(fd: usize) -> io::Result<()> {
-        let fd = RawSocket::try_from(fd)
-            .map_err(|_e| Error::new(ErrorKind::InvalidInput, "sys_socket convert invalid"))?;
+        let fd = RawSocket::try_from(fd).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
 
         let mut stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_socket(fd) });
 
@@ -99,7 +97,7 @@ impl WakerState {
             && let Err(e) = platform::write_waker(self.fd)
             && e.kind() != ErrorKind::WouldBlock
         {
-            debug!("rt_waker send failed err={e:?}");
+            debug!("runtime_waker send failed error={e:?}");
         }
     }
 }

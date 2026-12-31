@@ -18,10 +18,11 @@ use rustls::crypto::aws_lc_rs;
 use rustls::server::WebPkiClientVerifier;
 use rustls::version::TLS13;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tracing::debug;
 use webpki_roots::TLS_SERVER_ROOTS;
 
-use crate::common::config::{RustBaseConfig, RustClientConfig, RustServerConfig};
+use crate::common::configuration::{
+    RustBaseConfiguration, RustClientConfiguration, RustServerConfiguration,
+};
 use crate::common::constants::H3_ALPN_PROTOCOL_ID;
 use crate::tls::certificate::{self, NoCertificateVerification, ServerCertificateHashVerification};
 
@@ -43,24 +44,26 @@ static NATIVE_ROOT_CERTIFICATES: LazyLock<RootCertStore> = LazyLock::new(|| {
     store
 });
 
-pub(crate) fn build_client_config(config: &RustClientConfig) -> io::Result<QuicClientConfig> {
+pub(crate) fn build_client_configuration(
+    configuration: &RustClientConfiguration,
+) -> io::Result<QuicClientConfig> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
 
-    let builder = if !config.verify_server_certificate {
+    let builder = if !configuration.verify_server_certificate {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new(&provider)))
-    } else if let Some(server_certificate_hashes) = &config.server_certificate_hashes {
+    } else if let Some(server_certificate_hashes) = &configuration.server_certificate_hashes {
         let verifier =
             ServerCertificateHashVerification::new(server_certificate_hashes.clone(), &provider)?;
 
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
-    } else if let Some(ca_path) = &config.cafile {
+    } else if let Some(ca_path) = &configuration.cafile {
         let mut root_store = RootCertStore::empty();
         let ca_certificates = certificate::load_certificates(ca_path)?;
 
@@ -75,58 +78,63 @@ pub(crate) fn build_client_config(config: &RustClientConfig) -> io::Result<QuicC
         builder.with_root_certificates(NATIVE_ROOT_CERTIFICATES.clone())
     };
 
-    let mut crypto =
-        if let (Some(certificate_path), Some(key_path)) = (&config.certfile, &config.keyfile) {
-            let certificates = certificate::load_certificates(certificate_path)?;
-            let key = certificate::load_private_key(key_path)?;
+    let mut crypto = if let (Some(certificate_path), Some(key_path)) =
+        (&configuration.certfile, &configuration.keyfile)
+    {
+        let certificates = certificate::load_certificates(certificate_path)?;
+        let key = certificate::load_private_key(key_path)?;
 
-            builder
-                .with_client_auth_cert(certificates, key)
-                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?
-        } else {
-            builder.with_no_client_auth()
-        };
+        builder
+            .with_client_auth_cert(certificates, key)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?
+    } else {
+        builder.with_no_client_auth()
+    };
 
     crypto.alpn_protocols = vec![H3_ALPN_PROTOCOL_ID.to_vec()];
 
     let crypto = QuicCryptoClientConfig::try_from(crypto)
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
-    let mut client_config = QuicClientConfig::new(Arc::new(crypto));
-    let mut transport_config = build_transport_config(&config.base)?;
+    let mut client_configuration = QuicClientConfig::new(Arc::new(crypto));
+    let mut transport_configuration = build_transport_configuration(&configuration.base)?;
 
-    transport_config.keep_alive_interval(config.keep_alive_interval);
+    transport_configuration.keep_alive_interval(configuration.keep_alive_interval);
 
-    client_config.transport_config(Arc::new(transport_config));
+    client_configuration.transport_config(Arc::new(transport_configuration));
 
-    Ok(client_config)
+    Ok(client_configuration)
 }
 
-pub(crate) fn build_endpoint_config(config: &RustBaseConfig) -> io::Result<QuicEndpointConfig> {
-    let mut endpoint_config = QuicEndpointConfig::default();
+pub(crate) fn build_endpoint_configuration(
+    configuration: &RustBaseConfiguration,
+) -> io::Result<QuicEndpointConfig> {
+    let mut endpoint_configuration = QuicEndpointConfig::default();
 
-    let max_udp_payload_size = u16::try_from(config.max_udp_payload_size)
+    let max_udp_payload_size = u16::try_from(configuration.max_udp_payload_size)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
 
-    endpoint_config
+    endpoint_configuration
         .max_udp_payload_size(max_udp_payload_size)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
 
-    Ok(endpoint_config)
+    Ok(endpoint_configuration)
 }
 
-pub(crate) fn build_server_config(config: &RustServerConfig) -> io::Result<QuicServerConfig> {
-    let certificates = certificate::load_certificates(&config.certfile)?;
-    let key = certificate::load_private_key(&config.keyfile)?;
+pub(crate) fn build_server_configuration(
+    configuration: &RustServerConfiguration,
+) -> io::Result<QuicServerConfig> {
+    let certificates = certificate::load_certificates(&configuration.certfile)?;
+    let key = certificate::load_private_key(&configuration.keyfile)?;
 
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
 
-    let mut crypto = if config.verify_client_certificate {
+    let mut crypto = if configuration.verify_client_certificate {
         let mut root_store = RootCertStore::empty();
 
-        if let Some(ca_path) = &config.cafile {
+        if let Some(ca_path) = &configuration.cafile {
             let ca_certificates = certificate::load_certificates(ca_path)?;
 
             for certificate in ca_certificates {
@@ -138,7 +146,7 @@ pub(crate) fn build_server_config(config: &RustServerConfig) -> io::Result<QuicS
 
         let verifier_builder =
             WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider);
-        let verifier_builder = if config.require_client_certificate {
+        let verifier_builder = if configuration.require_client_certificate {
             verifier_builder
         } else {
             verifier_builder.allow_unauthenticated()
@@ -162,71 +170,73 @@ pub(crate) fn build_server_config(config: &RustServerConfig) -> io::Result<QuicS
 
     let crypto = QuicCryptoServerConfig::try_from(crypto)
         .map_err(|e| Error::new(ErrorKind::Unsupported, e))?;
-    let mut server_config = QuicServerConfig::with_crypto(Arc::new(crypto));
-    let transport_config = build_transport_config(&config.base)?;
+    let mut server_configuration = QuicServerConfig::with_crypto(Arc::new(crypto));
+    let transport_configuration = build_transport_configuration(&configuration.base)?;
 
-    server_config.transport_config(Arc::new(transport_config));
+    server_configuration.transport_config(Arc::new(transport_configuration));
 
-    Ok(server_config)
+    Ok(server_configuration)
 }
 
-fn build_transport_config(base_config: &RustBaseConfig) -> io::Result<QuicTransportConfig> {
-    let mut config = QuicTransportConfig::default();
+fn build_transport_configuration(
+    base_configuration: &RustBaseConfiguration,
+) -> io::Result<QuicTransportConfig> {
+    let mut configuration = QuicTransportConfig::default();
 
-    match base_config.congestion_control_algorithm.as_str() {
+    match base_configuration.congestion_control_algorithm.as_str() {
         "bbr" => {
-            config.congestion_controller_factory(Arc::new(QuicBbrConfig::default()));
+            configuration.congestion_controller_factory(Arc::new(QuicBbrConfig::default()));
         }
         "cubic" => {
-            config.congestion_controller_factory(Arc::new(QuicCubicConfig::default()));
+            configuration.congestion_controller_factory(Arc::new(QuicCubicConfig::default()));
         }
         "reno" => {
-            config.congestion_controller_factory(Arc::new(QuicNewRenoConfig::default()));
+            configuration.congestion_controller_factory(Arc::new(QuicNewRenoConfig::default()));
         }
-        unknown => {
-            debug!("cfg_congestion_control_algorithm validate invalid actual={unknown}");
+        _ => {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "cfg_congestion_control_algorithm validate invalid",
+                "configuration_congestion_control_algorithm validate invalid",
             ));
         }
     }
 
-    config.datagram_send_buffer_size(
-        usize::try_from(base_config.datagram_send_buffer_size).unwrap_or(usize::MAX),
+    configuration.datagram_send_buffer_size(
+        usize::try_from(base_configuration.datagram_send_buffer_size).unwrap_or(usize::MAX),
     );
 
-    config.initial_rtt(base_config.initial_rtt);
+    configuration.initial_rtt(base_configuration.initial_rtt);
 
-    let max_streams_bidi = QuicVarInt::try_from(base_config.max_streams_bidi)
+    let max_streams_bidi = QuicVarInt::try_from(base_configuration.max_streams_bidi)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-    config.max_concurrent_bidi_streams(max_streams_bidi);
+    configuration.max_concurrent_bidi_streams(max_streams_bidi);
 
-    let max_streams_uni = QuicVarInt::try_from(base_config.max_streams_uni)
+    let max_streams_uni = QuicVarInt::try_from(base_configuration.max_streams_uni)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-    config.max_concurrent_uni_streams(max_streams_uni);
+    configuration.max_concurrent_uni_streams(max_streams_uni);
 
-    let max_idle_timeout = QuicIdleTimeout::try_from(base_config.max_idle_timeout)
+    let max_idle_timeout = QuicIdleTimeout::try_from(base_configuration.max_idle_timeout)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-    config.max_idle_timeout(Some(max_idle_timeout));
+    configuration.max_idle_timeout(Some(max_idle_timeout));
 
-    let max_send_udp_payload_size = u16::try_from(base_config.max_send_udp_payload_size)
+    let max_send_udp_payload_size = u16::try_from(base_configuration.max_send_udp_payload_size)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-    let mut mtu_discovery_config = QuicMtuDiscoveryConfig::default();
-    mtu_discovery_config.upper_bound(max_send_udp_payload_size);
-    config.mtu_discovery_config(Some(mtu_discovery_config));
+    let mut mtu_discovery_configuration = QuicMtuDiscoveryConfig::default();
+    mtu_discovery_configuration.upper_bound(max_send_udp_payload_size);
+    configuration.mtu_discovery_config(Some(mtu_discovery_configuration));
 
-    let connection_receive_window = QuicVarInt::try_from(base_config.connection_receive_window)
+    let connection_receive_window =
+        QuicVarInt::try_from(base_configuration.connection_receive_window)
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+    configuration.receive_window(connection_receive_window);
+
+    configuration.send_window(base_configuration.connection_send_window);
+
+    let stream_receive_window = QuicVarInt::try_from(base_configuration.stream_receive_window)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-    config.receive_window(connection_receive_window);
+    configuration.stream_receive_window(stream_receive_window);
 
-    config.send_window(base_config.connection_send_window);
-
-    let stream_receive_window = QuicVarInt::try_from(base_config.stream_receive_window)
-        .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
-    config.stream_receive_window(stream_receive_window);
-
-    Ok(config)
+    Ok(configuration)
 }
 
 #[cfg(test)]

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 __all__: list[str] = [
     "Address",
+    "ApplicationErrorCode",
     "Buffer",
-    "CommandId",
     "ConnectionHandle",
     "ConnectionState",
-    "ErrorCode",
+    "ConnectionTermination",
     "Headers",
     "SessionId",
     "SessionState",
@@ -22,14 +22,12 @@ from enum import StrEnum
 
 type Address = tuple[str, int] | tuple[str, int, int, int]
 """Socket address of an endpoint."""
+type ApplicationErrorCode = int
+"""Unsigned 32-bit WebTransport application error code."""
 type Buffer = bytes | bytearray | memoryview
 """Bytes-like object."""
-type CommandId = int
-"""Identifier correlating a command with its result."""
 type ConnectionHandle = int
 """Identifier of a connection within its endpoint."""
-type ErrorCode = int
-"""Numeric error code."""
 type Headers = dict[str | bytes, str | bytes] | list[tuple[str | bytes, str | bytes]]
 """HTTP fields as a mapping or a list of name-value pairs."""
 type SessionId = int
@@ -46,6 +44,16 @@ class ConnectionState(StrEnum):
     CONNECTED = "connected"
     CONNECTING = "connecting"
     HANDSHAKING = "handshaking"
+
+
+class ConnectionTermination(StrEnum):
+    """Enumeration of the ways a connection terminates."""
+
+    IDLE_TIMEOUT = "idle_timeout"
+    LOCAL_CLOSE = "local_close"
+    PEER_CLOSE = "peer_close"
+    STATELESS_RESET = "stateless_reset"
+    VERSION_NEGOTIATION = "version_negotiation"
 
 
 class SessionState(StrEnum):

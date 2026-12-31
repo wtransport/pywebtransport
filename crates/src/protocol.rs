@@ -12,4 +12,4 @@ mod h3;
 mod qpack;
 mod session;
 mod stream;
-mod utils;
+mod utilities;

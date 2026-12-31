@@ -1,27 +1,29 @@
 //! Unit tests for the `crate::protocol::engine` module.
 
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
 use rstest::{fixture, rstest};
 
 use super::*;
 use crate::common::constants::{
-    ERR_H3_GENERAL_PROTOCOL_ERROR, ERR_H3_MESSAGE_ERROR, ERR_H3_NO_ERROR, ERR_H3_REQUEST_CANCELLED,
-    ERR_H3_REQUEST_REJECTED, ERR_LIB_CONNECTION_STATE_ERROR, ERR_LIB_SESSION_STATE_ERROR,
-    ERR_LIB_STREAM_STATE_ERROR, ERR_WT_ALPN_ERROR, ERR_WT_BUFFERED_STREAM_REJECTED,
+    ERR_H3_GENERAL_PROTOCOL_ERROR, ERR_H3_GREASE, ERR_H3_MESSAGE_ERROR, ERR_H3_REQUEST_CANCELLED,
+    ERR_H3_REQUEST_REJECTED, ERR_WT_ALPN_ERROR, ERR_WT_BUFFERED_STREAM_REJECTED,
     ERR_WT_REQUIREMENTS_NOT_MET, ERR_WT_SESSION_GONE, H3_FRAME_TYPE_SETTINGS,
     H3_STREAM_TYPE_CONTROL, SETTINGS_ENABLE_CONNECT_PROTOCOL, SETTINGS_H3_DATAGRAM,
     SETTINGS_WT_ENABLED,
 };
-use crate::common::types::ErrorSource;
+use crate::common::types::ConnectionTermination;
 use crate::protocol::connection::{ConnectionEvent, EarlyEventParameters};
-use crate::protocol::events::{CommandResult, Effect, ProtocolEvent};
+use crate::protocol::events::{
+    CommandError, CommandResult, ConnectionError, Effect, ProtocolEvent,
+};
 use crate::protocol::h3::{H3, H3Capsule, H3Settings};
 use crate::protocol::session::SessionEvent;
 use crate::protocol::stream::StreamEvent;
-use crate::protocol::utils;
+use crate::protocol::utilities;
 
 fn accept_session(engine: &mut WebTransportEngine) {
-    let mut client_engine = create_test_engine(Some("localhost".into()));
     let headers = vec![
         (
             Bytes::from_static(b":method"),
@@ -38,7 +40,7 @@ fn accept_session(engine: &mut WebTransportEngine) {
             Bytes::from_static(b"webtransport-h3"),
         ),
     ];
-    let request_effects = client_engine.h3.send_headers(0, &headers, false);
+    let request_effects = H3::send_headers(0, &headers, false);
     let mut request = BytesMut::new();
     for effect in request_effects {
         if let Effect::SendQuicStreamData { data, .. } = effect {
@@ -148,12 +150,11 @@ fn create_test_engine(authority: Option<String>) -> WebTransportEngine {
         max_pending_streams: 10,
         max_sessions: 10,
         max_streams_bidi: 100,
-        max_write_buffer_size: 1024 * 1024,
         pending_datagram_ttl: None,
         session_receive_window: 4 * 1024 * 1024,
     };
 
-    WebTransportEngine::new(42, authority, parameters)
+    WebTransportEngine::new(42, authority, parameters, 0)
 }
 
 #[fixture]
@@ -279,16 +280,16 @@ fn test_client_receives_settings_via_raw_data(mut fixture_engine_client: WebTran
         SETTINGS_H3_DATAGRAM,
         SETTINGS_WT_ENABLED,
     ] {
-        utils::write_varint(&mut payload, identifier);
-        utils::write_varint(&mut payload, 1);
+        utilities::write_varint(&mut payload, identifier);
+        utilities::write_varint(&mut payload, 1);
     }
     let mut frame = BytesMut::new();
-    utils::write_varint(&mut frame, H3_FRAME_TYPE_SETTINGS);
-    utils::write_varint(&mut frame, payload.len() as u64);
+    utilities::write_varint(&mut frame, H3_FRAME_TYPE_SETTINGS);
+    utilities::write_varint(&mut frame, payload.len() as u64);
     frame.extend_from_slice(&payload);
 
     let mut stream_type = BytesMut::new();
-    utils::write_varint(&mut stream_type, H3_STREAM_TYPE_CONTROL);
+    utilities::write_varint(&mut stream_type, H3_STREAM_TYPE_CONTROL);
     fixture_engine_client.handle_event(ProtocolEvent::QuicStreamReceived { stream_id: 3 }, 0.0);
     fixture_engine_client.handle_event(
         ProtocolEvent::QuicStreamDataReceived {
@@ -397,7 +398,7 @@ fn test_client_settings_before_connection_established_replays_pending_user_event
 }
 
 #[rstest]
-fn test_connection_close_event_fails_pending_user_events(
+fn test_connection_close_event_replays_pending_user_events(
     mut fixture_engine_client: WebTransportEngine,
 ) {
     let create_stream_event = ProtocolEvent::UserCreateStream {
@@ -425,30 +426,24 @@ fn test_connection_close_event_fails_pending_user_events(
 
     let effects = fixture_engine_client.handle_event(close_event, 1.0);
 
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::CloseQuicConnection { .. }))
-    );
-
-    let failures = effects
-        .iter()
-        .filter(|effect| {
-            matches!(
-                effect,
-                Effect::FailUserCommand {
-                    source: ErrorSource::Connection,
-                    ..
-                }
-            )
-        })
-        .count();
-    assert_eq!(failures, 2);
     assert!(fixture_engine_client.pending_user_events.is_empty());
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::CloseQuicConnection { .. },
+            Effect::CompleteUserCommand { command_id: 4, .. },
+            Effect::ReturnUserCommand { command_id: 1 },
+            Effect::FailUserCommand {
+                command_id: 2,
+                error: CommandError::ConnectionTerminated { error: Some(_) },
+                ..
+            }
+        ]
+    ));
 }
 
 #[rstest]
-fn test_fail_pending_user_events_on_connection_closed(
+fn test_connection_closed_event_replays_pending_user_events(
     mut fixture_engine_client: WebTransportEngine,
 ) {
     let create_event = ProtocolEvent::UserCreateSession {
@@ -460,8 +455,12 @@ fn test_fail_pending_user_events_on_connection_closed(
     fixture_engine_client.handle_event(create_event, 0.0);
 
     let closed_event = ProtocolEvent::QuicConnectionClosed {
-        error_code: 0,
-        reason: "Stop".into(),
+        error: Arc::new(ConnectionError {
+            h3_error_code: Some(0),
+            quic_error_code: None,
+            reason: Some("Stop".into()),
+            termination: ConnectionTermination::PeerClose,
+        }),
     };
     let effects = fixture_engine_client.handle_event(closed_event, 1.0);
 
@@ -471,10 +470,9 @@ fn test_fail_pending_user_events_on_connection_closed(
         matches!(
             effect,
             Effect::FailUserCommand {
-                error_code: Some(error_code),
-                source: ErrorSource::Connection,
+                error: CommandError::ConnectionTerminated { error: Some(_) },
                 ..
-            } if *error_code == ERR_LIB_CONNECTION_STATE_ERROR
+            }
         )
     });
     assert!(has_fail);
@@ -486,8 +484,12 @@ fn test_handle_connection_established_unexpected_state(
 ) {
     fixture_engine_server.handle_event(
         ProtocolEvent::QuicConnectionClosed {
-            error_code: 0,
-            reason: "".into(),
+            error: Arc::new(ConnectionError {
+                h3_error_code: Some(0),
+                quic_error_code: None,
+                reason: Some("".into()),
+                termination: ConnectionTermination::PeerClose,
+            }),
         },
         0.0,
     );
@@ -630,7 +632,7 @@ fn test_handle_h3_headers_aborted_session_not_resumed(
                 ..
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -798,7 +800,7 @@ fn test_handle_quic_request_stream_ended_closes_session(
                 ..
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             },
@@ -913,7 +915,7 @@ fn test_handle_quic_stream_abort_delegates_to_stream(
                 stream_id: 1,
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 1,
             }
         ]
@@ -1014,11 +1016,7 @@ fn test_handle_quic_stream_blocked_webtransport_stream_session_not_found(
 
     assert!(matches!(
         effects.as_slice(),
-        [Effect::FailUserCommand {
-            command_id: 100,
-            error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
-            ..
-        }]
+        [Effect::ReturnUserCommand { command_id: 100 }]
     ));
 }
 
@@ -1157,7 +1155,7 @@ fn test_handle_quic_stream_created_request_stream_rejected_after_goaway(
                 ..
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -1189,12 +1187,9 @@ fn test_handle_quic_stream_created_webtransport_stream_session_not_found(
                 error_code: ERR_WT_SESSION_GONE,
                 stream_id: 4,
             },
-            Effect::FailUserCommand {
-                command_id: 100,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
-                ..
-            },
+            Effect::ReturnUserCommand { command_id: 100 },
             Effect::SendQuicStreamData {
+                command_id: None,
                 data,
                 end_stream: false,
                 stream_id: 4,
@@ -1241,7 +1236,7 @@ fn test_handle_quic_stream_data_acknowledged_closes_stream(
                 stream_id: 3,
             },
             Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
+                event: StreamEvent::Closed { .. },
                 stream_id: 3,
             }
         ]
@@ -1279,6 +1274,52 @@ fn test_handle_quic_stream_data_acknowledged_marks_request_stream_send_terminal(
 }
 
 #[rstest]
+fn test_handle_quic_stream_data_blocked_resumes_on_unblocked(
+    mut fixture_engine_server: WebTransportEngine,
+) {
+    accept_session(&mut fixture_engine_server);
+    fixture_engine_server.handle_event(
+        ProtocolEvent::QuicStreamCreated {
+            command_id: Some(2),
+            is_unidirectional: false,
+            session_id: Some(0),
+            stream_id: 1,
+        },
+        1.0,
+    );
+    fixture_engine_server.handle_event(
+        ProtocolEvent::UserWriteStream {
+            command_id: 3,
+            data: Bytes::from_static(b"data"),
+            end_stream: false,
+            stream_id: 1,
+        },
+        1.0,
+    );
+
+    let blocked_effects = fixture_engine_server.handle_event(
+        ProtocolEvent::QuicStreamDataBlocked {
+            stream_id: 1,
+            unsent_length: 3,
+        },
+        1.0,
+    );
+    let effects = fixture_engine_server
+        .handle_event(ProtocolEvent::QuicStreamDataUnblocked { stream_id: 1 }, 1.0);
+
+    assert!(blocked_effects.is_empty());
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SendQuicStreamData {
+            command_id: Some(3),
+            data,
+            end_stream: false,
+            stream_id: 1,
+        }] if data.as_ref() == b"ata"
+    ));
+}
+
+#[rstest]
 fn test_handle_quic_stream_data_sent_finishes_write(mut fixture_engine_server: WebTransportEngine) {
     accept_session(&mut fixture_engine_server);
     fixture_engine_server.handle_event(
@@ -1306,6 +1347,7 @@ fn test_handle_quic_stream_data_sent_finishes_write(mut fixture_engine_server: W
     assert!(matches!(
         write_effects.as_slice(),
         [Effect::SendQuicStreamData {
+            command_id: Some(3),
             data,
             end_stream: false,
             stream_id: 1,
@@ -1379,10 +1421,13 @@ fn test_handle_quic_stream_received_delivers_data(mut fixture_engine_server: Web
     ));
     assert!(matches!(
         data_effects.as_slice(),
-        [Effect::CompleteUserCommand {
-            command_id: 2,
-            result: CommandResult::StreamData(data),
-        }] if data.as_ref() == b"hello"
+        [
+            Effect::CompleteUserCommand {
+                command_id: 2,
+                result: CommandResult::StreamData(data),
+            },
+            Effect::ReceiveQuicResetStream { stream_id: 4 }
+        ] if data.as_ref() == b"hello"
     ));
 }
 
@@ -1436,12 +1481,11 @@ fn test_handle_user_cancel_create_session_command_fails_blocked_command(
         [
             Effect::FailUserCommand {
                 command_id: 100,
-                error_code: None,
+                error: CommandError::Cancelled,
                 reason,
-                source: ErrorSource::Connection,
             },
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 reason: None,
                 timeout: None,
             }
@@ -1474,9 +1518,8 @@ fn test_handle_user_cancel_create_session_command_fails_pending_user_event(
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 100,
-            error_code: None,
+            error: CommandError::Cancelled,
             reason,
-            source: ErrorSource::Connection,
         }] if reason == "wt_session create failed"
     ));
 }
@@ -1521,9 +1564,8 @@ fn test_handle_user_cancel_create_stream_command_fails_blocked_command(
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 2,
-            error_code: None,
+            error: CommandError::Cancelled,
             reason,
-            source: ErrorSource::Session,
         }] if reason == "wt_stream create failed"
     ));
     assert!(matches!(
@@ -1570,9 +1612,8 @@ fn test_handle_user_cancel_create_stream_command_fails_pending_user_event(
         effects.as_slice(),
         [Effect::FailUserCommand {
             command_id: 101,
-            error_code: None,
+            error: CommandError::Cancelled,
             reason,
-            source: ErrorSource::Connection,
         }] if reason == "wt_stream create failed"
     ));
 }
@@ -1616,6 +1657,7 @@ fn test_handle_user_drain_connection_encodes_h3_frames(
         effects.as_slice(),
         [
             Effect::SendQuicStreamData {
+                command_id: None,
                 data: goaway_frame,
                 end_stream: false,
                 stream_id: 3,
@@ -1712,6 +1754,19 @@ fn test_handle_user_get_peer_certificates_requests_tls_peer_certificates(
 }
 
 #[rstest]
+fn test_handle_user_get_remote_address_requests_quic_remote_address(
+    mut fixture_engine_server: WebTransportEngine,
+) {
+    let effects = fixture_engine_server
+        .handle_event(ProtocolEvent::UserGetRemoteAddress { command_id: 1 }, 0.0);
+
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::GetQuicRemoteAddress { command_id: 1 }]
+    ));
+}
+
+#[rstest]
 fn test_handle_user_passthrough_events(mut fixture_engine_server: WebTransportEngine) {
     let events = vec![
         ProtocolEvent::UserAcceptSession {
@@ -1791,18 +1846,15 @@ fn test_handle_user_passthrough_events(mut fixture_engine_server: WebTransportEn
         assert!(!effects.is_empty());
     }
 
-    let diagnose_failure_event = ProtocolEvent::UserGetStreamDiagnostics {
+    let diagnose_event = ProtocolEvent::UserGetStreamDiagnostics {
         command_id: 99,
         stream_id: 999,
     };
-    let effects = fixture_engine_server.handle_event(diagnose_failure_event, 0.0);
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::FailUserCommand {
-            source: ErrorSource::Stream,
-            ..
-        }
-    )));
+    let effects = fixture_engine_server.handle_event(diagnose_event, 0.0);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ReturnUserCommand { command_id: 99 }]
+    ));
 }
 
 #[rstest]
@@ -1853,12 +1905,12 @@ fn test_internal_close_connection(mut fixture_engine_client: WebTransportEngine)
         effects.as_slice(),
         [
             Effect::CloseQuicConnection {
-                error_code: ERR_H3_NO_ERROR,
+                error_code: ERR_H3_GREASE,
                 ..
             },
             Effect::FailUserCommand {
                 command_id: 100,
-                error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                error: CommandError::ConnectionTerminated { error: Some(_) },
                 ..
             }
         ]
@@ -1941,6 +1993,8 @@ fn test_server_immediate_actions(mut fixture_engine_server: WebTransportEngine) 
 
 #[rstest]
 #[case::read(ProtocolEvent::UserReadStream { command_id: 1, max_size: 10, stream_id: 999 })]
+#[case::reset(ProtocolEvent::UserResetStream { command_id: 1, error_code: 0, stream_id: 999 })]
+#[case::stop(ProtocolEvent::UserStopStream { command_id: 1, error_code: 0, stream_id: 999 })]
 #[case::write(ProtocolEvent::UserWriteStream { command_id: 1, data: Bytes::new(), end_stream: false, stream_id: 999 })]
 fn test_user_stream_actions_not_found(
     mut fixture_engine_server: WebTransportEngine,
@@ -1948,17 +2002,10 @@ fn test_user_stream_actions_not_found(
 ) {
     let effects = fixture_engine_server.handle_event(event, 0.0);
 
-    let has_fail = effects.iter().any(|effect| {
-        matches!(
-            effect,
-            Effect::FailUserCommand {
-                error_code: Some(error_code),
-                source: ErrorSource::Stream,
-                ..
-            } if *error_code == ERR_LIB_STREAM_STATE_ERROR
-        )
-    });
-    assert!(has_fail);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::ReturnUserCommand { command_id: 1 }]
+    ));
 }
 
 #[rstest]
@@ -2039,37 +2086,10 @@ fn test_user_stream_operations_success(mut fixture_engine_server: WebTransportEn
     for event in operations {
         let effects = fixture_engine_server.handle_event(event, 0.0);
 
-        let stream_error = effects.iter().any(|effect| {
-            matches!(
-                effect,
-                Effect::FailUserCommand {
-                    error_code: Some(error_code),
-                    source: ErrorSource::Stream,
-                    ..
-                } if *error_code == ERR_LIB_STREAM_STATE_ERROR
-            )
-        });
-
-        assert!(!stream_error);
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::FailUserCommand { .. } | Effect::ReturnUserCommand { .. }
+        )));
         assert!(!effects.is_empty());
     }
-}
-
-#[rstest]
-#[case::end_stream(ProtocolEvent::UserWriteStream { command_id: 1, data: Bytes::new(), end_stream: true, stream_id: 999 })]
-#[case::reset(ProtocolEvent::UserResetStream { command_id: 1, error_code: 0, stream_id: 999 })]
-#[case::stop(ProtocolEvent::UserStopStream { command_id: 1, error_code: 0, stream_id: 999 })]
-fn test_user_stream_terminations_not_found(
-    mut fixture_engine_server: WebTransportEngine,
-    #[case] event: ProtocolEvent,
-) {
-    let effects = fixture_engine_server.handle_event(event, 0.0);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::CompleteUserCommand {
-            command_id: 1,
-            result: CommandResult::None,
-        }]
-    ));
 }

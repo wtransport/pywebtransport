@@ -7,8 +7,13 @@ import sys
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from pywebtransport import ClientConfig, ConnectionError, StreamError, TimeoutError, WebTransportClient
-from pywebtransport.utils import init_tracing
+from pywebtransport import (
+    ClientConfiguration,
+    WebTransportClient,
+    WebTransportConnectionError,
+    WebTransportStreamError,
+    initialize_tracing,
+)
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -18,7 +23,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_simple_stream")
 
@@ -28,10 +33,10 @@ async def test_stream_creation() -> bool:
     logger.info("Test 02A: Stream Creation")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             logger.info("Connecting to %s...", SERVER_URL)
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
@@ -47,10 +52,10 @@ async def test_stream_creation() -> bool:
                 logger.info("Stream closed")
                 logger.info("SUCCESS: Stream creation succeeded")
                 return True
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Connection failed: %s", e, exc_info=True)
         return False
-    except StreamError as e:
+    except WebTransportStreamError as e:
         logger.error("FAILURE: Stream creation failed: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -63,10 +68,10 @@ async def test_simple_echo() -> bool:
     logger.info("Test 02B: Simple Echo")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
@@ -89,7 +94,7 @@ async def test_simple_echo() -> bool:
                     logger.error("   - Expected: %r", expected_response)
                     logger.error("   - Received: %r", response_data)
                     return False
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -102,10 +107,10 @@ async def test_multiple_messages() -> bool:
     logger.info("Test 02C: Multiple Messages")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 messages = [b"Message 1", b"Message 2", b"Message 3"]
@@ -132,7 +137,7 @@ async def test_multiple_messages() -> bool:
                 else:
                     logger.error("FAILURE: Only %d/%d messages were successful", success_count, len(messages))
                     return False
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:

@@ -1,24 +1,23 @@
 """Configuration and fixtures for pywebtransport integration tests."""
 
 import hashlib
-import socket
 import ssl
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Final, cast
+from typing import Final
 
 import pytest
 
-from pywebtransport import ClientConfig, ServerConfig, WebTransportClient, WebTransportServer, WebTransportSession
-from pywebtransport.utils import generate_certificate
+from pywebtransport import (
+    ClientConfiguration,
+    ServerConfiguration,
+    WebTransportClient,
+    WebTransportServer,
+    WebTransportSession,
+    generate_certificate,
+)
 
 CERTIFICATE_HOST: Final[str] = "localhost"
-
-
-def find_free_port() -> int:
-    with socket.socket(family=socket.AF_INET, type=socket.SOCK_STREAM) as probe_socket:
-        probe_socket.bind(("127.0.0.1", 0))
-        return cast(int, probe_socket.getsockname()[1])
 
 
 @pytest.fixture(scope="session")
@@ -41,8 +40,8 @@ def certificates_directory(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture
-async def client(client_config: ClientConfig) -> AsyncGenerator[WebTransportClient, None]:
-    async with WebTransportClient(config=client_config) as client:
+async def client(client_configuration: ClientConfiguration) -> AsyncGenerator[WebTransportClient, None]:
+    async with WebTransportClient(configuration=client_configuration) as client:
         yield client
 
 
@@ -53,8 +52,8 @@ def client_certificate(certificates_directory: Path) -> bytes:
 
 
 @pytest.fixture
-def client_certificate_config(certificates_directory: Path) -> ClientConfig:
-    return ClientConfig(
+def client_certificate_configuration(certificates_directory: Path) -> ClientConfiguration:
+    return ClientConfiguration(
         certfile=str(certificates_directory / f"{CERTIFICATE_HOST}_client.crt"),
         keyfile=str(certificates_directory / f"{CERTIFICATE_HOST}_client.key"),
         verify_mode=ssl.CERT_NONE,
@@ -62,8 +61,8 @@ def client_certificate_config(certificates_directory: Path) -> ClientConfig:
 
 
 @pytest.fixture
-def client_config(request: pytest.FixtureRequest) -> ClientConfig:
-    return ClientConfig(verify_mode=ssl.CERT_NONE, **getattr(request, "param", {}))
+def client_configuration(request: pytest.FixtureRequest) -> ClientConfiguration:
+    return ClientConfiguration(verify_mode=ssl.CERT_NONE, **getattr(request, "param", {}))
 
 
 @pytest.fixture
@@ -79,9 +78,9 @@ async def connecting_sessions(
 
 
 @pytest.fixture
-async def server(server_config: ServerConfig) -> AsyncGenerator[WebTransportServer, None]:
-    async with WebTransportServer(config=server_config) as server:
-        await server.listen(host="127.0.0.1", port=find_free_port())
+async def server(server_configuration: ServerConfiguration) -> AsyncGenerator[WebTransportServer, None]:
+    async with WebTransportServer(configuration=server_configuration) as server:
+        await server.listen(host="127.0.0.1", port=0)
         yield server
 
 
@@ -97,8 +96,8 @@ def server_certificate_hash(server_certificate: bytes) -> bytes:
 
 
 @pytest.fixture
-def server_config(request: pytest.FixtureRequest, certificates_directory: Path) -> ServerConfig:
-    return ServerConfig(
+def server_configuration(request: pytest.FixtureRequest, certificates_directory: Path) -> ServerConfiguration:
+    return ServerConfiguration(
         cafile=str(certificates_directory / f"{CERTIFICATE_HOST}_client_ca.crt"),
         certfile=str(certificates_directory / f"{CERTIFICATE_HOST}.crt"),
         keyfile=str(certificates_directory / f"{CERTIFICATE_HOST}.key"),

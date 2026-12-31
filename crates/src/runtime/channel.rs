@@ -4,10 +4,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crossbeam_queue::SegQueue;
-use quinn_proto::ConnectionHandle as QuicConnectionHandle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::common::types::CommandId;
+use crate::common::types::{CommandId, ConnectionHandle};
 use crate::protocol::events::ProtocolEvent;
 use crate::transport::endpoint::TransportEvent;
 
@@ -49,16 +48,16 @@ pub(crate) enum RuntimeCommand {
         server_name: String,
     },
     ProtocolEvent {
-        command_id: CommandId,
+        command_id: Option<CommandId>,
         event: ProtocolEvent,
-        handle: QuicConnectionHandle,
+        handle: ConnectionHandle,
     },
     ShutdownReactor,
 }
 
 #[derive(Debug)]
 pub(crate) enum RuntimeEvent {
-    ReactorShutdown,
+    ReactorShutdown { is_panicking: bool },
     TransportEvent(TransportEvent),
 }
 

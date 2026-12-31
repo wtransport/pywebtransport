@@ -1,16 +1,16 @@
 //! FFI bindings for the endpoint.
 
 use std::fmt::{self, Debug, Formatter};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
-use quinn_proto::ConnectionHandle as QuicConnectionHandle;
 
-use crate::common::config::{RustClientConfig, RustServerConfig};
+use crate::common::configuration::{RustClientConfiguration, RustServerConfiguration};
 use crate::ffi::types;
 use crate::ffi::waker::PyWaker;
 use crate::protocol::events::ProtocolEvent;
@@ -34,10 +34,10 @@ struct PyEndpoint {
 #[pymethods]
 impl PyEndpoint {
     #[new]
-    #[pyo3(signature = (*, config, is_client, waker))]
+    #[pyo3(signature = (*, configuration, is_client, waker))]
     fn new(
         py: Python<'_>,
-        config: &Bound<'_, PyAny>,
+        configuration: &Bound<'_, PyAny>,
         is_client: bool,
         waker: &PyWaker,
     ) -> PyResult<Self> {
@@ -51,14 +51,24 @@ impl PyEndpoint {
         let waker_callback = waker.clone_waker_callback();
 
         let (reactor_thread, local_addresses) = if is_client {
-            let config = RustClientConfig::try_from(config)?;
+            let configuration = RustClientConfiguration::try_from(configuration)?;
 
-            py.detach(move || Reactor::start_client(command_rx, config, event_tx, waker_callback))?
+            py.detach(move || {
+                Reactor::start_client(command_rx, configuration, event_tx, waker_callback)
+            })
         } else {
-            let config = RustServerConfig::try_from(config)?;
+            let configuration = RustServerConfiguration::try_from(configuration)?;
 
-            py.detach(move || Reactor::start_server(command_rx, config, event_tx, waker_callback))?
-        };
+            py.detach(move || {
+                Reactor::start_server(command_rx, configuration, event_tx, waker_callback)
+            })
+        }
+        .map_err(|e| match e.kind() {
+            ErrorKind::InvalidInput if e.raw_os_error().is_none() => {
+                PyValueError::new_err(e.to_string())
+            }
+            _ => e.into(),
+        })?;
 
         Ok(Self {
             command_tx,
@@ -69,12 +79,10 @@ impl PyEndpoint {
     }
 
     #[pyo3(signature = (*, command_id))]
-    fn cancel_create_connection_command(&self, command_id: u64) -> PyResult<()> {
+    fn cancel_create_connection_command(&self, command_id: u64) {
         self.command_tx
             .send(RuntimeCommand::CancelCreateConnectionCommand { command_id })
-            .map_err(|e| PyRuntimeError::new_err(format!("rt_event send failed err={e}")))?;
-
-        Ok(())
+            .ok();
     }
 
     #[pyo3(signature = ())]
@@ -112,7 +120,7 @@ impl PyEndpoint {
                 remote_addresses,
                 server_name,
             })
-            .map_err(|e| PyRuntimeError::new_err(format!("rt_event send failed err={e}")))?;
+            .ok();
 
         Ok(())
     }
@@ -120,12 +128,11 @@ impl PyEndpoint {
     #[pyo3(signature = (*, handle, command_id, event))]
     fn handle_protocol_event(
         &self,
-        handle: usize,
-        command_id: u64,
+        handle: u64,
+        command_id: Option<u64>,
         event: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let event: ProtocolEvent = event.extract()?;
-        let handle = QuicConnectionHandle(handle);
 
         self.command_tx
             .send(RuntimeCommand::ProtocolEvent {
@@ -133,12 +140,12 @@ impl PyEndpoint {
                 event,
                 handle,
             })
-            .map_err(|e| PyRuntimeError::new_err(format!("rt_event send failed err={e}")))?;
+            .ok();
 
         Ok(())
     }
 
-    #[pyo3(name = "get_local_addresses", signature = ())]
+    #[getter]
     fn local_addresses<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let py_local_addresses = PyList::empty(py);
 
@@ -158,6 +165,14 @@ impl PyEndpoint {
         }
 
         Ok(runtime_events)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (*, event))]
+    fn validate_protocol_event(event: &Bound<'_, PyAny>) -> PyResult<()> {
+        event.extract::<ProtocolEvent>()?;
+
+        Ok(())
     }
 }
 

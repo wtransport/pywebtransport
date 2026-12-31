@@ -1,4 +1,4 @@
-//! Unit tests for the `crate::protocol::utils` module.
+//! Unit tests for the `crate::protocol::utilities` module.
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -7,8 +7,18 @@ use bytes::{Buf, Bytes, BytesMut};
 use rstest::rstest;
 
 use super::*;
-use crate::common::constants::ERR_WT_APPLICATION_ERROR_FIRST;
-use crate::common::types::ErrorCode;
+use crate::common::constants::{
+    ERR_H3_CLOSED_CRITICAL_STREAM, ERR_H3_CONNECT_ERROR, ERR_H3_DATAGRAM_ERROR,
+    ERR_H3_EXCESSIVE_LOAD, ERR_H3_FRAME_ERROR, ERR_H3_FRAME_UNEXPECTED,
+    ERR_H3_GENERAL_PROTOCOL_ERROR, ERR_H3_ID_ERROR, ERR_H3_INTERNAL_ERROR, ERR_H3_MESSAGE_ERROR,
+    ERR_H3_MISSING_SETTINGS, ERR_H3_NO_ERROR, ERR_H3_REQUEST_CANCELLED, ERR_H3_REQUEST_INCOMPLETE,
+    ERR_H3_REQUEST_REJECTED, ERR_H3_SETTINGS_ERROR, ERR_H3_STREAM_CREATION_ERROR,
+    ERR_H3_VERSION_FALLBACK, ERR_QPACK_DECODER_STREAM_ERROR, ERR_QPACK_DECOMPRESSION_FAILED,
+    ERR_QPACK_ENCODER_STREAM_ERROR, ERR_WT_ALPN_ERROR, ERR_WT_APPLICATION_ERROR_FIRST,
+    ERR_WT_BUFFERED_STREAM_REJECTED, ERR_WT_FLOW_CONTROL_ERROR, ERR_WT_REQUIREMENTS_NOT_MET,
+    ERR_WT_SESSION_GONE,
+};
+use crate::common::types::{ApplicationErrorCode, H3ErrorCode};
 
 #[rstest]
 #[case(ERR_WT_APPLICATION_ERROR_FIRST - 1, None)]
@@ -17,8 +27,8 @@ use crate::common::types::ErrorCode;
 #[case(ERR_WT_APPLICATION_ERROR_FIRST + 30, None)]
 #[case(ERR_WT_APPLICATION_ERROR_FIRST + 31, Some(30))]
 fn test_application_error_code_mapping_logic(
-    #[case] error_code: ErrorCode,
-    #[case] expected: Option<u32>,
+    #[case] error_code: H3ErrorCode,
+    #[case] expected: Option<ApplicationErrorCode>,
 ) {
     let result = application_error_code(error_code);
 
@@ -67,7 +77,7 @@ fn test_combine_header_single_line_borrows_value() {
 fn test_encode_wt_protocol_list_empty() {
     let protocols: Vec<String> = vec![];
     let result = encode_wt_protocol_list(&protocols);
-    assert_eq!(result, Ok(Bytes::new()));
+    assert_eq!(result, Some(Bytes::new()));
 }
 
 #[test]
@@ -76,7 +86,7 @@ fn test_encode_wt_protocol_list_escapes() {
     let result = encode_wt_protocol_list(&protocols);
     assert_eq!(
         result,
-        Ok(Bytes::from_static(b"\"h3\", \"my\\\\proto\\\"\""))
+        Some(Bytes::from_static(b"\"h3\", \"my\\\\proto\\\"\""))
     );
 }
 
@@ -84,14 +94,14 @@ fn test_encode_wt_protocol_list_escapes() {
 fn test_encode_wt_protocol_list_invalid() {
     let protocols = vec!["invalid\n\r".to_owned()];
     let result = encode_wt_protocol_list(&protocols);
-    assert_eq!(result, Err(Cow::Borrowed("wt_protocol validate invalid")));
+    assert_eq!(result, None);
 }
 
 #[test]
 fn test_encode_wt_protocol_list_multiple() {
     let protocols = vec!["p1".to_owned(), "p2".to_owned(), "p3".to_owned()];
     let result = encode_wt_protocol_list(&protocols);
-    assert_eq!(result, Ok(Bytes::from_static(b"\"p1\", \"p2\", \"p3\"")));
+    assert_eq!(result, Some(Bytes::from_static(b"\"p1\", \"p2\", \"p3\"")));
 }
 
 #[test]
@@ -105,7 +115,10 @@ fn test_field_size_calculation() {
 #[case(0, ERR_WT_APPLICATION_ERROR_FIRST)]
 #[case(1, ERR_WT_APPLICATION_ERROR_FIRST + 1)]
 #[case(30, ERR_WT_APPLICATION_ERROR_FIRST + 31)]
-fn test_h3_error_code_mapping_valid(#[case] error_code: u32, #[case] expected: ErrorCode) {
+fn test_h3_error_code_mapping_valid(
+    #[case] error_code: ApplicationErrorCode,
+    #[case] expected: H3ErrorCode,
+) {
     let result = h3_error_code(error_code);
 
     assert_eq!(result, expected);
@@ -129,6 +142,40 @@ fn test_is_connection_specific_header_classification(
     #[case] expected: bool,
 ) {
     let result = is_connection_specific_header(key, value, is_request);
+
+    assert_eq!(result, expected);
+}
+
+#[rstest]
+#[case(ERR_H3_CLOSED_CRITICAL_STREAM, false)]
+#[case(ERR_H3_CONNECT_ERROR, false)]
+#[case(ERR_H3_DATAGRAM_ERROR, false)]
+#[case(ERR_H3_EXCESSIVE_LOAD, false)]
+#[case(ERR_H3_FRAME_ERROR, false)]
+#[case(ERR_H3_FRAME_UNEXPECTED, false)]
+#[case(ERR_H3_GENERAL_PROTOCOL_ERROR, false)]
+#[case(ERR_H3_ID_ERROR, false)]
+#[case(ERR_H3_INTERNAL_ERROR, false)]
+#[case(ERR_H3_MESSAGE_ERROR, false)]
+#[case(ERR_H3_MISSING_SETTINGS, false)]
+#[case(ERR_H3_NO_ERROR, true)]
+#[case(ERR_H3_REQUEST_CANCELLED, false)]
+#[case(ERR_H3_REQUEST_INCOMPLETE, false)]
+#[case(ERR_H3_REQUEST_REJECTED, false)]
+#[case(ERR_H3_SETTINGS_ERROR, false)]
+#[case(ERR_H3_STREAM_CREATION_ERROR, false)]
+#[case(ERR_H3_VERSION_FALLBACK, false)]
+#[case(ERR_QPACK_DECODER_STREAM_ERROR, false)]
+#[case(ERR_QPACK_DECOMPRESSION_FAILED, false)]
+#[case(ERR_QPACK_ENCODER_STREAM_ERROR, false)]
+#[case(ERR_WT_ALPN_ERROR, false)]
+#[case(ERR_WT_BUFFERED_STREAM_REJECTED, false)]
+#[case(ERR_WT_FLOW_CONTROL_ERROR, false)]
+#[case(ERR_WT_REQUIREMENTS_NOT_MET, false)]
+#[case(ERR_WT_SESSION_GONE, false)]
+#[case(H3_ERROR_RESERVED_OFFSET, true)]
+fn test_is_h3_no_error_classification(#[case] error_code: H3ErrorCode, #[case] expected: bool) {
+    let result = is_h3_no_error(error_code);
 
     assert_eq!(result, expected);
 }

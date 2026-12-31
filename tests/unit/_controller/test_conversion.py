@@ -9,6 +9,7 @@ from pywebtransport import (
     ConnectionEstablished,
     ConnectionMaxStreamsBidiUpdated,
     ConnectionMaxStreamsUniUpdated,
+    ConnectionTermination,
     SessionClosed,
     SessionDataBlocked,
     SessionDraining,
@@ -22,9 +23,12 @@ from pywebtransport import (
     SessionStreamsBlockedUni,
     StreamAllDataCommitted,
     StreamClosed,
+    StreamDirection,
     StreamOpened,
     StreamResetReceived,
     StreamStopSendingReceived,
+    WebTransportConnectionError,
+    WebTransportStreamError,
 )
 from pywebtransport._controller.abi import (
     COMMAND_FAILED,
@@ -40,6 +44,7 @@ from pywebtransport._controller.abi import (
     EMIT_STREAM_EVENT,
     FAIL_USER_COMMAND,
     REACTOR_SHUTDOWN,
+    RETURN_USER_COMMAND,
     SESSION_CLOSED,
     SESSION_DATA_BLOCKED,
     SESSION_DRAINING,
@@ -69,6 +74,7 @@ from pywebtransport._controller.abi import (
     USER_GET_KEYING_MATERIAL,
     USER_GET_MAX_DATAGRAM_SIZE,
     USER_GET_PEER_CERTIFICATES,
+    USER_GET_REMOTE_ADDRESS,
     USER_GET_SESSION_DIAGNOSTICS,
     USER_GET_STREAM_DIAGNOSTICS,
     USER_READ_DATAGRAM,
@@ -92,6 +98,7 @@ from pywebtransport._controller.events import (
     FailUserCommand,
     ProtocolEvent,
     ReactorShutdown,
+    ReturnUserCommand,
     RuntimeEvent,
     UserAcceptSession,
     UserCancelCreateSessionCommand,
@@ -106,6 +113,7 @@ from pywebtransport._controller.events import (
     UserGetKeyingMaterial,
     UserGetMaxDatagramSize,
     UserGetPeerCertificates,
+    UserGetRemoteAddress,
     UserGetSessionDiagnostics,
     UserGetStreamDiagnostics,
     UserReadDatagram,
@@ -116,7 +124,6 @@ from pywebtransport._controller.events import (
     UserStopStream,
     UserWriteStream,
 )
-from pywebtransport.types import StreamDirection
 
 
 class TestConversion:
@@ -129,8 +136,19 @@ class TestConversion:
                 CompleteUserCommand(command_id=5, result="result_value"),
             ),
             (
-                (EMIT_CONNECTION_EVENT, (1, (CONNECTION_CLOSED, (100, "reason")))),
-                EmitConnectionEvent(event=ConnectionClosed(connection_handle=1, error_code=100, reason="reason")),
+                (
+                    EMIT_CONNECTION_EVENT,
+                    (1, (CONNECTION_CLOSED, (100, None, "reason", ConnectionTermination.PEER_CLOSE))),
+                ),
+                EmitConnectionEvent(
+                    event=ConnectionClosed(
+                        connection_handle=1,
+                        h3_error_code=100,
+                        quic_error_code=None,
+                        reason="reason",
+                        termination=ConnectionTermination.PEER_CLOSE,
+                    )
+                ),
             ),
             (
                 (EMIT_CONNECTION_EVENT, (1, (CONNECTION_ESTABLISHED, ()))),
@@ -145,14 +163,15 @@ class TestConversion:
                 EmitConnectionEvent(event=ConnectionMaxStreamsUniUpdated(connection_handle=1)),
             ),
             (
-                (EMIT_SESSION_EVENT, ((SESSION_CLOSED, (None, None, ((b":status", b"403"),), 403)), 10)),
+                (EMIT_SESSION_EVENT, ((SESSION_CLOSED, (None, 7, "bye", ((b":status", b"200"),), 200)), 10)),
                 EmitSessionEvent(
                     event=SessionClosed(
-                        error_code=None,
-                        reason=None,
-                        response_headers=((b":status", b"403"),),
+                        connection_error=None,
+                        error_code=7,
+                        reason="bye",
+                        response_headers=((b":status", b"200"),),
                         session_id=10,
-                        status_code=403,
+                        status_code=200,
                     )
                 ),
             ),
@@ -213,10 +232,6 @@ class TestConversion:
                 EmitStreamEvent(event=StreamAllDataCommitted(stream_id=20)),
             ),
             (
-                (EMIT_STREAM_EVENT, ((STREAM_CLOSED, ()), 20)),
-                EmitStreamEvent(event=StreamClosed(stream_id=20)),
-            ),
-            (
                 (EMIT_STREAM_EVENT, ((STREAM_OPENED, (StreamDirection.BIDIRECTIONAL, True, 10)), 20)),
                 EmitStreamEvent(
                     event=StreamOpened(
@@ -231,6 +246,10 @@ class TestConversion:
             (
                 (EMIT_STREAM_EVENT, ((STREAM_STOP_SENDING_RECEIVED, (2,)), 20)),
                 EmitStreamEvent(event=StreamStopSendingReceived(error_code=2, stream_id=20)),
+            ),
+            (
+                (RETURN_USER_COMMAND, (7,)),
+                ReturnUserCommand(command_id=7),
             ),
         ],
     )
@@ -247,17 +266,45 @@ class TestConversion:
 
         assert result == FailUserCommand(command_id=6, exception=exception)
 
+    def test_convert_effect_success_session_closed_by_connection(self) -> None:
+        connection_error = WebTransportConnectionError(message="wt_connection validate failed")
+        effect_tuple = (EMIT_SESSION_EVENT, ((SESSION_CLOSED, (connection_error, None, None, None, None)), 10))
+
+        result = convert_effect(effect_tuple=effect_tuple)
+
+        assert result == EmitSessionEvent(
+            event=SessionClosed(
+                connection_error=connection_error,
+                error_code=None,
+                reason=None,
+                response_headers=None,
+                session_id=10,
+                status_code=None,
+            )
+        )
+
+    def test_convert_effect_success_stream_closed(self) -> None:
+        receive_error = WebTransportStreamError(message="wt_receive_stream validate failed", error_code=1)
+        send_error = WebTransportStreamError(message="wt_send_stream validate failed", error_code=2)
+        effect_tuple = (EMIT_STREAM_EVENT, ((STREAM_CLOSED, (receive_error, send_error)), 20))
+
+        result = convert_effect(effect_tuple=effect_tuple)
+
+        assert result == EmitStreamEvent(
+            event=StreamClosed(receive_error=receive_error, send_error=send_error, stream_id=20)
+        )
+
     @pytest.mark.parametrize(
-        argnames="effect_tuple",
+        argnames="effect_tuple, expected_message",
         argvalues=[
-            (999, None),
-            (EMIT_CONNECTION_EVENT, (1, (999, ()))),
-            (EMIT_SESSION_EVENT, ((999, ()), 10)),
-            (EMIT_STREAM_EVENT, ((999, ()), 20)),
+            ((999, None), "runtime_effect convert invalid"),
+            ((EMIT_CONNECTION_EVENT, (1, (999, ()))), "runtime_event convert invalid"),
+            ((EMIT_SESSION_EVENT, ((999, ()), 10)), "runtime_event convert invalid"),
+            ((EMIT_STREAM_EVENT, ((999, ()), 20)), "runtime_event convert invalid"),
         ],
     )
-    def test_convert_effect_unsupported(self, effect_tuple: tuple[int, Any]) -> None:
-        with pytest.raises(expected_exception=ValueError, match="rt_event convert invalid actual=999"):
+    def test_convert_effect_unsupported(self, effect_tuple: tuple[int, Any], expected_message: str) -> None:
+        with pytest.raises(expected_exception=RuntimeError, match=expected_message):
             convert_effect(effect_tuple=effect_tuple)
 
     @pytest.mark.parametrize(
@@ -320,6 +367,10 @@ class TestConversion:
                 (USER_GET_PEER_CERTIFICATES, (23,)),
             ),
             (
+                UserGetRemoteAddress(command_id=24),
+                (USER_GET_REMOTE_ADDRESS, (24,)),
+            ),
+            (
                 UserGetSessionDiagnostics(command_id=8, session_id=10),
                 (USER_GET_SESSION_DIAGNOSTICS, (8, 10)),
             ),
@@ -375,12 +426,12 @@ class TestConversion:
                 ConnectionEffects(effects=[(EMIT_CONNECTION_EVENT, (1, (CONNECTION_ESTABLISHED, ())))], handle=4),
             ),
             (
-                (CONNECTION_SPAWNED, ([], 5, ("127.0.0.1", 443))),
-                ConnectionSpawned(effects=[], handle=5, remote_address=("127.0.0.1", 443)),
+                (CONNECTION_SPAWNED, (5,)),
+                ConnectionSpawned(handle=5),
             ),
             (
-                (REACTOR_SHUTDOWN, None),
-                ReactorShutdown(),
+                (REACTOR_SHUTDOWN, (True,)),
+                ReactorShutdown(is_panicking=True),
             ),
         ],
     )
@@ -398,5 +449,5 @@ class TestConversion:
         assert result == CommandFailed(command_id=3, exception=exception)
 
     def test_convert_runtime_event_unsupported(self) -> None:
-        with pytest.raises(expected_exception=ValueError, match="rt_event convert invalid actual=999"):
+        with pytest.raises(expected_exception=RuntimeError, match="runtime_event convert invalid"):
             convert_runtime_event(event_tuple=(999, None))

@@ -5,15 +5,18 @@ from __future__ import annotations
 __all__: list[str] = ["SessionDiagnostics", "WebTransportSession"]
 
 import asyncio
+import copy
 import http
-import logging
 import weakref
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, cast
 
+from pywebtransport._controller.controller import EndpointController
 from pywebtransport._controller.events import (
+    CommandId,
+    ProtocolEvent,
     UserAcceptSession,
     UserCancelCreateStreamCommand,
     UserCloseSession,
@@ -26,30 +29,24 @@ from pywebtransport._controller.events import (
     UserRejectSession,
     UserSendDatagram,
 )
-from pywebtransport.constants import ErrorCodes
 from pywebtransport.events import EventEmitter
-from pywebtransport.exceptions import ConnectionError, DatagramError, SessionError, StreamError, TimeoutError
+from pywebtransport.exceptions import WebTransportConnectionError, WebTransportSessionError
 from pywebtransport.stream import (
     WebTransportBidirectionalStream,
     WebTransportReceiveStream,
     WebTransportSendStream,
     WebTransportStream,
 )
-from pywebtransport.types import Buffer, ErrorCode, Headers, SessionId, SessionState
+from pywebtransport.types import ApplicationErrorCode, Buffer, Headers, SessionId, SessionState
 
 if TYPE_CHECKING:
     from pywebtransport.connection import WebTransportConnection
-
-_logger = logging.getLogger(name=__name__)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class SessionDiagnostics:
     """Encapsulate session diagnostic data."""
 
-    close_code: ErrorCode | None
-    close_reason: str | None
-    closed_at: float | None
     created_at: float
     data_consumed: int
     data_received: int
@@ -89,10 +86,11 @@ class WebTransportSession:
         "_path",
         "_headers",
         "_wt_available_protocols",
+        "_datagram_read_lock",
         "_datagram_read_task",
+        "_error",
         "_incoming_bidirectional_streams",
         "_incoming_unidirectional_streams",
-        "_is_closed",
         "_ready",
         "_response_headers",
         "_status_code",
@@ -116,17 +114,18 @@ class WebTransportSession:
         self._headers = headers
         self._wt_available_protocols = wt_available_protocols
 
+        self._datagram_read_lock = asyncio.Lock()
         self._datagram_read_task: asyncio.Task[bytes | Exception] | None = None
+        self._error: RuntimeError | WebTransportConnectionError | WebTransportSessionError | None = None
         self._incoming_bidirectional_streams: asyncio.Queue[WebTransportBidirectionalStream | None] = asyncio.Queue()
         self._incoming_unidirectional_streams: asyncio.Queue[WebTransportReceiveStream | None] = asyncio.Queue()
-        self._is_closed = False
-        self._ready: asyncio.Future[SessionError | None] = asyncio.get_running_loop().create_future()
+        self._ready: asyncio.Future[RuntimeError | WebTransportConnectionError | WebTransportSessionError | None] = (
+            asyncio.get_running_loop().create_future()
+        )
         self._response_headers: tuple[tuple[bytes, bytes], ...] | None = None
         self._status_code: int | None = None
         self._wt_protocol: str | None = None
         self.events = EventEmitter()
-
-        _logger.debug("wt_session create session_id=%d", self._session_id)
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous context."""
@@ -136,21 +135,14 @@ class WebTransportSession:
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
     ) -> None:
         """Exit the asynchronous context."""
-        error_code: ErrorCode = ErrorCodes.APP_NO_ERROR
-
-        if isinstance(exc_value, asyncio.CancelledError):
-            error_code = ErrorCodes.APP_CANCELLED
-        elif isinstance(exc_value, BaseException):
-            error_code = getattr(exc_value, "error_code", ErrorCodes.APP_GENERIC_ERROR)
-
-        await self.close(error_code=error_code)
+        await self.close()
 
     @property
     def connection(self) -> WebTransportConnection:
         """Return the connection."""
         connection = self._connection()
         if connection is None:
-            raise ConnectionError(message="wt_connection resolve failed")
+            raise WebTransportConnectionError(message="wt_connection resolve failed")
         return connection
 
     @property
@@ -161,7 +153,7 @@ class WebTransportSession:
     @property
     def is_closed(self) -> bool:
         """Return True if the session is closed."""
-        return self._is_closed
+        return self._error is not None
 
     @property
     def path(self) -> str:
@@ -195,49 +187,24 @@ class WebTransportSession:
 
     async def accept(self, *, headers: Headers | None = None, wt_protocol: str | None = None) -> None:
         """Accept the session request."""
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
+        await self._execute_command(
+            event_factory=lambda command_id: UserAcceptSession(
+                command_id=command_id,
+                headers=headers if headers is not None else {},
+                session_id=self.session_id,
+                wt_protocol=wt_protocol,
+            ),
+            exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+        )
 
-        connection = self.connection
-
-        try:
-            await connection._execute_command(
-                event_factory=lambda command_id: UserAcceptSession(
-                    command_id=command_id,
-                    headers=headers if headers is not None else {},
-                    session_id=self.session_id,
-                    wt_protocol=wt_protocol,
-                )
-            )
-        except (ConnectionError, SessionError, asyncio.CancelledError):
-            raise
-        except Exception as e:
-            raise SessionError.from_cause(
-                message=f"wt_session open failed session_id={self.session_id}", cause=e, session_id=self.session_id
-            ) from e
-
-    async def close(self, *, error_code: ErrorCode = ErrorCodes.APP_NO_ERROR, reason: str | None = None) -> None:
+    async def close(self, *, error_code: ApplicationErrorCode = 0, reason: str | None = None) -> None:
         """Terminate the session."""
-        if self._is_closed:
-            return
-
-        _logger.debug("wt_session close session_id=%d err=%s", self.session_id, error_code)
-
-        connection = self.connection
-
-        try:
-            await connection._execute_command(
-                event_factory=lambda command_id: UserCloseSession(
-                    command_id=command_id, error_code=error_code, reason=reason, session_id=self.session_id
-                )
-            )
-        except (ConnectionError, SessionError) as e:
-            if "channel closed" not in str(e):
-                _logger.warning("wt_session close failed session_id=%d err=%s", self.session_id, e, exc_info=True)
-        except Exception as e:
-            _logger.warning("wt_session close failed session_id=%d err=%s", self.session_id, e, exc_info=True)
+        await self._execute_command(
+            event_factory=lambda command_id: UserCloseSession(
+                command_id=command_id, error_code=error_code, reason=reason, session_id=self.session_id
+            ),
+            exception_factory=None,
+        )
 
     async def create_bidirectional_stream(self) -> WebTransportBidirectionalStream:
         """Instantiate a bidirectional stream."""
@@ -249,90 +216,45 @@ class WebTransportSession:
 
     async def diagnose(self) -> SessionDiagnostics:
         """Diagnose the session."""
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
-
-        connection = self.connection
-
-        try:
-            diagnostic_data: dict[str, Any] = await connection._execute_command(
-                event_factory=lambda command_id: UserGetSessionDiagnostics(
-                    command_id=command_id, session_id=self.session_id
-                )
-            )
-        except (ConnectionError, SessionError, asyncio.CancelledError):
-            raise
-        except Exception as e:
-            raise SessionError.from_cause(
-                message=f"wt_session resolve failed session_id={self.session_id}", cause=e, session_id=self.session_id
-            ) from e
+        diagnostic_data: dict[str, Any] = await self._execute_command(
+            event_factory=lambda command_id: UserGetSessionDiagnostics(
+                command_id=command_id, session_id=self.session_id
+            ),
+            exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+        )
 
         return SessionDiagnostics(**diagnostic_data)
 
     async def drain(self) -> None:
         """Drain the session."""
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
-
-        connection = self.connection
-
-        await connection._execute_command(
-            event_factory=lambda command_id: UserDrainSession(command_id=command_id, session_id=self.session_id)
+        await self._execute_command(
+            event_factory=lambda command_id: UserDrainSession(command_id=command_id, session_id=self.session_id),
+            exception_factory=lambda: copy.copy(cast(Exception, self._error)),
         )
 
     async def export_keying_material(self, *, label: str, context: Buffer, length: int) -> bytes:
         """Export TLS keying material."""
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
-
-        connection = self.connection
-
-        try:
-            return cast(
-                bytes,
-                await connection._execute_command(
-                    event_factory=lambda command_id: UserGetKeyingMaterial(
-                        command_id=command_id, context=context, label=label, length=length, session_id=self.session_id
-                    )
+        return cast(
+            bytes,
+            await self._execute_command(
+                event_factory=lambda command_id: UserGetKeyingMaterial(
+                    command_id=command_id, context=context, label=label, length=length, session_id=self.session_id
                 ),
-            )
-        except (ConnectionError, SessionError, asyncio.CancelledError):
-            raise
-        except Exception as e:
-            raise SessionError.from_cause(
-                message=f"wt_session resolve failed session_id={self.session_id}", cause=e, session_id=self.session_id
-            ) from e
+                exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+            ),
+        )
 
     async def get_max_datagram_size(self) -> int:
         """Return the maximum datagram size."""
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
-
-        connection = self.connection
-
-        try:
-            return cast(
-                int,
-                await connection._execute_command(
-                    event_factory=lambda command_id: UserGetMaxDatagramSize(
-                        command_id=command_id, session_id=self.session_id
-                    )
+        return cast(
+            int,
+            await self._execute_command(
+                event_factory=lambda command_id: UserGetMaxDatagramSize(
+                    command_id=command_id, session_id=self.session_id
                 ),
-            )
-        except (ConnectionError, DatagramError, SessionError, asyncio.CancelledError):
-            raise
-        except Exception as e:
-            raise SessionError.from_cause(
-                message=f"wt_session resolve failed session_id={self.session_id}", cause=e, session_id=self.session_id
-            ) from e
+                exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+            ),
+        )
 
     async def incoming_bidirectional_streams(self) -> AsyncGenerator[WebTransportBidirectionalStream, None]:
         """Yield incoming bidirectional streams until the session is closed."""
@@ -354,15 +276,14 @@ class WebTransportSession:
 
     async def read_datagram(self) -> bytes:
         """Read a datagram."""
-        while True:
-            datagram_read_task = self._datagram_read_task
-            if datagram_read_task is None:
-                if self._is_closed:
-                    raise SessionError(
-                        message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-                    )
-
-                connection = self.connection
+        async with self._datagram_read_lock:
+            if self._datagram_read_task is None:
+                command = self._execute_command(
+                    event_factory=lambda command_id: UserReadDatagram(
+                        command_id=command_id, session_id=self.session_id
+                    ),
+                    exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+                )
 
                 async def receive(*, command: Awaitable[bytes]) -> bytes | Exception:
                     try:
@@ -370,140 +291,98 @@ class WebTransportSession:
                     except Exception as e:
                         return e
 
-                datagram_read_task = asyncio.create_task(
-                    coro=receive(
-                        command=connection._execute_command(
-                            event_factory=lambda command_id: UserReadDatagram(
-                                command_id=command_id, session_id=self.session_id
-                            )
-                        )
-                    )
-                )
-                self._datagram_read_task = datagram_read_task
+                self._datagram_read_task = asyncio.create_task(coro=receive(command=command))
 
-            outcome = await asyncio.shield(arg=datagram_read_task)
-            if self._datagram_read_task is not datagram_read_task:
-                continue
+            outcome = await asyncio.shield(arg=self._datagram_read_task)
             self._datagram_read_task = None
 
-            if isinstance(outcome, (ConnectionError, SessionError)):
-                raise outcome
-            if isinstance(outcome, Exception):
-                raise SessionError.from_cause(
-                    message=f"wt_session receive failed session_id={self.session_id}",
-                    cause=outcome,
-                    session_id=self.session_id,
-                ) from outcome
-            return outcome
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
     async def reject(self, *, headers: Headers | None = None, status_code: int = http.HTTPStatus.FORBIDDEN) -> None:
         """Reject the session request."""
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
+        await self._execute_command(
+            event_factory=lambda command_id: UserRejectSession(
+                command_id=command_id,
+                headers=headers if headers is not None else {},
+                session_id=self.session_id,
+                status_code=status_code,
+            ),
+            exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+        )
 
-        connection = self.connection
-
-        try:
-            await connection._execute_command(
-                event_factory=lambda command_id: UserRejectSession(
-                    command_id=command_id,
-                    headers=headers if headers is not None else {},
-                    session_id=self.session_id,
-                    status_code=status_code,
-                )
-            )
-        except (ConnectionError, SessionError, asyncio.CancelledError):
-            raise
-        except Exception as e:
-            raise SessionError.from_cause(
-                message=f"wt_session reject failed session_id={self.session_id}", cause=e, session_id=self.session_id
-            ) from e
-
-    async def send_datagram(self, *, data: Buffer) -> None:
-        """Transmit a datagram."""
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
-
-        connection = self.connection
-
-        try:
-            await connection._execute_command(
+    async def send_datagram(self, *, data: Buffer) -> bool:
+        """Transmit a datagram and return True if it was sent."""
+        return cast(
+            bool,
+            await self._execute_command(
                 event_factory=lambda command_id: UserSendDatagram(
                     command_id=command_id, data=data, session_id=self.session_id
-                )
-            )
-        except (ConnectionError, DatagramError, SessionError, asyncio.CancelledError):
-            raise
-        except Exception as e:
-            raise SessionError.from_cause(
-                message=f"wt_session send failed session_id={self.session_id}", cause=e, session_id=self.session_id
-            ) from e
+                ),
+                exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+            ),
+        )
 
     async def wait_ready(self) -> None:
         """Wait until the session is ready."""
         error = await asyncio.shield(arg=self._ready)
         if error is not None:
-            raise error
+            raise copy.copy(error)
 
     async def _create_stream(self, *, is_unidirectional: bool) -> WebTransportSendStream:
-        if self._is_closed:
-            raise SessionError(
-                message=f"wt_session resolve failed session_id={self.session_id}", session_id=self.session_id
-            )
+        if self._error is not None:
+            raise copy.copy(self._error)
 
         connection = self.connection
+        timeout = connection.configuration.stream_create_timeout
 
-        try:
-            timeout = connection.config.stream_create_timeout
-            async with asyncio.timeout(delay=timeout):
-                stream_handle: WebTransportSendStream = await connection._execute_command(
-                    event_factory=lambda command_id: UserCreateStream(
-                        command_id=command_id, is_unidirectional=is_unidirectional, session_id=self.session_id
-                    ),
-                    resolver=connection._resolve_stream_handle,
-                    cancel_event_factory=lambda command_id: UserCancelCreateStreamCommand(
-                        command_id=command_id, session_id=self.session_id
-                    ),
-                )
-        except (ConnectionError, SessionError, asyncio.CancelledError):
-            raise
-        except asyncio.TimeoutError:
-            raise TimeoutError(message=f"wt_stream create failed session_id={self.session_id}") from None
-        except Exception as e:
-            raise StreamError.from_cause(
-                message=f"wt_stream create failed session_id={self.session_id}", cause=e
-            ) from e
+        async with asyncio.timeout(delay=timeout):
+            stream_handle: WebTransportSendStream = await self._execute_command(
+                event_factory=lambda command_id: UserCreateStream(
+                    command_id=command_id, is_unidirectional=is_unidirectional, session_id=self.session_id
+                ),
+                exception_factory=lambda: copy.copy(cast(Exception, self._error)),
+                resolver=connection._resolve_stream_handle,
+                cancel_event_factory=lambda command_id: UserCancelCreateStreamCommand(
+                    command_id=command_id, session_id=self.session_id
+                ),
+            )
 
         return stream_handle
 
-    def _handle_closed(
+    async def _execute_command(
         self,
         *,
-        response_headers: tuple[tuple[bytes, bytes], ...] | None,
-        status_code: int | None,
-        error_code: ErrorCode | None,
-    ) -> None:
-        self._is_closed = True
+        event_factory: Callable[[CommandId], ProtocolEvent],
+        exception_factory: Callable[[], Exception] | None,
+        resolver: Callable[[Any], Any] | None = None,
+        cancel_event_factory: Callable[[CommandId], ProtocolEvent] | None = None,
+    ) -> Any:
+        if self._error is not None:
+            EndpointController.validate_protocol_event(event=event_factory(0))
+            if exception_factory is not None:
+                raise exception_factory()
+            return None
+
+        return await self.connection._execute_command(
+            event_factory=event_factory,
+            exception_factory=exception_factory,
+            resolver=resolver,
+            cancel_event_factory=cancel_event_factory,
+        )
+
+    def _handle_closed(self, *, error: RuntimeError | WebTransportConnectionError | WebTransportSessionError) -> None:
+        self._error = error
         self._incoming_bidirectional_streams.put_nowait(item=None)
         self._incoming_unidirectional_streams.put_nowait(item=None)
-        if response_headers is not None:
-            self._response_headers = response_headers
-            self._status_code = status_code
+        if isinstance(error, WebTransportSessionError) and error.response_headers is not None:
+            self._response_headers = error.response_headers
+            self._status_code = error.status_code
         if not self._ready.done():
-            self._ready.set_result(
-                SessionError(
-                    message=f"wt_session open failed session_id={self.session_id}",
-                    session_id=self.session_id,
-                    response_headers=response_headers,
-                    status_code=status_code,
-                    error_code=error_code,
-                )
-            )
-        _logger.info("wt_session close session_id=%d", self.session_id)
+            ready_error = copy.copy(error)
+            ready_error.args = ("wt_session establish failed",)
+            self._ready.set_result(ready_error)
 
     def _handle_ready(
         self, *, response_headers: tuple[tuple[bytes, bytes], ...], wt_protocol: str | None, status_code: int

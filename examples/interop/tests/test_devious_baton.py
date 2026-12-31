@@ -11,14 +11,14 @@ from typing import Any, Final
 from urllib.parse import urlencode
 
 from pywebtransport import (
-    ClientConfig,
+    ClientConfiguration,
     SessionClosed,
-    SessionError,
-    StreamError,
     StreamResetReceived,
     WebTransportBidirectionalStream,
     WebTransportClient,
+    WebTransportError,
     WebTransportSession,
+    WebTransportSessionError,
 )
 
 BASE_PATH: Final[str] = "/webtransport/devious-baton"
@@ -77,7 +77,7 @@ class DeviousBatonTest:
 
     def __init__(self) -> None:
         """Initialize the test runner."""
-        self._config = ClientConfig(verify_mode=ssl.CERT_NONE)
+        self._configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
         self._results: list[tuple[str, bool, str]] = []
 
     async def run(self) -> None:
@@ -139,7 +139,7 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await all_received.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not initiate unidirectional stream") from None
             finally:
                 task.cancel()
@@ -173,7 +173,7 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await reply_received.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not reply on the same bidirectional stream") from None
             finally:
                 task.cancel()
@@ -191,7 +191,7 @@ class DeviousBatonTest:
                     payload = await stream.read_all()
                     if payload:
                         await stream.write(data=create_baton_message(baton=(payload[-1] + 1) % 256), end_stream=True)
-                except StreamError:
+                except WebTransportError:
                     pass
 
             async def reply_bidirectional_streams() -> None:
@@ -214,7 +214,7 @@ class DeviousBatonTest:
                 async with asyncio.timeout(delay=5.0):
                     await server_bidirectional_opened.wait()
                     await server_unidirectional_opened.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 if not server_bidirectional_opened.is_set():
                     raise TestFailure(
                         "Server did not open a bidirectional stream in response to a unidirectional stream"
@@ -237,7 +237,7 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await session.read_datagram()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not send datagram for baton % 7 == 0") from None
 
     async def test_08_random_padding(self) -> None:
@@ -262,7 +262,7 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await padding_verified.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not send valid padding for baton % 5 == 0") from None
             finally:
                 task.cancel()
@@ -273,11 +273,11 @@ class DeviousBatonTest:
 
         async with self._connect(url=url) as session:
             session_closed = asyncio.Event()
-            received_error: int | None = None
+            error_code: int | None = None
 
             def on_close(event: SessionClosed) -> None:
-                nonlocal received_error
-                received_error = event.error_code
+                nonlocal error_code
+                error_code = event.error_code
                 session_closed.set()
 
             session.events.on(event_type=SessionClosed, handler=on_close)
@@ -288,11 +288,11 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await session_closed.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not close session on malformed baton") from None
 
-            if received_error != ERR_BRUH:
-                raise TestFailure(f"Expected ERR_BRUH (0x02), got {received_error}")
+            if error_code != ERR_BRUH:
+                raise TestFailure(f"Expected ERR_BRUH (0x02), got {error_code}")
 
     async def test_10_unexpected_value(self) -> None:
         """Verify server closes session with ERR_SUS on unexpected baton value."""
@@ -300,7 +300,14 @@ class DeviousBatonTest:
 
         async with self._connect(url=url) as session:
             session_closed = asyncio.Event()
-            session.events.on(event_type=SessionClosed, handler=lambda event: session_closed.set())
+            error_code: int | None = None
+
+            def on_close(event: SessionClosed) -> None:
+                nonlocal error_code
+                error_code = event.error_code
+                session_closed.set()
+
+            session.events.on(event_type=SessionClosed, handler=on_close)
 
             async def reply_unexpected_batons() -> None:
                 async for _ in session.incoming_unidirectional_streams():
@@ -312,10 +319,13 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await session_closed.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not close session on unexpected baton value") from None
             finally:
                 task.cancel()
+
+            if error_code != ERR_SUS:
+                raise TestFailure(f"Expected ERR_SUS (0x03), got {error_code}")
 
     async def test_11_stop_sending_reaction(self) -> None:
         """Verify server resets stream with ERR_WHATEVER upon receiving STOP_SENDING."""
@@ -338,7 +348,7 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await reset_received.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return
             finally:
                 task.cancel()
@@ -359,7 +369,7 @@ class DeviousBatonTest:
                 async with asyncio.timeout(delay=2.0):
                     await session_closed.wait()
                 raise TestFailure("Server closed session on I_LIED reset (Should ignore)")
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     async def test_13_graceful_finish(self) -> None:
@@ -368,11 +378,11 @@ class DeviousBatonTest:
 
         async with self._connect(url=url) as session:
             session_closed = asyncio.Event()
-            close_code: int | None = None
+            error_code: int | None = None
 
             def on_close(event: SessionClosed) -> None:
-                nonlocal close_code
-                close_code = event.error_code
+                nonlocal error_code
+                error_code = event.error_code
                 session_closed.set()
 
             session.events.on(event_type=SessionClosed, handler=on_close)
@@ -388,13 +398,13 @@ class DeviousBatonTest:
             try:
                 async with asyncio.timeout(delay=5.0):
                     await session_closed.wait()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not close session gracefully") from None
             finally:
                 task.cancel()
 
-            if close_code != 0:
-                raise TestFailure(f"Expected NO_ERROR (0), got {close_code}")
+            if error_code != 0:
+                raise TestFailure(f"Expected NO_ERROR (0), got {error_code}")
 
     def _build_url(self, **kwargs: Any) -> str:
         """Construct the connection URL with query parameters."""
@@ -403,7 +413,7 @@ class DeviousBatonTest:
     @asynccontextmanager
     async def _connect(self, *, url: str) -> AsyncGenerator[WebTransportSession, None]:
         """Establish a new WebTransport session context for testing."""
-        async with WebTransportClient(config=self._config) as client:
+        async with WebTransportClient(configuration=self._configuration) as client:
             async with await client.connect(url=url) as session:
                 await session.wait_ready()
                 yield session
@@ -441,10 +451,10 @@ class DeviousBatonTest:
         try:
             async with self._connect(url=url):
                 pass
-        except SessionError as e:
+        except WebTransportSessionError as e:
             if e.status_code is not None and 400 <= e.status_code <= 499:
                 return
-            raise TestFailure(f"Session failed with an unexpected error: {e}") from e
+            raise TestFailure(f"Session failed with an unexpected error: {e!r}") from e
         raise TestFailure(f"Server accepted {description}")
 
     def _print_results(self) -> None:

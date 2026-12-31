@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Self, final
 
-from pywebtransport.config import ClientConfig, ServerConfig
+from pywebtransport.configuration import ClientConfiguration, ServerConfiguration
 
 ABI_VERSION: int
 
@@ -36,21 +36,9 @@ DEFAULT_MAX_SESSION_EARLY_EVENTS: int
 DEFAULT_MAX_STREAMS_BIDI: int
 DEFAULT_MAX_STREAMS_UNI: int
 DEFAULT_MAX_UDP_PAYLOAD_SIZE: int
-DEFAULT_MAX_WRITE_BUFFER_SIZE: int
-DEFAULT_READ_TIMEOUT: float
 DEFAULT_SESSION_RECEIVE_WINDOW: int
 DEFAULT_STREAM_CREATE_TIMEOUT: float
 DEFAULT_STREAM_RECEIVE_WINDOW: int
-ERR_APP_AUTHENTICATION_FAILED: int
-ERR_APP_CANCELLED: int
-ERR_APP_CONNECTION_TIMEOUT: int
-ERR_APP_GENERIC_ERROR: int
-ERR_APP_INVALID_REQUEST: int
-ERR_APP_NO_ERROR: int
-ERR_APP_OPERATION_TIMEOUT: int
-ERR_APP_PERMISSION_DENIED: int
-ERR_APP_RESOURCE_EXHAUSTED: int
-ERR_APP_SERVICE_UNAVAILABLE: int
 ERR_H3_CLOSED_CRITICAL_STREAM: int
 ERR_H3_CONNECT_ERROR: int
 ERR_H3_DATAGRAM_ERROR: int
@@ -69,11 +57,6 @@ ERR_H3_REQUEST_REJECTED: int
 ERR_H3_SETTINGS_ERROR: int
 ERR_H3_STREAM_CREATION_ERROR: int
 ERR_H3_VERSION_FALLBACK: int
-ERR_LIB_CONNECTION_LIMIT_EXCEEDED: int
-ERR_LIB_CONNECTION_STATE_ERROR: int
-ERR_LIB_INTERNAL_ERROR: int
-ERR_LIB_SESSION_STATE_ERROR: int
-ERR_LIB_STREAM_STATE_ERROR: int
 ERR_QPACK_DECODER_STREAM_ERROR: int
 ERR_QPACK_DECOMPRESSION_FAILED: int
 ERR_QPACK_ENCODER_STREAM_ERROR: int
@@ -103,6 +86,7 @@ ERR_WT_BUFFERED_STREAM_REJECTED: int
 ERR_WT_FLOW_CONTROL_ERROR: int
 ERR_WT_REQUIREMENTS_NOT_MET: int
 ERR_WT_SESSION_GONE: int
+H3_MIN_STREAM_DATA_UNI_LIMIT: int
 H3_MIN_UNIDIRECTIONAL_STREAM_COUNT: int
 QUIC_MIN_UDP_PAYLOAD_SIZE_LIMIT: int
 QUIC_UDP_PAYLOAD_SIZE_LIMIT: int
@@ -113,7 +97,11 @@ WT_STREAMS_LIMIT: int
 
 @final
 class Endpoint:
-    def __new__(cls, *, config: ClientConfig | ServerConfig, is_client: bool, waker: Waker) -> Self: ...
+    def __new__(
+        cls, *, configuration: ClientConfiguration | ServerConfiguration, is_client: bool, waker: Waker
+    ) -> Self: ...
+    @property
+    def local_addresses(self) -> list[tuple[str, int] | tuple[str, int, int, int]]: ...
     def cancel_create_connection_command(self, *, command_id: int) -> None: ...
     def close(self) -> None: ...
     def create_connection(
@@ -124,9 +112,10 @@ class Endpoint:
         remote_addresses: list[tuple[str, int] | tuple[str, int, int, int]],
         server_name: str,
     ) -> None: ...
-    def get_local_addresses(self) -> list[tuple[str, int] | tuple[str, int, int, int]]: ...
-    def handle_protocol_event(self, *, handle: int, command_id: int, event: tuple[int, Any]) -> None: ...
+    def handle_protocol_event(self, *, handle: int, command_id: int | None, event: tuple[int, Any]) -> None: ...
     def poll_runtime_events(self) -> list[tuple[int, Any]]: ...
+    @staticmethod
+    def validate_protocol_event(*, event: tuple[int, Any]) -> None: ...
 
 @final
 class Waker:
@@ -136,4 +125,4 @@ class Waker:
 def generate_certificate(
     *, host: str, cafile: str, certfile: str, keyfile: str, is_client: bool, validity_days: int
 ) -> None: ...
-def init_tracing() -> None: ...
+def initialize_tracing() -> None: ...

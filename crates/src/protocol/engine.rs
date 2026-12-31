@@ -4,12 +4,12 @@ use std::collections::VecDeque;
 
 use tracing::debug;
 
-use crate::common::constants::{ERR_H3_NO_ERROR, ERR_LIB_CONNECTION_STATE_ERROR};
-use crate::common::types::{CommandId, ConnectionHandle, ErrorCode, ErrorSource};
+use crate::common::constants::ERR_H3_NO_ERROR;
+use crate::common::types::{CommandId, ConnectionHandle};
 use crate::protocol::connection::{
     Connection, ConnectionParameters, EarlyEventParameters, SessionRequest,
 };
-use crate::protocol::events::{Effect, ProtocolEvent};
+use crate::protocol::events::{CommandError, Effect, ProtocolEvent};
 use crate::protocol::h3::{H3, H3Parameters};
 
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +25,6 @@ pub(crate) struct EngineParameters {
     pub(crate) max_pending_streams: u64,
     pub(crate) max_sessions: u64,
     pub(crate) max_streams_bidi: u64,
-    pub(crate) max_write_buffer_size: u64,
     pub(crate) pending_datagram_ttl: Option<f64>,
     pub(crate) session_receive_window: u64,
 }
@@ -41,6 +40,7 @@ impl WebTransportEngine {
         handle: ConnectionHandle,
         authority: Option<String>,
         parameters: EngineParameters,
+        random_value: u64,
     ) -> Self {
         let connection = Connection::new(
             handle,
@@ -55,10 +55,10 @@ impl WebTransportEngine {
                 max_pending_streams: parameters.max_pending_streams,
                 max_sessions: parameters.max_sessions,
                 max_streams_bidi: parameters.max_streams_bidi,
-                max_write_buffer_size: parameters.max_write_buffer_size,
                 pending_datagram_ttl: parameters.pending_datagram_ttl,
                 session_receive_window: parameters.session_receive_window,
             },
+            random_value,
         );
 
         let h3 = H3::new(
@@ -85,22 +85,19 @@ impl WebTransportEngine {
 
         match event {
             ProtocolEvent::H3CapsuleReceived { capsule, stream_id } => {
-                new_effects.extend(self.connection.receive_capsule(stream_id, capsule, now));
+                new_effects.extend(self.connection.receive_capsule(stream_id, capsule));
             }
             ProtocolEvent::H3DatagramReceived { data, session_id } => {
                 new_effects.extend(self.connection.receive_datagram(session_id, data, now, now));
             }
             ProtocolEvent::H3GoawayReceived => {
-                new_effects.extend(self.connection.receive_goaway(now));
+                new_effects.extend(self.connection.receive_goaway());
             }
             ProtocolEvent::H3HeadersReceived { headers, stream_id } => {
                 new_effects.extend(self.connection.receive_headers(stream_id, headers, now));
             }
             ProtocolEvent::H3RequestStreamBlocked { command_id } => {
-                new_effects.extend(
-                    self.connection
-                        .handle_request_stream_blocked(command_id, now),
-                );
+                new_effects.extend(self.connection.handle_request_stream_blocked(command_id));
             }
             ProtocolEvent::H3RequestStreamClosed {
                 error_code,
@@ -121,10 +118,7 @@ impl WebTransportEngine {
                 );
             }
             ProtocolEvent::H3RequestStreamRejected { stream_id } => {
-                new_effects.extend(
-                    self.connection
-                        .handle_request_stream_rejected(stream_id, now),
-                );
+                new_effects.extend(self.connection.handle_request_stream_rejected(stream_id));
             }
             ProtocolEvent::H3ResetStreamReceived {
                 error_code,
@@ -182,21 +176,15 @@ impl WebTransportEngine {
                 new_effects.extend(self.connection.receive_stream(session_id, stream_id, now));
             }
             ProtocolEvent::InternalCloseConnection => {
-                new_effects.extend(self.connection.close(None, ERR_H3_NO_ERROR, None, now));
-                new_effects.extend(self.fail_pending_user_events(
-                    Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    "wt_connection close",
-                ));
+                new_effects.extend(self.connection.close(None, ERR_H3_NO_ERROR, None));
+                replay_pending_user_events = true;
             }
             ProtocolEvent::InternalPruneEarlyEvents => {
                 new_effects.extend(self.connection.prune_early_events(now));
             }
-            ProtocolEvent::QuicConnectionClosed { error_code, reason } => {
-                new_effects.extend(self.connection.handle_closed(error_code, reason, now));
-                new_effects.extend(self.fail_pending_user_events(
-                    Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    "wt_connection abort",
-                ));
+            ProtocolEvent::QuicConnectionClosed { error } => {
+                new_effects.extend(self.connection.handle_closed(&error, now));
+                replay_pending_user_events = true;
             }
             ProtocolEvent::QuicConnectionEstablished {
                 max_datagram_frame_size_received,
@@ -237,6 +225,15 @@ impl WebTransportEngine {
             {
                 new_effects.extend(self.connection.handle_stream_data_acknowledged(stream_id));
             }
+            ProtocolEvent::QuicStreamDataBlocked {
+                stream_id,
+                unsent_length,
+            } => {
+                new_effects.extend(
+                    self.connection
+                        .handle_stream_data_blocked(stream_id, unsent_length),
+                );
+            }
             ProtocolEvent::QuicStreamDataReceived {
                 data,
                 stream_ended,
@@ -246,7 +243,6 @@ impl WebTransportEngine {
                     stream_id,
                     data,
                     stream_ended,
-                    now,
                 ));
             }
             ProtocolEvent::QuicDatagramReceived { .. }
@@ -267,6 +263,9 @@ impl WebTransportEngine {
             ProtocolEvent::QuicStreamDataSent { stream_id } => {
                 new_effects.extend(self.connection.handle_stream_data_sent(stream_id));
             }
+            ProtocolEvent::QuicStreamDataUnblocked { stream_id } => {
+                new_effects.extend(self.connection.handle_stream_data_unblocked(stream_id));
+            }
             ProtocolEvent::UserAcceptSession {
                 command_id,
                 headers,
@@ -283,10 +282,7 @@ impl WebTransportEngine {
             }
             ProtocolEvent::UserCancelCreateSessionCommand { command_id } => {
                 new_effects.extend(self.cancel_pending_user_event(command_id));
-                new_effects.extend(
-                    self.connection
-                        .cancel_create_session_command(command_id, now),
-                );
+                new_effects.extend(self.connection.cancel_create_session_command(command_id));
             }
             ProtocolEvent::UserCancelCreateStreamCommand {
                 command_id,
@@ -303,16 +299,8 @@ impl WebTransportEngine {
                 error_code,
                 reason,
             } => {
-                new_effects.extend(self.connection.close(
-                    Some(command_id),
-                    error_code,
-                    reason,
-                    now,
-                ));
-                new_effects.extend(self.fail_pending_user_events(
-                    Some(ERR_LIB_CONNECTION_STATE_ERROR),
-                    "wt_connection close",
-                ));
+                new_effects.extend(self.connection.close(Some(command_id), error_code, reason));
+                replay_pending_user_events = true;
             }
             ProtocolEvent::UserCloseSession {
                 command_id,
@@ -322,7 +310,7 @@ impl WebTransportEngine {
             } => {
                 new_effects.extend(
                     self.connection
-                        .close_session(session_id, command_id, error_code, reason, now),
+                        .close_session(session_id, command_id, error_code, reason),
                 );
             }
             ProtocolEvent::UserCreateSession {
@@ -348,7 +336,6 @@ impl WebTransportEngine {
                             path,
                             wt_available_protocols,
                         },
-                        now,
                     ));
                 }
             }
@@ -408,6 +395,9 @@ impl WebTransportEngine {
             ProtocolEvent::UserGetPeerCertificates { command_id } => {
                 new_effects.extend(self.connection.get_peer_certificates(command_id));
             }
+            ProtocolEvent::UserGetRemoteAddress { command_id } => {
+                new_effects.extend(self.connection.get_remote_address(command_id));
+            }
             ProtocolEvent::UserGetSessionDiagnostics {
                 command_id,
                 session_id,
@@ -450,7 +440,6 @@ impl WebTransportEngine {
                     command_id,
                     headers,
                     status_code,
-                    now,
                 ));
             }
             ProtocolEvent::UserResetStream {
@@ -542,7 +531,7 @@ impl WebTransportEngine {
                     end_stream,
                     headers,
                     stream_id,
-                } => effects.extend(self.h3.send_headers(stream_id, &headers, end_stream)),
+                } => effects.extend(H3::send_headers(stream_id, &headers, end_stream)),
                 Effect::StopH3RequestStream {
                     error_code,
                     stream_id,
@@ -585,37 +574,9 @@ impl WebTransportEngine {
 
         vec![Effect::FailUserCommand {
             command_id,
-            error_code: None,
+            error: CommandError::Cancelled,
             reason: reason.into(),
-            source: ErrorSource::Connection,
         }]
-    }
-
-    fn fail_pending_user_events(
-        &mut self,
-        error_code: Option<ErrorCode>,
-        reason: &'static str,
-    ) -> Vec<Effect> {
-        let mut effects = Vec::new();
-
-        while let Some(event) = self.pending_user_events.pop_front() {
-            let command_id = match event {
-                ProtocolEvent::UserCreateSession { command_id, .. }
-                | ProtocolEvent::UserCreateStream { command_id, .. } => Some(command_id),
-                _ => None,
-            };
-
-            if let Some(command_id) = command_id {
-                effects.push(Effect::FailUserCommand {
-                    command_id,
-                    error_code,
-                    reason: reason.into(),
-                    source: ErrorSource::Connection,
-                });
-            }
-        }
-
-        effects
     }
 }
 

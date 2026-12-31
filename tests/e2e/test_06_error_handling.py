@@ -9,15 +9,13 @@ from collections.abc import Awaitable, Callable
 from typing import Final
 
 from pywebtransport import (
-    ClientConfig,
-    ClientError,
-    ConnectionError,
-    SessionError,
-    StreamError,
-    TimeoutError,
+    ClientConfiguration,
     WebTransportClient,
+    WebTransportConnectionError,
+    WebTransportSessionError,
+    WebTransportStreamError,
+    initialize_tracing,
 )
-from pywebtransport.utils import init_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -27,7 +25,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_error_handling")
 
@@ -38,16 +36,16 @@ async def test_connection_timeout() -> bool:
     logger.info("-" * 50)
 
     unreachable_url = f"https://{SERVER_HOST}:9999/"
-    config = ClientConfig(connect_timeout=2.0, verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(connect_timeout=2.0, verify_mode=ssl.CERT_NONE)
 
     logger.info("Attempting connection to unreachable server: %s", unreachable_url)
     start_time = time.time()
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             await client.connect(url=unreachable_url)
         logger.error("FAILURE: Connection should have failed but it succeeded")
         return False
-    except (ClientError, ConnectionError, TimeoutError):
+    except (TimeoutError, WebTransportConnectionError):
         duration = time.time() - start_time
         logger.info("SUCCESS: Connection correctly failed after %.1fs", duration)
         return True
@@ -62,10 +60,10 @@ async def test_invalid_server_address() -> bool:
     logger.info("-" * 50)
 
     invalid_urls = ["https://invalid-hostname-for-testing.local/", "http://127.0.0.1:4433/"]
-    config = ClientConfig(connect_timeout=2.0, verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(connect_timeout=2.0, verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             for index, invalid_url in enumerate(invalid_urls):
                 logger.info("Testing invalid URL %d: %s", index + 1, invalid_url)
                 try:
@@ -85,10 +83,10 @@ async def test_stream_errors() -> bool:
     logger.info("Test 06C: Stream Error Handling")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
@@ -100,7 +98,7 @@ async def test_stream_errors() -> bool:
                     await stream.write(data=b"This should fail")
                     logger.error("FAILURE: Write on a closed stream should have failed")
                     return False
-                except StreamError:
+                except WebTransportStreamError:
                     logger.info("   - SUCCESS: Write on a closed stream correctly failed")
                 except Exception as e:
                     logger.error("   - FAILURE: Unexpected error on write: %s", e, exc_info=True)
@@ -117,10 +115,10 @@ async def test_read_timeout() -> bool:
     logger.info("Test 06D: Stream Read Timeout")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
@@ -131,7 +129,7 @@ async def test_read_timeout() -> bool:
                         await stream.read(max_size=1024)
                     logger.error("FAILURE: Read operation should have timed out")
                     return False
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     duration = time.time() - start_time
                     logger.info("SUCCESS: Read correctly timed out after %.1fs", duration)
                     await stream.close()
@@ -149,10 +147,10 @@ async def test_session_closure_handling() -> bool:
     logger.info("Test 06E: Operations on Closed Session")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Connected, session ID: %d", session.session_id)
@@ -164,7 +162,7 @@ async def test_session_closure_handling() -> bool:
                     await session.create_bidirectional_stream()
                     logger.error("FAILURE: Stream creation on closed session should have failed")
                     return False
-                except SessionError:
+                except WebTransportSessionError:
                     logger.info("   - SUCCESS: Stream creation correctly failed")
                 except Exception as e:
                     logger.error("   - FAILURE: Unexpected error: %s", e, exc_info=True)
@@ -175,7 +173,7 @@ async def test_session_closure_handling() -> bool:
                     await session.send_datagram(data=b"This should fail")
                     logger.error("FAILURE: Datagram send on closed session should have failed")
                     return False
-                except SessionError:
+                except WebTransportSessionError:
                     logger.info("   - SUCCESS: Datagram send correctly failed")
                 except Exception as e:
                     logger.error("   - FAILURE: Unexpected error: %s", e, exc_info=True)
@@ -192,10 +190,10 @@ async def test_malformed_operations() -> bool:
     logger.info("Test 06F: Malformed Operations")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
@@ -205,8 +203,8 @@ async def test_malformed_operations() -> bool:
                     await stream.write(data=None)  # type: ignore
                     logger.error("FAILURE: Writing None should have failed")
                     return False
-                except StreamError:
-                    logger.info("   - SUCCESS: Writing None correctly failed with StreamError")
+                except TypeError:
+                    logger.info("   - SUCCESS: Writing None correctly failed with TypeError")
                 except Exception as e:
                     logger.error("   - FAILURE: Unexpected error for None write: %s", e, exc_info=True)
                     return False

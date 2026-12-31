@@ -10,21 +10,20 @@ from typing import Final, Literal
 from urllib.parse import parse_qs, urlparse
 
 from pywebtransport import (
-    ConnectionError,
-    DatagramError,
-    ServerConfig,
-    SessionError,
-    StreamError,
+    ServerConfiguration,
     StreamResetReceived,
-    TimeoutError,
     WebTransportBidirectionalStream,
     WebTransportConnection,
+    WebTransportConnectionError,
+    WebTransportError,
     WebTransportReceiveStream,
     WebTransportServer,
     WebTransportSession,
+    WebTransportSessionError,
+    WebTransportStreamError,
 )
 from pywebtransport import __version__ as LIB_VERSION
-from pywebtransport.utils import generate_certificate
+from pywebtransport import generate_certificate
 
 CERTIFICATE_HOST: Final[str] = "localhost"
 CA_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}_ca.crt")
@@ -62,7 +61,7 @@ def attach_baton_handler(*, stream: WebTransportBidirectionalStream, task_group:
     async def reset_stream() -> None:
         try:
             await stream.reset(error_code=ERR_WHATEVER)
-        except (ConnectionError, StreamError) as e:
+        except WebTransportError as e:
             logger.debug("Stream %d reset failed: %s", stream.stream_id, e)
 
     def on_reset(event: StreamResetReceived) -> None:
@@ -84,7 +83,7 @@ async def discard_stream(*, stream: WebTransportReceiveStream) -> None:
     try:
         async for _ in stream:
             pass
-    except (ConnectionError, StreamError) as e:
+    except WebTransportError as e:
         logger.debug("Stream %d discard ended: %s", stream.stream_id, e)
 
 
@@ -109,9 +108,9 @@ async def echo_datagrams(*, session: WebTransportSession) -> None:
             data = await session.read_datagram()
             try:
                 await session.send_datagram(data=data)
-            except DatagramError as e:
+            except ValueError as e:
                 logger.debug("Datagram echo dropped for session %d: %s", session.session_id, e)
-    except (ConnectionError, SessionError) as e:
+    except (WebTransportConnectionError, WebTransportSessionError) as e:
         logger.debug("Datagram echo ended for session %d: %s", session.session_id, e)
 
 
@@ -129,7 +128,7 @@ async def echo_stream(*, stream: WebTransportBidirectionalStream) -> None:
         async for chunk in stream:
             await stream.write(data=chunk)
         await stream.write(data=b"", end_stream=True)
-    except (ConnectionError, StreamError) as e:
+    except WebTransportError as e:
         logger.debug("Stream %d echo ended: %s", stream.stream_id, e)
 
 
@@ -166,15 +165,15 @@ async def pass_batons(*, session: WebTransportSession, count: int, baton: int) -
         for _ in range(count):
             try:
                 stream = await session.create_unidirectional_stream()
-            except (StreamError, TimeoutError):
+            except TimeoutError:
                 await session.close(error_code=ERR_DA_YAMN, reason="insufficient stream credit")
                 return
             async with asyncio.timeout(delay=BATON_TIMEOUT):
-                await stream.write_all(data=create_baton_message(baton=baton), end_stream=True)
-    except asyncio.TimeoutError:
+                await stream.write(data=create_baton_message(baton=baton), end_stream=True)
+    except TimeoutError:
         await session.close(error_code=ERR_BORED, reason="baton timeout")
         return
-    except (ConnectionError, SessionError, StreamError) as e:
+    except WebTransportError as e:
         logger.debug("Baton start ended for session %d: %s", session.session_id, e)
         return
 
@@ -196,7 +195,7 @@ async def process_baton_datagrams(*, session: WebTransportSession) -> None:
             if not is_valid_baton_datagram(data=data):
                 await session.close(error_code=ERR_BRUH, reason="malformed baton datagram")
                 return
-    except (ConnectionError, SessionError) as e:
+    except (WebTransportConnectionError, WebTransportSessionError) as e:
         logger.debug("Baton datagram processing ended for session %d: %s", session.session_id, e)
 
 
@@ -211,13 +210,14 @@ async def process_baton_message(
 ) -> None:
     """Process an incoming Baton message, per Devious Baton Section 4.2."""
     try:
-        padding_length, length_encoded = await read_varint(stream=stream)
-        if padding_length > MAX_PADDING_SIZE:
-            await session.close(error_code=ERR_SUS, reason="padding too large")
-            return
+        async with asyncio.timeout(delay=BATON_TIMEOUT):
+            padding_length, length_encoded = await read_varint(stream=stream)
+            if padding_length > MAX_PADDING_SIZE:
+                await session.close(error_code=ERR_SUS, reason="padding too large")
+                return
 
-        padding = await stream.readexactly(size=padding_length)
-        baton_encoded = await stream.readexactly(size=1)
+            padding = await stream.readexactly(size=padding_length)
+            baton_encoded = await stream.readexactly(size=1)
         baton = baton_encoded[0]
 
         if expected_baton is not None and baton != expected_baton:
@@ -233,7 +233,7 @@ async def process_baton_message(
         if baton % 7 == 0:
             try:
                 await session.send_datagram(data=length_encoded + padding + baton_encoded)
-            except DatagramError as e:
+            except ValueError as e:
                 logger.debug("Baton datagram dropped for session %d: %s", session.session_id, e)
 
         next_baton = (baton + 1) % 256
@@ -243,24 +243,24 @@ async def process_baton_message(
             case "bidi_peer":
                 if isinstance(stream, WebTransportBidirectionalStream):
                     async with asyncio.timeout(delay=BATON_TIMEOUT):
-                        await stream.write_all(data=message, end_stream=True)
+                        await stream.write(data=message, end_stream=True)
             case "bidi_self":
                 try:
                     unidirectional_stream = await session.create_unidirectional_stream()
-                except (StreamError, TimeoutError):
+                except TimeoutError:
                     await session.close(error_code=ERR_DA_YAMN, reason="insufficient stream credit")
                     return
                 async with asyncio.timeout(delay=BATON_TIMEOUT):
-                    await unidirectional_stream.write_all(data=message, end_stream=True)
+                    await unidirectional_stream.write(data=message, end_stream=True)
             case "uni":
                 try:
                     bidirectional_stream = await session.create_bidirectional_stream()
-                except (StreamError, TimeoutError):
+                except TimeoutError:
                     await session.close(error_code=ERR_DA_YAMN, reason="insufficient stream credit")
                     return
                 attach_baton_handler(stream=bidirectional_stream, task_group=task_group)
                 async with asyncio.timeout(delay=BATON_TIMEOUT):
-                    await bidirectional_stream.write_all(data=message, end_stream=True)
+                    await bidirectional_stream.write(data=message, end_stream=True)
                 await process_baton_message(
                     session=session,
                     stream=bidirectional_stream,
@@ -271,12 +271,12 @@ async def process_baton_message(
                 )
     except asyncio.IncompleteReadError:
         await session.close(error_code=ERR_BRUH, reason="malformed baton")
-    except (asyncio.TimeoutError, TimeoutError):
+    except TimeoutError:
         await session.close(error_code=ERR_BORED, reason="baton timeout")
-    except StreamError as e:
+    except WebTransportStreamError as e:
         if e.error_code != ERR_I_LIED:
             await session.close(error_code=ERR_SUS, reason="stream processing error")
-    except (ConnectionError, SessionError) as e:
+    except (WebTransportConnectionError, WebTransportSessionError) as e:
         logger.debug("Baton message processing ended for session %d: %s", session.session_id, e)
 
 
@@ -370,14 +370,14 @@ async def main() -> None:
             host=CERTIFICATE_HOST, cafile=str(CA_PATH), certfile=str(CERTIFICATE_PATH), keyfile=str(KEY_PATH)
         )
 
-    config = ServerConfig(
+    configuration = ServerConfiguration(
         bind_host=SERVER_HOST,
         bind_port=SERVER_PORT,
         certfile=str(CERTIFICATE_PATH),
         keyfile=str(KEY_PATH),
     )
 
-    async with WebTransportServer(config=config) as server:
+    async with WebTransportServer(configuration=configuration) as server:
         await server.listen()
         logger.info("Interop server (v%s) listening on https://[%s]:%d", LIB_VERSION, SERVER_HOST, SERVER_PORT)
 

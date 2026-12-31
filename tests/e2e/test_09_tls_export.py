@@ -8,8 +8,13 @@ import sys
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from pywebtransport import ClientConfig, ConnectionError, SessionError, WebTransportClient
-from pywebtransport.utils import init_tracing
+from pywebtransport import (
+    ClientConfiguration,
+    WebTransportClient,
+    WebTransportConnectionError,
+    WebTransportSessionError,
+    initialize_tracing,
+)
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -19,7 +24,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_tls_export")
 
@@ -29,10 +34,10 @@ async def test_e2e_symmetry() -> bool:
     logger.info("Test 09A: E2E Symmetry")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL + "keying-material-export") as session:
                 await session.wait_ready()
                 label = "EXPORTER-WebTransport-Test"
@@ -48,7 +53,7 @@ async def test_e2e_symmetry() -> bool:
                     }
                 ).encode(encoding="utf-8")
 
-                await stream.write_all(data=request_payload, end_stream=True)
+                await stream.write(data=request_payload, end_stream=True)
 
                 client_key = await session.export_keying_material(label=label, context=context, length=length)
                 logger.info("Client locally derived key: %s", client_key.hex())
@@ -76,10 +81,10 @@ async def test_context_and_label_isolation() -> bool:
     logger.info("Test 09B: Context & Label Isolation")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 base_label = "test-label-A"
@@ -119,10 +124,10 @@ async def test_error_handling() -> bool:
     logger.info("Test 09C: Error Handling & Boundaries")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 await session.close()
@@ -131,7 +136,7 @@ async def test_error_handling() -> bool:
                     await session.export_keying_material(label="invalid-state", context=b"test", length=16)
                     logger.error("FAILURE: Exporting keying material on a closed session did not raise an exception")
                     return False
-                except (ConnectionError, SessionError) as e:
+                except (WebTransportConnectionError, WebTransportSessionError) as e:
                     logger.info("SUCCESS: Properly caught exception for closed session: %s", e)
                     return True
 

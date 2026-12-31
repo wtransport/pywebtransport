@@ -1,16 +1,34 @@
 //! Protocol event and effect definitions.
 
 use std::borrow::Cow;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
 use crate::common::types::{
-    CommandId, ConnectionHandle, ErrorCode, ErrorSource, Headers, SessionId, StreamId,
+    ApplicationErrorCode, CommandId, ConnectionHandle, ConnectionTermination, H3ErrorCode, Headers,
+    QuicErrorCode, SessionId, StreamId,
 };
 use crate::protocol::connection::{ConnectionDiagnostics, ConnectionEvent};
 use crate::protocol::h3::{H3Capsule, H3Settings};
 use crate::protocol::session::{SessionDiagnostics, SessionEvent};
 use crate::protocol::stream::{StreamDiagnostics, StreamEvent};
+
+#[derive(Clone, Debug)]
+pub(crate) enum CommandError {
+    Cancelled,
+    ConnectionTerminated {
+        error: Option<Arc<ConnectionError>>,
+    },
+    Invalid,
+    SessionTerminated {
+        error: Option<Arc<SessionError>>,
+    },
+    StreamTerminated {
+        error_code: Option<ApplicationErrorCode>,
+    },
+}
 
 #[allow(
     variant_size_differences,
@@ -21,15 +39,25 @@ pub(crate) enum CommandResult {
     ConnectionDiagnostics(Box<ConnectionDiagnostics>),
     ConnectionHandle(ConnectionHandle),
     Datagram(Bytes),
+    DatagramSent(bool),
     KeyingMaterial(Bytes),
     MaxDatagramSize(u64),
     None,
     PeerCertificates(Vec<Bytes>),
+    RemoteAddress(SocketAddr),
     SessionDiagnostics(Box<SessionDiagnostics>),
     SessionId(SessionId),
     StreamData(Bytes),
     StreamDiagnostics(Box<StreamDiagnostics>),
     StreamId(StreamId),
+}
+
+#[derive(Debug)]
+pub(crate) struct ConnectionError {
+    pub(crate) h3_error_code: Option<H3ErrorCode>,
+    pub(crate) quic_error_code: Option<QuicErrorCode>,
+    pub(crate) reason: Option<Cow<'static, str>>,
+    pub(crate) termination: ConnectionTermination,
 }
 
 #[derive(Clone, Debug)]
@@ -38,7 +66,7 @@ pub(crate) enum Effect {
         stream_id: StreamId,
     },
     CloseQuicConnection {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         reason: Option<Cow<'static, str>>,
         timeout: Option<f64>,
     },
@@ -73,9 +101,8 @@ pub(crate) enum Effect {
     },
     FailUserCommand {
         command_id: CommandId,
-        error_code: Option<ErrorCode>,
+        error: CommandError,
         reason: Cow<'static, str>,
-        source: ErrorSource,
     },
     GetH3MaxDatagramSize {
         command_id: CommandId,
@@ -85,16 +112,22 @@ pub(crate) enum Effect {
         command_id: CommandId,
         header_length: usize,
     },
+    GetQuicRemoteAddress {
+        command_id: CommandId,
+    },
     GetTlsKeyingMaterial {
         command_id: CommandId,
         context: Bytes,
         label: String,
-        length: u32,
+        length: u16,
     },
     GetTlsPeerCertificates {
         command_id: CommandId,
     },
     ReceiveH3Capsule {
+        stream_id: StreamId,
+    },
+    ReceiveQuicResetStream {
         stream_id: StreamId,
     },
     ReceiveQuicStopSending {
@@ -105,12 +138,15 @@ pub(crate) enum Effect {
         stream_id: StreamId,
     },
     ResetH3RequestStream {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
     },
     ResetQuicStream {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
+    },
+    ReturnUserCommand {
+        command_id: CommandId,
     },
     SendH3Capsule {
         capsule: H3Capsule,
@@ -134,16 +170,17 @@ pub(crate) enum Effect {
         payload: Bytes,
     },
     SendQuicStreamData {
+        command_id: Option<CommandId>,
         data: Bytes,
         end_stream: bool,
         stream_id: StreamId,
     },
     StopH3RequestStream {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
     },
     StopQuicStream {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
     },
 }
@@ -167,7 +204,7 @@ pub(crate) enum ProtocolEvent {
         command_id: CommandId,
     },
     H3RequestStreamClosed {
-        error_code: Option<ErrorCode>,
+        error_code: Option<H3ErrorCode>,
         stream_id: StreamId,
     },
     H3RequestStreamCreated {
@@ -178,14 +215,14 @@ pub(crate) enum ProtocolEvent {
         stream_id: StreamId,
     },
     H3ResetStreamReceived {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
     },
     H3SettingsReceived {
         settings: H3Settings,
     },
     H3StopSendingReceived {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
     },
     H3WebTransportStreamBlocked {
@@ -206,8 +243,7 @@ pub(crate) enum ProtocolEvent {
     InternalCloseConnection,
     InternalPruneEarlyEvents,
     QuicConnectionClosed {
-        error_code: ErrorCode,
-        reason: Cow<'static, str>,
+        error: Arc<ConnectionError>,
     },
     QuicConnectionEstablished {
         max_datagram_frame_size_received: bool,
@@ -219,11 +255,11 @@ pub(crate) enum ProtocolEvent {
         is_unidirectional: bool,
     },
     QuicResetStreamReceived {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
     },
     QuicStopSendingReceived {
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         stream_id: StreamId,
     },
     QuicStreamBlocked {
@@ -240,12 +276,19 @@ pub(crate) enum ProtocolEvent {
     QuicStreamDataAcknowledged {
         stream_id: StreamId,
     },
+    QuicStreamDataBlocked {
+        stream_id: StreamId,
+        unsent_length: usize,
+    },
     QuicStreamDataReceived {
         data: Bytes,
         stream_ended: bool,
         stream_id: StreamId,
     },
     QuicStreamDataSent {
+        stream_id: StreamId,
+    },
+    QuicStreamDataUnblocked {
         stream_id: StreamId,
     },
     QuicStreamReceived {
@@ -266,12 +309,12 @@ pub(crate) enum ProtocolEvent {
     },
     UserCloseConnection {
         command_id: CommandId,
-        error_code: ErrorCode,
+        error_code: H3ErrorCode,
         reason: Option<Cow<'static, str>>,
     },
     UserCloseSession {
         command_id: CommandId,
-        error_code: ErrorCode,
+        error_code: ApplicationErrorCode,
         reason: Option<Cow<'static, str>>,
         session_id: SessionId,
     },
@@ -300,7 +343,7 @@ pub(crate) enum ProtocolEvent {
         command_id: CommandId,
         context: Bytes,
         label: String,
-        length: u32,
+        length: u16,
         session_id: SessionId,
     },
     UserGetMaxDatagramSize {
@@ -308,6 +351,9 @@ pub(crate) enum ProtocolEvent {
         session_id: SessionId,
     },
     UserGetPeerCertificates {
+        command_id: CommandId,
+    },
+    UserGetRemoteAddress {
         command_id: CommandId,
     },
     UserGetSessionDiagnostics {
@@ -335,7 +381,7 @@ pub(crate) enum ProtocolEvent {
     },
     UserResetStream {
         command_id: CommandId,
-        error_code: ErrorCode,
+        error_code: ApplicationErrorCode,
         stream_id: StreamId,
     },
     UserSendDatagram {
@@ -345,7 +391,7 @@ pub(crate) enum ProtocolEvent {
     },
     UserStopStream {
         command_id: CommandId,
-        error_code: ErrorCode,
+        error_code: ApplicationErrorCode,
         stream_id: StreamId,
     },
     UserWriteStream {
@@ -354,6 +400,14 @@ pub(crate) enum ProtocolEvent {
         end_stream: bool,
         stream_id: StreamId,
     },
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionError {
+    pub(crate) error_code: Option<ApplicationErrorCode>,
+    pub(crate) reason: Option<String>,
+    pub(crate) response_headers: Option<Headers>,
+    pub(crate) status_code: Option<u16>,
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ from typing import Any, Final, cast
 import pytest
 from pytest_benchmark.fixture import BenchmarkFixture
 
-from pywebtransport import ClientConfig, WebTransportClient, WebTransportSession
+from pywebtransport import ClientConfiguration, WebTransportClient, WebTransportSession
 
 SERVER_URL_BASE: Final[str] = "https://127.0.0.1:4433"
 WARMUP_ROUNDS: Final[int] = 5
@@ -25,20 +25,20 @@ logging.basicConfig(level=logging.CRITICAL, format="%(asctime)s - %(name)s - %(l
 
 
 @pytest.fixture
-def client_config() -> ClientConfig:
-    return ClientConfig(max_connections=4000, verify_mode=ssl.CERT_NONE)
+def client_configuration() -> ClientConfiguration:
+    return ClientConfiguration(max_connections=4000, verify_mode=ssl.CERT_NONE)
 
 
 class TestConcurrency:
 
-    def test_multiplexing_rate(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
+    def test_multiplexing_rate(self, *, benchmark: BenchmarkFixture, client_configuration: ClientConfiguration) -> None:
         url = f"{SERVER_URL_BASE}/discard"
 
-        with self._synchronous_session(config=client_config, url=url) as (loop, session):
+        with self._synchronous_session(configuration=client_configuration, url=url) as (loop, session):
 
             async def stream_worker() -> None:
                 stream = await session.create_bidirectional_stream()
-                await stream.write_all(data=STATIC_VIEW, end_stream=True)
+                await stream.write(data=STATIC_VIEW, end_stream=True)
                 await stream.read_all()
 
             async def run_multiplexing() -> None:
@@ -57,10 +57,10 @@ class TestConcurrency:
         streams_per_second = CONCURRENT_STREAMS / mean_time if mean_time > 0 else 0
         benchmark.extra_info["streams_per_second"] = streams_per_second
 
-    def test_connection_rate(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
+    def test_connection_rate(self, *, benchmark: BenchmarkFixture, client_configuration: ClientConfiguration) -> None:
         url = f"{SERVER_URL_BASE}/latency"
 
-        with self._synchronous_client(config=client_config) as (loop, client):
+        with self._synchronous_client(configuration=client_configuration) as (loop, client):
             sessions: list[WebTransportSession] = []
 
             async def connect_worker() -> None:
@@ -94,28 +94,32 @@ class TestConcurrency:
 
     @contextlib.contextmanager
     def _synchronous_client(
-        self, *, config: ClientConfig
+        self, *, configuration: ClientConfiguration
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportClient], None, None]:
         with asyncio.Runner() as runner:
             loop = runner.get_loop()
             stack = contextlib.AsyncExitStack()
 
             try:
-                client = loop.run_until_complete(future=stack.enter_async_context(cm=WebTransportClient(config=config)))
+                client = loop.run_until_complete(
+                    future=stack.enter_async_context(cm=WebTransportClient(configuration=configuration))
+                )
                 yield loop, client
             finally:
                 loop.run_until_complete(future=stack.aclose())
 
     @contextlib.contextmanager
     def _synchronous_session(
-        self, *, config: ClientConfig, url: str
+        self, *, configuration: ClientConfiguration, url: str
     ) -> Generator[tuple[asyncio.AbstractEventLoop, WebTransportSession], None, None]:
         with asyncio.Runner() as runner:
             loop = runner.get_loop()
             stack = contextlib.AsyncExitStack()
 
             try:
-                client = loop.run_until_complete(future=stack.enter_async_context(cm=WebTransportClient(config=config)))
+                client = loop.run_until_complete(
+                    future=stack.enter_async_context(cm=WebTransportClient(configuration=configuration))
+                )
                 session = loop.run_until_complete(future=client.connect(url=url))
                 loop.run_until_complete(future=stack.enter_async_context(cm=session))
                 loop.run_until_complete(future=session.wait_ready())

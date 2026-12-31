@@ -2,13 +2,14 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyTuple;
 
 use crate::common::types::{
-    ConnectionState, SessionState, StreamDirection, StreamReceiveState, StreamSendState,
+    ConnectionState, ConnectionTermination, SessionState, StreamDirection, StreamReceiveState,
+    StreamSendState,
 };
 
 static TYPE_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
@@ -28,6 +29,24 @@ impl<'py> IntoPyObject<'py> for ConnectionState {
         };
 
         enumeration_to_py(py, "ConnectionState", value)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for ConnectionTermination {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        let value = match self {
+            Self::IdleTimeout => "idle_timeout",
+            Self::LocalClose => "local_close",
+            Self::PeerClose => "peer_close",
+            Self::StatelessReset => "stateless_reset",
+            Self::VersionNegotiation => "version_negotiation",
+        };
+
+        enumeration_to_py(py, "ConnectionTermination", value)
     }
 }
 
@@ -100,31 +119,23 @@ impl<'py> IntoPyObject<'py> for StreamSendState {
 }
 
 pub(super) fn extract_socket_address(object: &Bound<'_, PyAny>) -> PyResult<SocketAddr> {
-    if let Ok((ip, port, flowinfo, scope_id)) = object.extract::<(String, u16, u32, u32)>() {
-        let ip: Ipv6Addr = ip.parse().map_err(|e| {
-            PyValueError::new_err(format!(
-                "socket_address convert invalid actual={ip} err={e}"
-            ))
-        })?;
-
+    if let Ok((ip, port, flowinfo, scope_id)) = object.extract::<(String, u16, u32, u32)>()
+        && let Ok(ip) = ip.parse::<Ipv6Addr>()
+    {
         Ok(SocketAddr::V6(SocketAddrV6::new(
             ip,
             port,
             flowinfo.to_be(),
             scope_id,
         )))
-    } else if let Ok((ip, port)) = object.extract::<(String, u16)>() {
-        let ip: Ipv4Addr = ip.parse().map_err(|e| {
-            PyValueError::new_err(format!(
-                "socket_address convert invalid actual={ip} err={e}"
-            ))
-        })?;
-
+    } else if let Ok((ip, port)) = object.extract::<(String, u16)>()
+        && let Ok(ip) = ip.parse::<Ipv4Addr>()
+    {
         Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
     } else {
-        Err(PyValueError::new_err(format!(
-            "socket_address convert invalid actual={object}"
-        )))
+        Err(PyRuntimeError::new_err(
+            "runtime_socket_address convert invalid",
+        ))
     }
 }
 

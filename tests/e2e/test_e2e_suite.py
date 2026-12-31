@@ -8,7 +8,7 @@ from collections.abc import Generator
 
 import pytest
 
-from pywebtransport import ClientConfig, ClientError, ConnectionError, TimeoutError, WebTransportClient
+from pywebtransport import ClientConfiguration, WebTransportClient, WebTransportConnectionError
 
 from .test_01_basic_connection import test_basic_connection as run_01_basic_connection
 from .test_02_simple_stream import test_multiple_messages as run_02_multiple_messages
@@ -58,14 +58,14 @@ from .test_10_optimistic_sending import test_session_establishment as run_10_ses
 
 
 async def _is_server_ready() -> bool:
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
     for _ in range(60):
         try:
-            async with WebTransportClient(config=config) as client:
+            async with WebTransportClient(configuration=configuration) as client:
                 async with await client.connect(url="https://127.0.0.1:4433/") as session:
                     await session.wait_ready()
                     return True
-        except (ClientError, ConnectionError, TimeoutError):
+        except (TimeoutError, WebTransportConnectionError):
             await asyncio.sleep(delay=0.5)
     return False
 

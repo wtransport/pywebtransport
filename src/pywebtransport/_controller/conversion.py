@@ -20,6 +20,7 @@ from pywebtransport._controller.events import (
     FailUserCommand,
     ProtocolEvent,
     ReactorShutdown,
+    ReturnUserCommand,
     RuntimeEvent,
     SessionEvent,
     StreamEvent,
@@ -36,6 +37,7 @@ from pywebtransport._controller.events import (
     UserGetKeyingMaterial,
     UserGetMaxDatagramSize,
     UserGetPeerCertificates,
+    UserGetRemoteAddress,
     UserGetSessionDiagnostics,
     UserGetStreamDiagnostics,
     UserReadDatagram,
@@ -92,8 +94,11 @@ def convert_effect(*, effect_tuple: tuple[int, Any]) -> Effect:
         case abi.FAIL_USER_COMMAND:
             command_id, exception = payload
             return FailUserCommand(command_id=command_id, exception=exception)
+        case abi.RETURN_USER_COMMAND:
+            (command_id,) = payload
+            return ReturnUserCommand(command_id=command_id)
         case _:
-            raise ValueError(f"rt_event convert invalid actual={opcode}")
+            raise RuntimeError("runtime_effect convert invalid")
 
 
 def convert_protocol_event(*, event: ProtocolEvent) -> tuple[int, tuple[Any, ...]]:
@@ -130,6 +135,8 @@ def convert_protocol_event(*, event: ProtocolEvent) -> tuple[int, tuple[Any, ...
             return abi.USER_GET_MAX_DATAGRAM_SIZE, (event.command_id, event.session_id)
         case UserGetPeerCertificates():
             return abi.USER_GET_PEER_CERTIFICATES, (event.command_id,)
+        case UserGetRemoteAddress():
+            return abi.USER_GET_REMOTE_ADDRESS, (event.command_id,)
         case UserGetSessionDiagnostics():
             return abi.USER_GET_SESSION_DIAGNOSTICS, (event.command_id, event.session_id)
         case UserGetStreamDiagnostics():
@@ -161,12 +168,13 @@ def convert_runtime_event(*, event_tuple: tuple[int, Any]) -> RuntimeEvent:
             effects, handle = payload
             return ConnectionEffects(effects=effects, handle=handle)
         case abi.CONNECTION_SPAWNED:
-            effects, handle, remote_address = payload
-            return ConnectionSpawned(effects=effects, handle=handle, remote_address=remote_address)
+            (handle,) = payload
+            return ConnectionSpawned(handle=handle)
         case abi.REACTOR_SHUTDOWN:
-            return ReactorShutdown()
+            (is_panicking,) = payload
+            return ReactorShutdown(is_panicking=is_panicking)
         case _:
-            raise ValueError(f"rt_event convert invalid actual={opcode}")
+            raise RuntimeError("runtime_event convert invalid")
 
 
 def _convert_connection_event(*, connection_handle: ConnectionHandle, event_tuple: tuple[int, Any]) -> ConnectionEvent:
@@ -174,8 +182,14 @@ def _convert_connection_event(*, connection_handle: ConnectionHandle, event_tupl
 
     match opcode:
         case abi.CONNECTION_CLOSED:
-            error_code, reason = payload
-            return ConnectionClosed(connection_handle=connection_handle, error_code=error_code, reason=reason)
+            h3_error_code, quic_error_code, reason, termination = payload
+            return ConnectionClosed(
+                connection_handle=connection_handle,
+                h3_error_code=h3_error_code,
+                quic_error_code=quic_error_code,
+                reason=reason,
+                termination=termination,
+            )
         case abi.CONNECTION_ESTABLISHED:
             return ConnectionEstablished(connection_handle=connection_handle)
         case abi.CONNECTION_MAX_STREAMS_BIDI_UPDATED:
@@ -183,7 +197,7 @@ def _convert_connection_event(*, connection_handle: ConnectionHandle, event_tupl
         case abi.CONNECTION_MAX_STREAMS_UNI_UPDATED:
             return ConnectionMaxStreamsUniUpdated(connection_handle=connection_handle)
         case _:
-            raise ValueError(f"rt_event convert invalid actual={opcode}")
+            raise RuntimeError("runtime_event convert invalid")
 
 
 def _convert_session_event(*, session_id: SessionId, event_tuple: tuple[int, Any]) -> SessionEvent:
@@ -191,8 +205,9 @@ def _convert_session_event(*, session_id: SessionId, event_tuple: tuple[int, Any
 
     match opcode:
         case abi.SESSION_CLOSED:
-            error_code, reason, response_headers, status_code = payload
+            connection_error, error_code, reason, response_headers, status_code = payload
             return SessionClosed(
+                connection_error=connection_error,
                 error_code=error_code,
                 reason=reason,
                 response_headers=response_headers,
@@ -235,7 +250,7 @@ def _convert_session_event(*, session_id: SessionId, event_tuple: tuple[int, Any
         case abi.SESSION_STREAMS_BLOCKED_UNI:
             return SessionStreamsBlockedUni(session_id=session_id)
         case _:
-            raise ValueError(f"rt_event convert invalid actual={opcode}")
+            raise RuntimeError("runtime_event convert invalid")
 
 
 def _convert_stream_event(*, stream_id: StreamId, event_tuple: tuple[int, Any]) -> StreamEvent:
@@ -245,7 +260,8 @@ def _convert_stream_event(*, stream_id: StreamId, event_tuple: tuple[int, Any]) 
         case abi.STREAM_ALL_DATA_COMMITTED:
             return StreamAllDataCommitted(stream_id=stream_id)
         case abi.STREAM_CLOSED:
-            return StreamClosed(stream_id=stream_id)
+            receive_error, send_error = payload
+            return StreamClosed(receive_error=receive_error, send_error=send_error, stream_id=stream_id)
         case abi.STREAM_OPENED:
             direction, is_peer_initiated, session_id = payload
             return StreamOpened(
@@ -258,4 +274,4 @@ def _convert_stream_event(*, stream_id: StreamId, event_tuple: tuple[int, Any]) 
             (error_code,) = payload
             return StreamStopSendingReceived(error_code=error_code, stream_id=stream_id)
         case _:
-            raise ValueError(f"rt_event convert invalid actual={opcode}")
+            raise RuntimeError("runtime_event convert invalid")

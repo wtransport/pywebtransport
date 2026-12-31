@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.16.0,<2.0"]
+requires = ["maturin>=1.17.3,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -46,7 +46,7 @@ dev = [
     "black>=26.12.0,<27.0.0",
     "flake8>=7.5.0,<8.0.0",
     "isort>=9.0.2,<10.0.0",
-    "maturin[patchelf]>=1.16.0,<2.0",
+    "maturin[patchelf]>=1.17.3,<2.0",
     "mypy>=2.5.0,<3.0.0",
     "pywebtransport[test]",
 ]
@@ -58,7 +58,7 @@ test = [
     "pytest-benchmark>=5.3.1,<6.0.0",
     "pytest-cov>=7.1.0,<8.0.0",
     "pytest-mock>=3.17.0,<4.0.0",
-    "types-psutil>=7.2.2.20261217,<8.0.0",
+    "types-psutil>=7.2.2.20261223,<8.0.0",
 ]
 
 [project.urls]

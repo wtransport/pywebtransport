@@ -8,8 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from pywebtransport import ClientConfig, ConnectionError, TimeoutError, WebTransportClient
-from pywebtransport.utils import init_tracing
+from pywebtransport import ClientConfiguration, WebTransportClient, WebTransportConnectionError, initialize_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -19,7 +18,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_data_transfer")
 
@@ -36,10 +35,10 @@ async def test_small_data() -> bool:
     logger.info("-" * 50)
 
     test_sizes = [10, 100, 500, 1000]
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 for size in test_sizes:
@@ -47,7 +46,7 @@ async def test_small_data() -> bool:
                     test_data = generate_test_data(size=size)
                     stream = await session.create_bidirectional_stream()
 
-                    await stream.write_all(data=test_data, end_stream=True)
+                    await stream.write(data=test_data, end_stream=True)
                     response = await stream.read_all()
 
                     expected = b"ECHO: " + test_data
@@ -58,7 +57,7 @@ async def test_small_data() -> bool:
 
                 logger.info("SUCCESS: All small data transfers completed successfully")
                 return True
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -72,10 +71,10 @@ async def test_medium_data() -> bool:
     logger.info("-" * 50)
 
     test_sizes = [1024, 4096, 16384, 65536]
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 for size in test_sizes:
@@ -84,7 +83,7 @@ async def test_medium_data() -> bool:
                     test_data = generate_test_data(size=size)
                     stream = await session.create_bidirectional_stream()
 
-                    await stream.write_all(data=test_data, end_stream=True)
+                    await stream.write(data=test_data, end_stream=True)
                     response_data = await stream.read_all()
 
                     expected = b"ECHO: " + test_data
@@ -95,7 +94,7 @@ async def test_medium_data() -> bool:
 
                 logger.info("SUCCESS: All medium data transfers completed successfully")
                 return True
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -110,10 +109,10 @@ async def test_chunked_transfer() -> bool:
 
     total_size = 32768
     chunk_size = 4096
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 test_data = generate_test_data(size=total_size)
@@ -136,7 +135,7 @@ async def test_chunked_transfer() -> bool:
 
                 logger.info("SUCCESS: Chunked transfer completed successfully")
                 return True
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -149,17 +148,17 @@ async def test_binary_data() -> bool:
     logger.info("Test 04D: Binary Data Transfer")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 binary_data = bytes(range(256)) * 100
                 logger.info("Testing transfer of %d raw binary bytes", len(binary_data))
                 stream = await session.create_bidirectional_stream()
 
-                await stream.write_all(data=binary_data, end_stream=True)
+                await stream.write(data=binary_data, end_stream=True)
                 response_data = await stream.read_all()
 
                 expected = b"ECHO: " + binary_data
@@ -169,7 +168,7 @@ async def test_binary_data() -> bool:
 
                 logger.info("SUCCESS: Binary data transfer completed without corruption")
                 return True
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -183,10 +182,10 @@ async def test_performance_benchmark() -> bool:
     logger.info("-" * 50)
 
     test_size = 1024 * 1024
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 test_data = generate_test_data(size=test_size)
@@ -194,7 +193,7 @@ async def test_performance_benchmark() -> bool:
 
                 logger.info("Starting 1MB round-trip transfer...")
                 start_time = time.time()
-                await stream.write_all(data=test_data, end_stream=True)
+                await stream.write(data=test_data, end_stream=True)
                 response_data = await stream.read_all()
                 duration = time.time() - start_time
 
@@ -209,7 +208,7 @@ async def test_performance_benchmark() -> bool:
                 logger.info("   - Total round-trip time: %.3fs", duration)
                 logger.info("   - Aggregate throughput: %.2f MB/s", throughput)
                 return True
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:

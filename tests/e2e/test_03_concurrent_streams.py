@@ -9,15 +9,14 @@ from collections.abc import Awaitable, Callable
 from typing import Final
 
 from pywebtransport import (
-    ClientConfig,
-    ConnectionError,
+    ClientConfiguration,
     ConnectionMaxStreamsBidiUpdated,
-    StreamError,
-    TimeoutError,
     WebTransportClient,
+    WebTransportConnectionError,
     WebTransportSession,
+    WebTransportStreamError,
+    initialize_tracing,
 )
-from pywebtransport.utils import init_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -27,7 +26,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_concurrent_streams")
 
@@ -38,10 +37,10 @@ async def test_sequential_streams() -> bool:
     logger.info("-" * 50)
 
     stream_count = 3
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Connected, session ID: %d", session.session_id)
@@ -51,7 +50,7 @@ async def test_sequential_streams() -> bool:
                     logger.info("Creating and testing stream %d/%d...", stream_number, stream_count)
                     stream = await session.create_bidirectional_stream()
                     test_message = f"Sequential stream {stream_number}".encode()
-                    await stream.write_all(data=test_message, end_stream=True)
+                    await stream.write(data=test_message, end_stream=True)
                     response = await stream.read_all()
 
                     expected = b"ECHO: " + test_message
@@ -62,7 +61,7 @@ async def test_sequential_streams() -> bool:
 
                 logger.info("SUCCESS: All sequential streams worked correctly")
                 return True
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -76,7 +75,7 @@ async def test_concurrent_streams() -> bool:
     logger.info("-" * 50)
 
     stream_count = 10
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     async def stream_task(*, session: WebTransportSession, task_id: int) -> bool:
         """Define the work for a single concurrent stream test."""
@@ -84,7 +83,7 @@ async def test_concurrent_streams() -> bool:
             stream = await session.create_bidirectional_stream()
             logger.debug("Task %d: Stream created (ID=%d)", task_id, stream.stream_id)
             test_message = f"Concurrent stream {task_id}".encode()
-            await stream.write_all(data=test_message, end_stream=True)
+            await stream.write(data=test_message, end_stream=True)
             response = await stream.read_all()
 
             expected = b"ECHO: " + test_message
@@ -99,7 +98,7 @@ async def test_concurrent_streams() -> bool:
             return False
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Starting %d concurrent stream tasks...", stream_count)
@@ -120,7 +119,7 @@ async def test_concurrent_streams() -> bool:
                 else:
                     logger.error("FAILURE: %d/%d concurrent streams failed", stream_count - success_count, stream_count)
                     return False
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -133,16 +132,16 @@ async def test_stream_lifecycle() -> bool:
     logger.info("Test 03C: Stream Lifecycle Management")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 stream = await session.create_bidirectional_stream()
                 logger.info("Stream created: %d", stream.stream_id)
 
-                await stream.write_all(data=b"Lifecycle test", end_stream=True)
+                await stream.write(data=b"Lifecycle test", end_stream=True)
                 await stream.read_all()
                 logger.info("Data exchanged")
 
@@ -150,7 +149,7 @@ async def test_stream_lifecycle() -> bool:
                     await stream.write(data=b"This should fail")
                     logger.error("FAILURE: Write on a half-closed stream should not succeed")
                     return False
-                except StreamError:
+                except WebTransportStreamError:
                     logger.info("SUCCESS: Write on a half-closed stream correctly failed")
                     return True
                 except Exception as e:
@@ -167,10 +166,10 @@ async def test_stream_stress() -> bool:
     logger.info("-" * 50)
 
     iteration_count = 20
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Starting stress test with %d iterations...", iteration_count)
@@ -179,7 +178,7 @@ async def test_stream_stress() -> bool:
                 for index in range(iteration_count):
                     stream = await session.create_bidirectional_stream()
                     test_message = f"Stress test {index + 1}".encode()
-                    await stream.write_all(data=test_message, end_stream=True)
+                    await stream.write(data=test_message, end_stream=True)
                     response = await stream.read_all()
                     expected = b"ECHO: " + test_message
                     if response != expected:
@@ -203,10 +202,10 @@ async def test_connection_stream_limit_update() -> bool:
     logger.info("-" * 50)
 
     stream_count = 13
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             limit_updated = asyncio.Event()
 
             def mark_limit_updated(event: ConnectionMaxStreamsBidiUpdated) -> None:
@@ -221,7 +220,7 @@ async def test_connection_stream_limit_update() -> bool:
                 for index in range(stream_count):
                     stream = await session.create_bidirectional_stream()
                     test_message = f"Limit update {index + 1}".encode()
-                    await stream.write_all(data=test_message, end_stream=True)
+                    await stream.write(data=test_message, end_stream=True)
                     response = await stream.read_all()
                     expected = b"ECHO: " + test_message
                     if response != expected:
@@ -230,7 +229,7 @@ async def test_connection_stream_limit_update() -> bool:
 
                 try:
                     await asyncio.wait_for(fut=limit_updated.wait(), timeout=5.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.error("FAILURE: Connection stream limit update was not reported")
                     return False
 

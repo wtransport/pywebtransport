@@ -8,9 +8,12 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from pywebtransport import ClientConfig, ConnectionError, DatagramError, TimeoutError, WebTransportClient
-from pywebtransport.constants import QUIC_UDP_PAYLOAD_SIZE_LIMIT
-from pywebtransport.utils import init_tracing
+from pywebtransport import (
+    ClientConfiguration,
+    WebTransportClient,
+    WebTransportConnectionError,
+    initialize_tracing,
+)
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -20,7 +23,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_datagrams")
 
@@ -30,10 +33,10 @@ async def test_basic_datagram() -> bool:
     logger.info("Test 05A: Basic Datagram Echo")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Session ready for datagrams")
@@ -55,7 +58,7 @@ async def test_basic_datagram() -> bool:
                 else:
                     logger.error("FAILURE: Datagram echo mismatch. Got: %r", response)
                     return False
-    except (ConnectionError, TimeoutError) as e:
+    except (TimeoutError, WebTransportConnectionError) as e:
         logger.error("FAILURE: Test failed due to connection or timeout issue: %s", e, exc_info=True)
         return False
     except Exception as e:
@@ -69,10 +72,10 @@ async def test_multiple_datagrams() -> bool:
     logger.info("-" * 50)
 
     datagram_count = 10
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Sending %d datagrams and awaiting echoes...", datagram_count)
@@ -85,7 +88,7 @@ async def test_multiple_datagrams() -> bool:
                     async with asyncio.timeout(delay=5.0):
                         while len(received_datagrams) < datagram_count:
                             received_datagrams.append(await session.read_datagram())
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.warning("Receiver timed out")
 
                 if len(received_datagrams) != datagram_count:
@@ -115,26 +118,28 @@ async def test_datagram_sizes() -> bool:
     logger.info("Test 05C: Datagram Size Limits")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 max_datagram_size = await session.get_max_datagram_size()
                 logger.info("Max datagram size: %d", max_datagram_size)
 
                 logger.info("Testing maximum-size datagram...")
-                await session.send_datagram(data=b"X" * max_datagram_size)
+                if not await session.send_datagram(data=b"X" * max_datagram_size):
+                    logger.error("FAILURE: Maximum-size datagram was dropped")
+                    return False
 
                 logger.info("Testing oversized datagram...")
                 try:
-                    oversized_data = b"X" * QUIC_UDP_PAYLOAD_SIZE_LIMIT
+                    oversized_data = b"X" * configuration.max_send_udp_payload_size
                     await session.send_datagram(data=oversized_data)
                     logger.error("FAILURE: Sending oversized datagram should have raised an exception")
                     return False
-                except DatagramError as e:
-                    logger.info("SUCCESS: Oversized datagram correctly raised DatagramError: %s", e)
+                except ValueError as e:
+                    logger.info("SUCCESS: Oversized datagram correctly raised ValueError: %s", e)
                     return True
                 except Exception as e:
                     logger.error(
@@ -155,19 +160,23 @@ async def test_datagram_burst() -> bool:
     logger.info("-" * 50)
 
     burst_count = 50
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Starting burst of %d datagrams...", burst_count)
                 start_time = time.time()
 
                 tasks = [session.send_datagram(data=f"Burst {index}".encode()) for index in range(burst_count)]
-                await asyncio.gather(*tasks)
+                sent_count = sum(await asyncio.gather(*tasks))
                 duration = time.time() - start_time
                 rate = burst_count / duration if duration > 0 else float("inf")
+
+                if sent_count != burst_count:
+                    logger.error("FAILURE: Only %d/%d datagrams were sent", sent_count, burst_count)
+                    return False
 
                 logger.info("SUCCESS: Sent %d datagrams in %.3fs (%.1f datagrams/s)", burst_count, duration, rate)
                 return True

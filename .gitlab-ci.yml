@@ -29,7 +29,7 @@ lint:
   needs: []
   dependencies: []
   before_script:
-    - apt-get update && apt-get install -y build-essential clang curl
+    - apt-get update && apt-get install -y build-essential curl
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_VERSION"
     - export PATH="$CARGO_HOME/bin:$PATH"
     - python -m pip install --upgrade pip
@@ -89,7 +89,7 @@ test:
     - audit
   dependencies: []
   before_script:
-    - apt-get update && apt-get install -y build-essential clang curl
+    - apt-get update && apt-get install -y build-essential curl
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_VERSION"
     - export PATH="$CARGO_HOME/bin:$PATH"
     - python -m pip install --upgrade pip

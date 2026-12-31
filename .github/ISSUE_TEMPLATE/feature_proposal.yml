@@ -44,7 +44,7 @@ body:
     attributes:
       label: "References"
       description: "Citations of relevant IETF specifications."
-      placeholder: "e.g., draft-ietf-webtrans-http3-15, Section 5.2"
+      placeholder: "e.g., draft-ietf-webtrans-http3-17, Section 5.2"
     validations:
       required: false
 

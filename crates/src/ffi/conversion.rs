@@ -3,32 +3,34 @@
 use bytes::Bytes;
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::asyncio::CancelledError;
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
-use tracing::debug;
 
-use crate::common::types::{ErrorCode, ErrorSource, Headers};
+use crate::common::constants::QUIC_VARINT_LIMIT;
+use crate::common::types::{H3ErrorCode, Headers};
 use crate::ffi::abi::{
     COMMAND_FAILED, COMPLETE_USER_COMMAND, CONNECTION_CLOSED, CONNECTION_EFFECTS,
     CONNECTION_ESTABLISHED, CONNECTION_MAX_STREAMS_BIDI_UPDATED,
     CONNECTION_MAX_STREAMS_UNI_UPDATED, CONNECTION_SPAWNED, EMIT_CONNECTION_EVENT,
-    EMIT_SESSION_EVENT, EMIT_STREAM_EVENT, FAIL_USER_COMMAND, REACTOR_SHUTDOWN, SESSION_CLOSED,
-    SESSION_DATA_BLOCKED, SESSION_DRAINING, SESSION_MAX_DATA_UPDATED,
-    SESSION_MAX_STREAMS_BIDI_UPDATED, SESSION_MAX_STREAMS_UNI_UPDATED, SESSION_PENDING,
-    SESSION_READY, SESSION_REQUEST_RECEIVED, SESSION_STREAMS_BLOCKED_BIDI,
+    EMIT_SESSION_EVENT, EMIT_STREAM_EVENT, FAIL_USER_COMMAND, REACTOR_SHUTDOWN,
+    RETURN_USER_COMMAND, SESSION_CLOSED, SESSION_DATA_BLOCKED, SESSION_DRAINING,
+    SESSION_MAX_DATA_UPDATED, SESSION_MAX_STREAMS_BIDI_UPDATED, SESSION_MAX_STREAMS_UNI_UPDATED,
+    SESSION_PENDING, SESSION_READY, SESSION_REQUEST_RECEIVED, SESSION_STREAMS_BLOCKED_BIDI,
     SESSION_STREAMS_BLOCKED_UNI, STREAM_ALL_DATA_COMMITTED, STREAM_CLOSED, STREAM_OPENED,
     STREAM_RESET_RECEIVED, STREAM_STOP_SENDING_RECEIVED, USER_ACCEPT_SESSION,
     USER_CANCEL_CREATE_SESSION_COMMAND, USER_CANCEL_CREATE_STREAM_COMMAND, USER_CLOSE_CONNECTION,
     USER_CLOSE_SESSION, USER_CREATE_SESSION, USER_CREATE_STREAM, USER_DRAIN_CONNECTION,
     USER_DRAIN_SESSION, USER_GET_CONNECTION_DIAGNOSTICS, USER_GET_KEYING_MATERIAL,
-    USER_GET_MAX_DATAGRAM_SIZE, USER_GET_PEER_CERTIFICATES, USER_GET_SESSION_DIAGNOSTICS,
-    USER_GET_STREAM_DIAGNOSTICS, USER_READ_DATAGRAM, USER_READ_STREAM, USER_REJECT_SESSION,
-    USER_RESET_STREAM, USER_SEND_DATAGRAM, USER_STOP_STREAM, USER_WRITE_STREAM,
+    USER_GET_MAX_DATAGRAM_SIZE, USER_GET_PEER_CERTIFICATES, USER_GET_REMOTE_ADDRESS,
+    USER_GET_SESSION_DIAGNOSTICS, USER_GET_STREAM_DIAGNOSTICS, USER_READ_DATAGRAM,
+    USER_READ_STREAM, USER_REJECT_SESSION, USER_RESET_STREAM, USER_SEND_DATAGRAM, USER_STOP_STREAM,
+    USER_WRITE_STREAM,
 };
 use crate::ffi::types;
-use crate::protocol::events::{CommandResult, Effect, ProtocolEvent};
+use crate::protocol::events::{CommandError, CommandResult, Effect, ProtocolEvent};
 use crate::protocol::{ConnectionEvent, SessionEvent, StreamEvent};
 use crate::runtime::channel::RuntimeEvent;
 use crate::transport::endpoint::TransportEvent;
@@ -42,12 +44,19 @@ impl<'py> IntoPyObject<'py> for ConnectionEvent {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         match self {
-            ConnectionEvent::Closed { error_code, reason } => {
+            ConnectionEvent::Closed {
+                h3_error_code,
+                quic_error_code,
+                reason,
+                termination,
+            } => {
                 let payload = PyTuple::new(
                     py,
                     &[
-                        error_code.into_pyobject(py)?.into_any(),
+                        h3_error_code.into_pyobject(py)?.into_any(),
+                        quic_error_code.into_pyobject(py)?.into_any(),
                         reason.into_pyobject(py)?.into_any(),
+                        termination.into_pyobject(py)?,
                     ],
                 )?;
 
@@ -116,12 +125,19 @@ impl<'py> IntoPyObject<'py> for Effect {
                     CommandResult::ConnectionDiagnostics(diagnostics) => {
                         let py_diagnostics = PyDict::new(py);
 
-                        py_diagnostics.set_item("close_code", diagnostics.close_code)?;
-                        py_diagnostics.set_item("close_reason", &diagnostics.close_reason)?;
-                        py_diagnostics.set_item("closed_at", diagnostics.closed_at)?;
                         py_diagnostics.set_item("connected_at", diagnostics.connected_at)?;
                         py_diagnostics
                             .set_item("connection_handle", diagnostics.connection_handle)?;
+                        py_diagnostics.set_item(
+                            "error",
+                            diagnostics.error.map(|error| {
+                                create_py_exception(
+                                    py,
+                                    CommandError::ConnectionTerminated { error: Some(error) },
+                                    "wt_connection validate failed",
+                                )
+                            }),
+                        )?;
                         py_diagnostics.set_item("is_client", diagnostics.is_client)?;
                         py_diagnostics
                             .set_item("local_goaway_sent", diagnostics.local_goaway_sent)?;
@@ -164,6 +180,9 @@ impl<'py> IntoPyObject<'py> for Effect {
                     CommandResult::Datagram(bytes)
                     | CommandResult::KeyingMaterial(bytes)
                     | CommandResult::StreamData(bytes) => PyBytes::new(py, &bytes).into_any(),
+                    CommandResult::DatagramSent(datagram_sent) => {
+                        datagram_sent.into_bound_py_any(py)?
+                    }
                     CommandResult::MaxDatagramSize(max_datagram_size) => {
                         max_datagram_size.into_pyobject(py)?.into_any()
                     }
@@ -175,12 +194,12 @@ impl<'py> IntoPyObject<'py> for Effect {
                             .map(|certificate| PyBytes::new(py, certificate)),
                     )?
                     .into_any(),
+                    CommandResult::RemoteAddress(remote_address) => {
+                        types::socket_address_to_py(py, remote_address)?.into_any()
+                    }
                     CommandResult::SessionDiagnostics(diagnostics) => {
                         let py_diagnostics = PyDict::new(py);
 
-                        py_diagnostics.set_item("close_code", diagnostics.close_code)?;
-                        py_diagnostics.set_item("close_reason", &diagnostics.close_reason)?;
-                        py_diagnostics.set_item("closed_at", diagnostics.closed_at)?;
                         py_diagnostics.set_item("created_at", diagnostics.created_at)?;
                         py_diagnostics.set_item("data_consumed", diagnostics.data_consumed)?;
                         py_diagnostics.set_item("data_received", diagnostics.data_received)?;
@@ -279,10 +298,23 @@ impl<'py> IntoPyObject<'py> for Effect {
                         py_diagnostics.set_item("direction", diagnostics.direction)?;
                         py_diagnostics
                             .set_item("is_peer_initiated", diagnostics.is_peer_initiated)?;
-                        py_diagnostics
-                            .set_item("receive_error_code", diagnostics.receive_error_code)?;
+                        py_diagnostics.set_item(
+                            "receive_error",
+                            termination_error_to_py(
+                                py,
+                                diagnostics.receive_error,
+                                "wt_receive_stream validate failed",
+                            )?,
+                        )?;
                         py_diagnostics.set_item("receive_state", diagnostics.receive_state)?;
-                        py_diagnostics.set_item("send_error_code", diagnostics.send_error_code)?;
+                        py_diagnostics.set_item(
+                            "send_error",
+                            termination_error_to_py(
+                                py,
+                                diagnostics.send_error,
+                                "wt_send_stream validate failed",
+                            )?,
+                        )?;
                         py_diagnostics.set_item("send_state", diagnostics.send_state)?;
                         py_diagnostics.set_item("session_id", diagnostics.session_id)?;
                         py_diagnostics.set_item("stream_id", diagnostics.stream_id)?;
@@ -363,11 +395,10 @@ impl<'py> IntoPyObject<'py> for Effect {
             }
             Effect::FailUserCommand {
                 command_id,
-                error_code,
+                error,
                 reason,
-                source,
             } => {
-                let py_exception = create_py_exception(py, source, error_code, &reason);
+                let py_exception = create_py_exception(py, error, &reason);
                 let payload = PyTuple::new(
                     py,
                     &[
@@ -385,10 +416,19 @@ impl<'py> IntoPyObject<'py> for Effect {
                 )?
                 .into_any())
             }
-            _ => {
-                debug!("rt_event convert failed actual={self:?}");
-                Err(PyRuntimeError::new_err("rt_event convert failed"))
+            Effect::ReturnUserCommand { command_id } => {
+                let payload = PyTuple::new(py, &[command_id.into_pyobject(py)?.into_any()])?;
+
+                Ok(PyTuple::new(
+                    py,
+                    &[
+                        RETURN_USER_COMMAND.into_pyobject(py)?.into_any(),
+                        payload.into_any(),
+                    ],
+                )?
+                .into_any())
             }
+            _ => Err(PyRuntimeError::new_err("runtime_effect convert invalid")),
         }
     }
 }
@@ -397,21 +437,8 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ProtocolEvent {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let event = obj
-            .extract::<Bound<'_, PyTuple>>()
-            .map_err(|e| PyValueError::new_err(format!("rt_event convert invalid err={e}")))?;
-
-        let opcode = event.get_item(0)?.extract::<u8>()?;
-        let payload = event
-            .get_item(1)?
-            .extract::<Bound<'_, PyTuple>>()
-            .map_err(|e| PyValueError::new_err(format!("rt_event convert invalid err={e}")))?;
-
-        let extract_bytes_at_index = |index: usize| -> PyResult<Bytes> {
-            let value = payload.get_item(index)?;
-            extract_bytes(&value).map_err(|e| {
-                PyValueError::new_err(format!("rt_event convert invalid actual={index} err={e}"))
-            })
+        let Ok((opcode, payload)) = obj.extract::<(u8, Bound<'_, PyTuple>)>() else {
+            return Err(PyRuntimeError::new_err("runtime_event convert invalid"));
         };
 
         match opcode {
@@ -432,7 +459,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ProtocolEvent {
             }),
             USER_CLOSE_CONNECTION => Ok(ProtocolEvent::UserCloseConnection {
                 command_id: payload.get_item(0)?.extract()?,
-                error_code: payload.get_item(1)?.extract()?,
+                error_code: extract_h3_error_code(&payload.get_item(1)?)?,
                 reason: payload
                     .get_item(2)?
                     .extract::<Option<String>>()?
@@ -470,7 +497,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ProtocolEvent {
             }),
             USER_GET_KEYING_MATERIAL => Ok(ProtocolEvent::UserGetKeyingMaterial {
                 command_id: payload.get_item(0)?.extract()?,
-                context: extract_bytes_at_index(1)?,
+                context: extract_bytes(&payload.get_item(1)?)?,
                 label: payload.get_item(2)?.extract()?,
                 length: payload.get_item(3)?.extract()?,
                 session_id: payload.get_item(4)?.extract()?,
@@ -480,6 +507,9 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ProtocolEvent {
                 session_id: payload.get_item(1)?.extract()?,
             }),
             USER_GET_PEER_CERTIFICATES => Ok(ProtocolEvent::UserGetPeerCertificates {
+                command_id: payload.get_item(0)?.extract()?,
+            }),
+            USER_GET_REMOTE_ADDRESS => Ok(ProtocolEvent::UserGetRemoteAddress {
                 command_id: payload.get_item(0)?.extract()?,
             }),
             USER_GET_SESSION_DIAGNOSTICS => Ok(ProtocolEvent::UserGetSessionDiagnostics {
@@ -515,7 +545,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ProtocolEvent {
             }),
             USER_SEND_DATAGRAM => Ok(ProtocolEvent::UserSendDatagram {
                 command_id: payload.get_item(0)?.extract()?,
-                data: extract_bytes_at_index(1)?,
+                data: extract_bytes(&payload.get_item(1)?)?,
                 session_id: payload.get_item(2)?.extract()?,
             }),
             USER_STOP_STREAM => Ok(ProtocolEvent::UserStopStream {
@@ -525,13 +555,11 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ProtocolEvent {
             }),
             USER_WRITE_STREAM => Ok(ProtocolEvent::UserWriteStream {
                 command_id: payload.get_item(0)?.extract()?,
-                data: extract_bytes_at_index(1)?,
+                data: extract_bytes(&payload.get_item(1)?)?,
                 end_stream: payload.get_item(2)?.extract()?,
                 stream_id: payload.get_item(3)?.extract()?,
             }),
-            _ => Err(PyValueError::new_err(format!(
-                "rt_event convert invalid actual={opcode}"
-            ))),
+            _ => Err(PyRuntimeError::new_err("runtime_event convert invalid")),
         }
     }
 }
@@ -543,8 +571,8 @@ impl<'py> IntoPyObject<'py> for RuntimeEvent {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         match self {
-            RuntimeEvent::ReactorShutdown => {
-                let payload = PyTuple::empty(py);
+            RuntimeEvent::ReactorShutdown { is_panicking } => {
+                let payload = PyTuple::new(py, &[is_panicking.into_bound_py_any(py)?])?;
 
                 Ok(PyTuple::new(
                     py,
@@ -557,11 +585,10 @@ impl<'py> IntoPyObject<'py> for RuntimeEvent {
             }
             RuntimeEvent::TransportEvent(TransportEvent::CommandFailed {
                 command_id,
-                error_code,
+                error,
                 reason,
             }) => {
-                let py_exception =
-                    create_py_exception(py, ErrorSource::Connection, error_code, &reason);
+                let py_exception = create_py_exception(py, error, &reason);
                 let payload = PyTuple::new(
                     py,
                     &[
@@ -584,7 +611,7 @@ impl<'py> IntoPyObject<'py> for RuntimeEvent {
                     py,
                     &[
                         effects.into_pyobject(py)?.into_any(),
-                        handle.0.into_pyobject(py)?.into_any(),
+                        handle.into_pyobject(py)?.into_any(),
                     ],
                 )?;
 
@@ -597,20 +624,8 @@ impl<'py> IntoPyObject<'py> for RuntimeEvent {
                 )?
                 .into_any())
             }
-            RuntimeEvent::TransportEvent(TransportEvent::ConnectionSpawned {
-                effects,
-                handle,
-                remote_address,
-            }) => {
-                let remote_address = types::socket_address_to_py(py, remote_address)?;
-                let payload = PyTuple::new(
-                    py,
-                    &[
-                        effects.into_pyobject(py)?.into_any(),
-                        handle.0.into_pyobject(py)?.into_any(),
-                        remote_address.into_any(),
-                    ],
-                )?;
+            RuntimeEvent::TransportEvent(TransportEvent::ConnectionSpawned { handle }) => {
+                let payload = PyTuple::new(py, &[handle.into_pyobject(py)?.into_any()])?;
 
                 Ok(PyTuple::new(
                     py,
@@ -633,11 +648,19 @@ impl<'py> IntoPyObject<'py> for SessionEvent {
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         match self {
             SessionEvent::Closed {
+                connection_error,
                 error_code,
                 reason,
                 response_headers,
                 status_code,
             } => {
+                let connection_error = connection_error.map(|error| {
+                    create_py_exception(
+                        py,
+                        CommandError::ConnectionTerminated { error: Some(error) },
+                        "wt_connection validate failed",
+                    )
+                });
                 let response_headers = match response_headers {
                     None => py.None().into_bound(py).into_any(),
                     Some(response_headers) => PyTuple::new(
@@ -652,6 +675,7 @@ impl<'py> IntoPyObject<'py> for SessionEvent {
                 let payload = PyTuple::new(
                     py,
                     &[
+                        connection_error.into_pyobject(py)?.into_any(),
                         error_code.into_pyobject(py)?.into_any(),
                         reason.into_pyobject(py)?.into_any(),
                         response_headers,
@@ -886,8 +910,21 @@ impl<'py> IntoPyObject<'py> for StreamEvent {
                 )?
                 .into_any())
             }
-            StreamEvent::Closed => {
-                let payload = PyTuple::empty(py);
+            StreamEvent::Closed {
+                receive_error,
+                send_error,
+            } => {
+                let payload = PyTuple::new(
+                    py,
+                    &[
+                        termination_error_to_py(
+                            py,
+                            receive_error,
+                            "wt_receive_stream validate failed",
+                        )?,
+                        termination_error_to_py(py, send_error, "wt_send_stream validate failed")?,
+                    ],
+                )?;
 
                 Ok(PyTuple::new(
                     py,
@@ -949,23 +986,45 @@ impl<'py> IntoPyObject<'py> for StreamEvent {
     }
 }
 
-fn create_py_exception(
-    py: Python<'_>,
-    source: ErrorSource,
-    error_code: Option<ErrorCode>,
-    reason: &str,
-) -> PyErr {
-    let class_name = match source {
-        ErrorSource::Connection => "ConnectionError",
-        ErrorSource::Datagram => "DatagramError",
-        ErrorSource::Session => "SessionError",
-        ErrorSource::Stream => "StreamError",
-    };
-
+fn create_py_exception(py: Python<'_>, error: CommandError, reason: &str) -> PyErr {
     let kwargs = PyDict::new(py);
-    if let Some(error_code) = error_code {
-        kwargs.set_item("error_code", error_code).ok();
-    }
+    let class_name = match error {
+        CommandError::Cancelled => return CancelledError::new_err(reason.to_owned()),
+        CommandError::ConnectionTerminated { error } => {
+            if let Some(error) = error {
+                kwargs.set_item("termination", error.termination).ok();
+                kwargs.set_item("h3_error_code", error.h3_error_code).ok();
+                kwargs
+                    .set_item("quic_error_code", error.quic_error_code)
+                    .ok();
+                kwargs.set_item("reason", &error.reason).ok();
+            }
+            "WebTransportConnectionError"
+        }
+        CommandError::Invalid => return PyValueError::new_err(reason.to_owned()),
+        CommandError::SessionTerminated { error } => {
+            if let Some(error) = error {
+                if let Some(response_headers) = &error.response_headers
+                    && let Ok(response_headers) = PyTuple::new(
+                        py,
+                        response_headers
+                            .iter()
+                            .map(|(key, value)| (PyBytes::new(py, key), PyBytes::new(py, value))),
+                    )
+                {
+                    kwargs.set_item("response_headers", response_headers).ok();
+                }
+                kwargs.set_item("status_code", error.status_code).ok();
+                kwargs.set_item("error_code", error.error_code).ok();
+                kwargs.set_item("reason", &error.reason).ok();
+            }
+            "WebTransportSessionError"
+        }
+        CommandError::StreamTerminated { error_code } => {
+            kwargs.set_item("error_code", error_code).ok();
+            "WebTransportStreamError"
+        }
+    };
 
     let instance = EXCEPTION_MODULE
         .get_or_try_init(py, || {
@@ -981,13 +1040,29 @@ fn create_py_exception(
 }
 
 fn extract_bytes(object: &Bound<'_, PyAny>) -> PyResult<Bytes> {
-    if let Ok(buffer) = object.extract::<PyBuffer<u8>>() {
-        Ok(Bytes::from(buffer.to_vec(object.py())?))
-    } else if let Ok(object) = object.extract::<Bound<'_, PyString>>() {
-        Ok(Bytes::copy_from_slice(object.to_str()?.as_bytes()))
-    } else {
-        Err(PyValueError::new_err("mem_buffer convert invalid"))
+    let buffer = object
+        .extract::<PyBuffer<u8>>()
+        .map_err(PyTypeError::new_err)?;
+
+    Ok(Bytes::from(buffer.to_vec(object.py())?))
+}
+
+fn extract_field_string(object: &Bound<'_, PyAny>) -> PyResult<Bytes> {
+    if let Ok(object) = object.extract::<Bound<'_, PyString>>() {
+        return Ok(Bytes::copy_from_slice(object.to_str()?.as_bytes()));
     }
+
+    extract_bytes(object)
+}
+
+fn extract_h3_error_code(object: &Bound<'_, PyAny>) -> PyResult<H3ErrorCode> {
+    let error_code: H3ErrorCode = object.extract()?;
+
+    if error_code > QUIC_VARINT_LIMIT {
+        return Err(PyOverflowError::new_err("h3_error_code validate exceeded"));
+    }
+
+    Ok(error_code)
 }
 
 fn extract_headers(object: &Bound<'_, PyAny>) -> PyResult<Headers> {
@@ -997,23 +1072,11 @@ fn extract_headers(object: &Bound<'_, PyAny>) -> PyResult<Headers> {
         for (key, value) in object {
             process_header_item(&key, &value, &mut headers)?;
         }
-    } else if let Ok(object) = object.extract::<Bound<'_, PyList>>() {
-        for item in object {
-            let item = item.extract::<Bound<'_, PyTuple>>().map_err(|e| {
-                PyValueError::new_err(format!("h3_headers convert invalid err={e}"))
-            })?;
-
-            if item.len() != 2 {
-                return Err(PyValueError::new_err(format!(
-                    "h3_headers convert invalid actual={}",
-                    item.len()
-                )));
-            }
-
-            process_header_item(&item.get_item(0)?, &item.get_item(1)?, &mut headers)?;
-        }
     } else {
-        return Err(PyValueError::new_err("h3_headers convert invalid"));
+        for item in object.extract::<Bound<'_, PyList>>()? {
+            let (key, value) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            process_header_item(&key, &value, &mut headers)?;
+        }
     }
 
     Ok(headers)
@@ -1024,8 +1087,8 @@ fn process_header_item(
     value: &Bound<'_, PyAny>,
     headers: &mut Headers,
 ) -> PyResult<()> {
-    let key = extract_bytes(key)?;
-    let value = extract_bytes(value)?;
+    let key = extract_field_string(key)?;
+    let value = extract_field_string(value)?;
 
     let key = if key.iter().any(u8::is_ascii_uppercase) {
         Bytes::from(key.to_ascii_lowercase())
@@ -1036,4 +1099,22 @@ fn process_header_item(
     headers.push((key, value));
 
     Ok(())
+}
+
+fn termination_error_to_py<'py>(
+    py: Python<'py>,
+    error: Option<CommandError>,
+    reason: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let Some(error) = error else {
+        return Ok(py.None().into_bound(py));
+    };
+
+    let reason = match error {
+        CommandError::ConnectionTerminated { .. } => "wt_connection validate failed",
+        CommandError::SessionTerminated { .. } => "wt_session validate failed",
+        _ => reason,
+    };
+
+    create_py_exception(py, error, reason).into_bound_py_any(py)
 }

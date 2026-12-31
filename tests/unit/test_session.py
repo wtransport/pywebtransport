@@ -9,18 +9,17 @@ import pytest
 from pytest_mock import MockerFixture
 
 from pywebtransport import (
-    ClientConfig,
-    ConnectionError,
-    DatagramError,
-    ErrorCodes,
-    SessionError,
-    StreamError,
-    TimeoutError,
+    ClientConfiguration,
+    ConnectionTermination,
+    SessionDiagnostics,
+    SessionState,
     WebTransportBidirectionalStream,
     WebTransportConnection,
+    WebTransportConnectionError,
     WebTransportReceiveStream,
     WebTransportSendStream,
     WebTransportSession,
+    WebTransportSessionError,
 )
 from pywebtransport._controller.events import (
     UserAcceptSession,
@@ -35,17 +34,12 @@ from pywebtransport._controller.events import (
     UserRejectSession,
     UserSendDatagram,
 )
-from pywebtransport.session import SessionDiagnostics
-from pywebtransport.types import SessionState
 
 
 class TestSessionDiagnostics:
 
     def test_init(self) -> None:
         diagnostics = SessionDiagnostics(
-            close_code=None,
-            close_reason=None,
-            closed_at=None,
             created_at=100.0,
             data_consumed=40,
             data_received=80,
@@ -94,18 +88,31 @@ class TestSessionDiagnostics:
 class TestWebTransportSession:
 
     @pytest.fixture
-    def mock_config(self, mocker: MockerFixture) -> Any:
-        config = mocker.create_autospec(spec=ClientConfig, instance=True)
-        config.stream_create_timeout = 0.1
+    def mock_configuration(self, mocker: MockerFixture) -> Any:
+        configuration = mocker.create_autospec(spec=ClientConfiguration, instance=True)
+        configuration.stream_create_timeout = 0.1
 
-        return config
+        return configuration
 
     @pytest.fixture
-    def mock_connection(self, mock_config: Any, mocker: MockerFixture) -> Any:
+    def mock_connection(self, mock_configuration: Any, mocker: MockerFixture) -> Any:
         connection = mocker.create_autospec(spec=WebTransportConnection, instance=True)
-        connection.config = mock_config
+        connection.configuration = mock_configuration
 
         return connection
+
+    @pytest.fixture
+    def responses(self, mock_connection: Any) -> asyncio.Queue[asyncio.Future[bytes]]:
+        responses: asyncio.Queue[asyncio.Future[bytes]] = asyncio.Queue()
+
+        async def execute_command(**kwargs: Any) -> bytes:
+            response: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+            responses.put_nowait(item=response)
+            return await response
+
+        mock_connection._execute_command.side_effect = execute_command
+
+        return responses
 
     @pytest.fixture
     async def session(self, mock_connection: Any) -> WebTransportSession:
@@ -117,37 +124,27 @@ class TestWebTransportSession:
             wt_available_protocols=None,
         )
 
-    async def test_accept_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    @pytest.fixture
+    def session_error(self) -> WebTransportSessionError:
+        return WebTransportSessionError(message="wt_session validate failed", error_code=7, reason="bye")
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
+    async def test_accept_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
+
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.accept()
 
-    async def test_accept_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.accept()
-
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_accept_connection_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
-
-        with pytest.raises(expected_exception=ConnectionError):
-            await session.accept()
-
-    async def test_accept_generic_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session open failed session_id=1"):
-            await session.accept()
-
-    async def test_accept_session_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        error = SessionError(message="wt_protocol validate invalid", session_id=1)
+    async def test_accept_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = RuntimeError("runtime_reactor abort")
         mock_connection._execute_command.side_effect = error
 
-        with pytest.raises(expected_exception=SessionError) as exception_info:
+        with pytest.raises(expected_exception=RuntimeError) as exception_info:
             await session.accept(wt_protocol="h2")
 
         assert exception_info.value is error
@@ -187,7 +184,7 @@ class TestWebTransportSession:
         argnames="test_error_code, test_reason, expected_code, expected_reason",
         argvalues=[
             (100, "Done", 100, "Done"),
-            (None, None, ErrorCodes.APP_NO_ERROR, None),
+            (None, None, 0, None),
         ],
     )
     async def test_close(
@@ -214,69 +211,33 @@ class TestWebTransportSession:
         assert event.reason == expected_reason
         assert event.session_id == 1
 
-    async def test_close_already_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
+    async def test_close_already_closed(
+        self,
+        session: WebTransportSession,
+        session_error: WebTransportSessionError,
+        mock_connection: Any,
+        mocker: MockerFixture,
+    ) -> None:
+        mocker.patch.object(target=session, attribute="_connection", return_value=None)
+        session._handle_closed(error=session_error)
 
         await session.close()
 
         mock_connection._execute_command.assert_not_called()
 
-    async def test_close_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    async def test_close_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = OverflowError("out of range integral type conversion attempted")
+        mock_connection._execute_command.side_effect = error
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
-            await session.close()
+        with pytest.raises(expected_exception=OverflowError) as exception_info:
+            await session.close(error_code=-1)
 
-    async def test_close_connection_error_channel_closed(
-        self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
-    ) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="channel closed")
-        spy_logger = mocker.patch(target="pywebtransport.session._logger")
-
-        await session.close()
-
-        spy_logger.warning.assert_not_called()
-
-    async def test_close_connection_error_warning(
-        self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
-    ) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
-        spy_logger = mocker.patch(target="pywebtransport.session._logger")
-
-        await session.close()
-
-        spy_logger.warning.assert_called_with(
-            "wt_session close failed session_id=%d err=%s", 1, mocker.ANY, exc_info=True
-        )
-
-    async def test_close_generic_error(
-        self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
-    ) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-        spy_logger = mocker.patch(target="pywebtransport.session._logger")
-
-        await session.close()
-
-        spy_logger.warning.assert_called_with(
-            "wt_session close failed session_id=%d err=%s", 1, mocker.ANY, exc_info=True
-        )
-
-    async def test_close_session_error_warning(
-        self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
-    ) -> None:
-        mock_connection._execute_command.side_effect = SessionError(message="fail", session_id=1)
-        spy_logger = mocker.patch(target="pywebtransport.session._logger")
-
-        await session.close()
-
-        spy_logger.warning.assert_called_with(
-            "wt_session close failed session_id=%d err=%s", 1, mocker.ANY, exc_info=True
-        )
+        assert exception_info.value is error
 
     def test_connection_property_gone(self, session: WebTransportSession) -> None:
         session._connection = lambda: None  # type: ignore[assignment]
 
-        with pytest.raises(expected_exception=ConnectionError, match="wt_connection resolve failed"):
+        with pytest.raises(expected_exception=WebTransportConnectionError, match="wt_connection resolve failed"):
             _ = session.connection
 
     async def test_context_manager(self, session: WebTransportSession, mocker: MockerFixture) -> None:
@@ -285,60 +246,45 @@ class TestWebTransportSession:
         async with session as entered_session:
             assert entered_session is session
 
-        spy_close.assert_awaited_once_with(error_code=ErrorCodes.APP_NO_ERROR)
-
-    async def test_context_manager_cancelled(self, session: WebTransportSession, mocker: MockerFixture) -> None:
-        spy_close = mocker.patch.object(target=WebTransportSession, attribute="close", new_callable=mocker.AsyncMock)
-
-        with pytest.raises(expected_exception=asyncio.CancelledError):
-            async with session:
-                raise asyncio.CancelledError
-
-        spy_close.assert_awaited_once_with(error_code=ErrorCodes.APP_CANCELLED)
+        spy_close.assert_awaited_once_with()
 
     async def test_context_manager_exception_with_error_code(
         self, session: WebTransportSession, mocker: MockerFixture
     ) -> None:
         spy_close = mocker.patch.object(target=WebTransportSession, attribute="close", new_callable=mocker.AsyncMock)
 
-        with pytest.raises(expected_exception=SessionError):
+        class CustomError(Exception):
+            error_code = 999
+
+        with pytest.raises(expected_exception=CustomError):
             async with session:
-                raise SessionError(message="fail", error_code=123)
+                raise CustomError()
 
-        spy_close.assert_awaited_once_with(error_code=123)
+        spy_close.assert_awaited_once_with()
 
-    async def test_create_stream_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    async def test_create_stream_closed(
+        self,
+        session: WebTransportSession,
+        session_error: WebTransportSessionError,
+        mock_connection: Any,
+        mocker: MockerFixture,
+    ) -> None:
+        mocker.patch.object(target=session, attribute="_connection", return_value=None)
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.create_bidirectional_stream()
 
-    async def test_create_stream_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.create_bidirectional_stream()
-
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_create_stream_connection_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
-
-        with pytest.raises(expected_exception=ConnectionError):
-            await session.create_bidirectional_stream()
-
-    async def test_create_stream_generic_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=StreamError, match="wt_stream create failed session_id=1"):
-            await session.create_bidirectional_stream()
-
-    async def test_create_stream_session_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        error = SessionError(message="fail", session_id=1)
+    async def test_create_stream_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = RuntimeError("runtime_reactor abort")
         mock_connection._execute_command.side_effect = error
 
-        with pytest.raises(expected_exception=SessionError) as exception_info:
-            await session.create_unidirectional_stream()
+        with pytest.raises(expected_exception=RuntimeError) as exception_info:
+            await session.create_bidirectional_stream()
 
         assert exception_info.value is error
 
@@ -352,6 +298,7 @@ class TestWebTransportSession:
     async def test_create_stream_success(
         self,
         session: WebTransportSession,
+        session_error: WebTransportSessionError,
         mock_connection: Any,
         mocker: MockerFixture,
         method: str,
@@ -370,6 +317,8 @@ class TestWebTransportSession:
         assert kwargs["resolver"] is mock_connection._resolve_stream_handle
         event = kwargs["event_factory"](123)
         cancel_event = kwargs["cancel_event_factory"](123)
+        session._handle_closed(error=session_error)
+        exception = kwargs["exception_factory"]()
 
         assert isinstance(event, UserCreateStream)
         assert event.is_unidirectional is is_unidirectional
@@ -377,56 +326,44 @@ class TestWebTransportSession:
         assert isinstance(cancel_event, UserCancelCreateStreamCommand)
         assert cancel_event.command_id == 123
         assert cancel_event.session_id == 1
+        assert exception is not session_error
+        assert repr(exception) == repr(session_error)
 
     async def test_create_stream_timeout(
-        self, session: WebTransportSession, mock_config: Any, mock_connection: Any
+        self, session: WebTransportSession, mock_configuration: Any, mock_connection: Any
     ) -> None:
         async def execute_command(**kwargs: Any) -> Any:
             await asyncio.Event().wait()
 
-        mock_config.stream_create_timeout = 0.01
+        mock_configuration.stream_create_timeout = 0.01
         mock_connection._execute_command.side_effect = execute_command
 
-        with pytest.raises(expected_exception=TimeoutError, match="wt_stream create failed session_id=1"):
+        with pytest.raises(expected_exception=TimeoutError):
             await session.create_bidirectional_stream()
 
-    async def test_diagnose_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    async def test_diagnose_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.diagnose()
 
-    async def test_diagnose_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.diagnose()
-
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_diagnose_connection_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="closed")
+    async def test_diagnose_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = RuntimeError("runtime_reactor abort")
+        mock_connection._execute_command.side_effect = error
 
-        with pytest.raises(expected_exception=ConnectionError):
+        with pytest.raises(expected_exception=RuntimeError) as exception_info:
             await session.diagnose()
 
-    async def test_diagnose_generic_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.diagnose()
-
-    async def test_diagnose_session_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = SessionError(message="fail", session_id=1)
-
-        with pytest.raises(expected_exception=SessionError):
-            await session.diagnose()
+        assert exception_info.value is error
 
     async def test_diagnose_success(self, session: WebTransportSession, mock_connection: Any) -> None:
         data: dict[str, Any] = {
-            "close_code": None,
-            "close_reason": None,
-            "closed_at": None,
             "created_at": 0.0,
             "data_consumed": 0,
             "data_received": 0,
@@ -466,12 +403,16 @@ class TestWebTransportSession:
         assert isinstance(event, UserGetSessionDiagnostics)
         assert event.session_id == 1
 
-    async def test_drain_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
+    async def test_drain_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.drain()
 
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
     async def test_drain_success(self, session: WebTransportSession, mock_connection: Any) -> None:
@@ -484,43 +425,26 @@ class TestWebTransportSession:
         assert event.command_id == 123
         assert event.session_id == 1
 
-    async def test_export_keying_material_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    async def test_export_keying_material_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.export_keying_material(label="test", context=b"", length=32)
 
-    async def test_export_keying_material_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.export_keying_material(label="test", context=b"", length=32)
-
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_export_keying_material_connection_error(
-        self, session: WebTransportSession, mock_connection: Any
-    ) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
+    async def test_export_keying_material_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = OverflowError("out of range integral type conversion attempted")
+        mock_connection._execute_command.side_effect = error
 
-        with pytest.raises(expected_exception=ConnectionError):
-            await session.export_keying_material(label="test", context=b"", length=32)
+        with pytest.raises(expected_exception=OverflowError) as exception_info:
+            await session.export_keying_material(label="test", context=b"", length=70000)
 
-    async def test_export_keying_material_generic_error(
-        self, session: WebTransportSession, mock_connection: Any
-    ) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.export_keying_material(label="test", context=b"", length=32)
-
-    async def test_export_keying_material_session_error(
-        self, session: WebTransportSession, mock_connection: Any
-    ) -> None:
-        mock_connection._execute_command.side_effect = SessionError(message="fail", session_id=1)
-
-        with pytest.raises(expected_exception=SessionError):
-            await session.export_keying_material(label="test", context=b"", length=32)
+        assert exception_info.value is error
 
     async def test_export_keying_material_success(self, session: WebTransportSession, mock_connection: Any) -> None:
         mock_connection._execute_command.return_value = b"key_material_bytes"
@@ -537,51 +461,26 @@ class TestWebTransportSession:
         assert event.length == 18
         assert event.session_id == 1
 
-    async def test_get_max_datagram_size_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    async def test_get_max_datagram_size_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.get_max_datagram_size()
 
-    async def test_get_max_datagram_size_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.get_max_datagram_size()
-
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_get_max_datagram_size_connection_error(
-        self, session: WebTransportSession, mock_connection: Any
-    ) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
+    async def test_get_max_datagram_size_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = RuntimeError("runtime_reactor abort")
+        mock_connection._execute_command.side_effect = error
 
-        with pytest.raises(expected_exception=ConnectionError):
+        with pytest.raises(expected_exception=RuntimeError) as exception_info:
             await session.get_max_datagram_size()
 
-    async def test_get_max_datagram_size_datagram_error(
-        self, session: WebTransportSession, mock_connection: Any
-    ) -> None:
-        mock_connection._execute_command.side_effect = DatagramError(message="fail")
-
-        with pytest.raises(expected_exception=DatagramError):
-            await session.get_max_datagram_size()
-
-    async def test_get_max_datagram_size_generic_error(
-        self, session: WebTransportSession, mock_connection: Any
-    ) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.get_max_datagram_size()
-
-    async def test_get_max_datagram_size_session_error(
-        self, session: WebTransportSession, mock_connection: Any
-    ) -> None:
-        mock_connection._execute_command.side_effect = SessionError(message="fail", session_id=1)
-
-        with pytest.raises(expected_exception=SessionError):
-            await session.get_max_datagram_size()
+        assert exception_info.value is error
 
     async def test_get_max_datagram_size_success(self, session: WebTransportSession, mock_connection: Any) -> None:
         mock_connection._execute_command.return_value = 1162
@@ -595,8 +494,8 @@ class TestWebTransportSession:
         assert isinstance(event, UserGetMaxDatagramSize)
         assert event.session_id == 1
 
-    def test_handle_closed(self, session: WebTransportSession) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=123)
+    def test_handle_closed(self, session: WebTransportSession, session_error: WebTransportSessionError) -> None:
+        session._handle_closed(error=session_error)
 
         assert session.is_closed is True
         assert session._incoming_bidirectional_streams.qsize() == 1
@@ -604,24 +503,47 @@ class TestWebTransportSession:
         assert session._incoming_unidirectional_streams.qsize() == 1
         assert session._incoming_unidirectional_streams.get_nowait() is None
         error = session._ready.result()
-        assert isinstance(error, SessionError)
-        assert error.error_code == 123
+        assert isinstance(error, WebTransportSessionError)
+        assert str(error) == "wt_session establish failed"
+        assert error.error_code == 7
+        assert error.reason == "bye"
+        assert str(session_error) == "wt_session validate failed"
 
-    def test_handle_closed_after_ready(self, session: WebTransportSession) -> None:
+    def test_handle_closed_after_ready(
+        self, session: WebTransportSession, session_error: WebTransportSessionError
+    ) -> None:
         session._handle_ready(response_headers=((b":status", b"200"),), wt_protocol=None, status_code=200)
 
-        session._handle_closed(response_headers=None, status_code=None, error_code=123)
+        session._handle_closed(error=session_error)
 
         assert session.is_closed is True
         assert session._ready.result() is None
 
+    def test_handle_closed_by_connection(self, session: WebTransportSession) -> None:
+        session._handle_closed(
+            error=WebTransportConnectionError(
+                message="wt_connection validate failed", termination=ConnectionTermination.IDLE_TIMEOUT
+            )
+        )
+
+        assert session.is_closed is True
+        assert session.response_headers is None
+        error = session._ready.result()
+        assert isinstance(error, WebTransportConnectionError)
+        assert str(error) == "wt_session establish failed"
+        assert error.termination == ConnectionTermination.IDLE_TIMEOUT
+
     def test_handle_closed_with_response(self, session: WebTransportSession) -> None:
-        session._handle_closed(response_headers=((b":status", b"403"),), status_code=403, error_code=None)
+        session._handle_closed(
+            error=WebTransportSessionError(
+                message="wt_session validate failed", response_headers=((b":status", b"403"),), status_code=403
+            )
+        )
 
         assert session.response_headers == ((b":status", b"403"),)
         assert session.status_code == 403
         error = session._ready.result()
-        assert isinstance(error, SessionError)
+        assert isinstance(error, WebTransportSessionError)
         assert error.response_headers == ((b":status", b"403"),)
         assert error.status_code == 403
 
@@ -711,10 +633,11 @@ class TestWebTransportSession:
         assert session._path == "/chat"
         assert session._headers == ((b"user-agent", b"TestClient"),)
         assert session._wt_available_protocols is None
+        assert isinstance(session._datagram_read_lock, asyncio.Lock)
         assert session._datagram_read_task is None
+        assert session._error is None
         assert isinstance(session._incoming_bidirectional_streams, asyncio.Queue)
         assert isinstance(session._incoming_unidirectional_streams, asyncio.Queue)
-        assert session._is_closed is False
         assert session._ready.done() is False
         assert session._wt_protocol is None
         assert session.events is not None
@@ -731,12 +654,10 @@ class TestWebTransportSession:
         assert session.wt_protocol is None
 
     async def test_read_datagram_cancelled_reader_keeps_command(
-        self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
+        self, session: WebTransportSession, responses: asyncio.Queue[asyncio.Future[bytes]]
     ) -> None:
-        response: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
-        mock_connection._execute_command = mocker.Mock(return_value=response)
         reader = asyncio.create_task(coro=session.read_datagram())
-        await asyncio.sleep(delay=0)
+        response = await responses.get()
 
         reader.cancel()
         with pytest.raises(expected_exception=asyncio.CancelledError):
@@ -744,62 +665,43 @@ class TestWebTransportSession:
         response.set_result(b"datagram")
 
         assert await session.read_datagram() == b"datagram"
-        mock_connection._execute_command.assert_called_once()
-        assert session._datagram_read_task is None
 
-    async def test_read_datagram_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
+    async def test_read_datagram_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.read_datagram()
 
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_read_datagram_concurrent_readers_request_in_turn(
-        self, session: WebTransportSession, mock_connection: Any, mocker: MockerFixture
+    async def test_read_datagram_concurrent_readers_receive_in_turn(
+        self, session: WebTransportSession, responses: asyncio.Queue[asyncio.Future[bytes]]
     ) -> None:
-        responses: list[asyncio.Future[bytes]] = []
+        async def read_twice() -> list[bytes]:
+            return [await session.read_datagram() for _ in range(2)]
 
-        def execute_command(**kwargs: Any) -> asyncio.Future[bytes]:
-            response: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
-            responses.append(response)
-            return response
+        first_reader = asyncio.create_task(coro=read_twice())
+        second_reader = asyncio.create_task(coro=read_twice())
+        for datagram in (b"1", b"2", b"3", b"4"):
+            response = await responses.get()
+            response.set_result(datagram)
 
-        mock_connection._execute_command = mocker.Mock(side_effect=execute_command)
-        first_reader = asyncio.create_task(coro=session.read_datagram())
-        second_reader = asyncio.create_task(coro=session.read_datagram())
-        await asyncio.sleep(delay=0)
+        assert await first_reader == [b"1", b"3"]
+        assert await second_reader == [b"2", b"4"]
 
-        assert len(responses) == 1
+    async def test_read_datagram_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = RuntimeError("runtime_reactor abort")
+        mock_connection._execute_command.side_effect = error
 
-        responses[0].set_result(b"first")
-        assert await first_reader == b"first"
-        await asyncio.sleep(delay=0)
-
-        assert len(responses) == 2
-
-        responses[1].set_result(b"second")
-        assert await second_reader == b"second"
-
-    async def test_read_datagram_connection_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
-
-        with pytest.raises(expected_exception=ConnectionError):
+        with pytest.raises(expected_exception=RuntimeError) as exception_info:
             await session.read_datagram()
 
+        assert exception_info.value is error
         assert session._datagram_read_task is None
-
-    async def test_read_datagram_generic_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session receive failed session_id=1"):
-            await session.read_datagram()
-
-    async def test_read_datagram_session_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = SessionError(message="fail", session_id=1)
-
-        with pytest.raises(expected_exception=SessionError):
-            await session.read_datagram()
 
     async def test_read_datagram_success(self, session: WebTransportSession, mock_connection: Any) -> None:
         mock_connection._execute_command.return_value = b"datagram"
@@ -815,38 +717,24 @@ class TestWebTransportSession:
         assert result == b"datagram"
         assert session._datagram_read_task is None
 
-    async def test_reject_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    async def test_reject_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
-            await session.reject(status_code=404)
-
-    async def test_reject_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.reject()
 
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_reject_connection_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="channel closed")
-
-        with pytest.raises(expected_exception=ConnectionError):
-            await session.reject(status_code=404)
-
-    async def test_reject_generic_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session reject failed session_id=1"):
-            await session.reject(status_code=404)
-
-    async def test_reject_session_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        error = SessionError(message="wt_session validate failed", session_id=1)
+    async def test_reject_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = OverflowError("out of range integral type conversion attempted")
         mock_connection._execute_command.side_effect = error
 
-        with pytest.raises(expected_exception=SessionError) as exception_info:
-            await session.reject(status_code=404)
+        with pytest.raises(expected_exception=OverflowError) as exception_info:
+            await session.reject(status_code=70000)
 
         assert exception_info.value is error
 
@@ -880,49 +768,41 @@ class TestWebTransportSession:
         assert session._incoming_bidirectional_streams.empty()
         assert session._incoming_unidirectional_streams.empty()
 
-    async def test_send_datagram_cancelled(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = asyncio.CancelledError
+    async def test_send_datagram_closed(
+        self, session: WebTransportSession, session_error: WebTransportSessionError, mock_connection: Any
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=asyncio.CancelledError):
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.send_datagram(data=b"test")
 
-    async def test_send_datagram_closed(self, session: WebTransportSession, mock_connection: Any) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=None)
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session resolve failed session_id=1"):
-            await session.send_datagram(data=b"test")
-
+        assert exception_info.value is not session_error
+        assert repr(exception_info.value) == repr(session_error)
         mock_connection._execute_command.assert_not_called()
 
-    async def test_send_datagram_connection_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ConnectionError(message="fail")
+    async def test_send_datagram_closed_type_error(
+        self, session: WebTransportSession, session_error: WebTransportSessionError
+    ) -> None:
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=ConnectionError):
+        with pytest.raises(expected_exception=TypeError):
+            await session.send_datagram(data="test")  # type: ignore[arg-type]
+
+    async def test_send_datagram_failure(self, session: WebTransportSession, mock_connection: Any) -> None:
+        error = RuntimeError("runtime_reactor abort")
+        mock_connection._execute_command.side_effect = error
+
+        with pytest.raises(expected_exception=RuntimeError) as exception_info:
             await session.send_datagram(data=b"test")
 
-    async def test_send_datagram_datagram_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = DatagramError(message="fail")
-
-        with pytest.raises(expected_exception=DatagramError):
-            await session.send_datagram(data=b"test")
-
-    async def test_send_datagram_generic_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = ValueError("fail")
-
-        with pytest.raises(expected_exception=SessionError, match="wt_session send failed session_id=1"):
-            await session.send_datagram(data=b"test")
-
-    async def test_send_datagram_session_error(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.side_effect = SessionError(message="fail", session_id=1)
-
-        with pytest.raises(expected_exception=SessionError):
-            await session.send_datagram(data=b"test")
+        assert exception_info.value is error
 
     async def test_send_datagram_success(self, session: WebTransportSession, mock_connection: Any) -> None:
-        mock_connection._execute_command.return_value = None
+        mock_connection._execute_command.return_value = False
 
-        await session.send_datagram(data=b"test")
+        result = await session.send_datagram(data=b"test")
 
+        assert result is False
         mock_connection._execute_command.assert_awaited_once()
         event = mock_connection._execute_command.call_args.kwargs["event_factory"](123)
 
@@ -941,37 +821,32 @@ class TestWebTransportSession:
 
         await session.wait_ready()
 
-    @pytest.mark.parametrize(
-        argnames="error_code, expected_code",
-        argvalues=[
-            (123, 123),
-            (None, ErrorCodes.LIB_SESSION_STATE_ERROR),
-        ],
-    )
     async def test_wait_ready_closed(
-        self, session: WebTransportSession, error_code: int | None, expected_code: int
+        self, session: WebTransportSession, session_error: WebTransportSessionError
     ) -> None:
-        session._handle_closed(response_headers=None, status_code=None, error_code=error_code)
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(
-            expected_exception=SessionError, match="wt_session open failed session_id=1"
-        ) as exception_info:
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await session.wait_ready()
 
-        assert exception_info.value.error_code == expected_code
+        assert exception_info.value is not session._ready.result()
+        assert str(exception_info.value) == "wt_session establish failed"
+        assert exception_info.value.error_code == 7
 
-    async def test_wait_ready_waits_and_fails(self, session: WebTransportSession) -> None:
+    async def test_wait_ready_waits_and_fails(
+        self, session: WebTransportSession, session_error: WebTransportSessionError
+    ) -> None:
         waiter = asyncio.create_task(coro=session.wait_ready())
         await asyncio.sleep(delay=0)
 
         assert not waiter.done()
 
-        session._handle_closed(response_headers=None, status_code=None, error_code=123)
+        session._handle_closed(error=session_error)
 
-        with pytest.raises(expected_exception=SessionError) as exception_info:
+        with pytest.raises(expected_exception=WebTransportSessionError) as exception_info:
             await waiter
 
-        assert exception_info.value.error_code == 123
+        assert exception_info.value.error_code == 7
 
     async def test_wait_ready_waits_and_succeeds(self, session: WebTransportSession) -> None:
         waiter = asyncio.create_task(coro=session.wait_ready())

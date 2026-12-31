@@ -4,61 +4,77 @@ from __future__ import annotations
 
 __all__: list[str] = [
     "Address",
-    "ClientConfig",
-    "ClientError",
-    "ConfigurationError",
+    "ApplicationErrorCode",
+    "Buffer",
+    "ClientConfiguration",
     "ConnectionClosed",
-    "ConnectionError",
+    "ConnectionDiagnostics",
     "ConnectionEstablished",
+    "ConnectionHandle",
     "ConnectionMaxStreamsBidiUpdated",
     "ConnectionMaxStreamsUniUpdated",
-    "DatagramError",
-    "ErrorCodes",
+    "ConnectionState",
+    "ConnectionTermination",
     "Event",
+    "EventEmitter",
+    "EventHandler",
+    "H3ErrorCode",
     "Headers",
-    "ServerConfig",
-    "ServerError",
+    "QuicErrorCode",
+    "ServerConfiguration",
     "SessionClosed",
     "SessionDataBlocked",
+    "SessionDiagnostics",
     "SessionDraining",
-    "SessionError",
+    "SessionId",
     "SessionMaxDataUpdated",
     "SessionMaxStreamsBidiUpdated",
     "SessionMaxStreamsUniUpdated",
     "SessionPending",
     "SessionReady",
     "SessionRequestReceived",
+    "SessionState",
     "SessionStreamsBlockedBidi",
     "SessionStreamsBlockedUni",
     "StreamAllDataCommitted",
     "StreamClosed",
-    "StreamError",
+    "StreamDiagnostics",
+    "StreamDirection",
+    "StreamId",
     "StreamOpened",
+    "StreamReceiveState",
     "StreamResetReceived",
+    "StreamSendState",
     "StreamStopSendingReceived",
-    "TimeoutError",
     "WebTransportBidirectionalStream",
     "WebTransportClient",
     "WebTransportConnection",
+    "WebTransportConnectionError",
     "WebTransportError",
     "WebTransportReceiveStream",
     "WebTransportSendStream",
     "WebTransportServer",
     "WebTransportSession",
+    "WebTransportSessionError",
     "WebTransportStream",
+    "WebTransportStreamError",
     "__version__",
+    "generate_certificate",
+    "initialize_tracing",
 ]
 
 from pywebtransport.client import WebTransportClient
-from pywebtransport.config import ClientConfig, ServerConfig
-from pywebtransport.connection import WebTransportConnection
-from pywebtransport.constants import ErrorCodes
+from pywebtransport.configuration import ClientConfiguration, ServerConfiguration
+from pywebtransport.connection import ConnectionDiagnostics, WebTransportConnection
+from pywebtransport.constants import H3ErrorCode, QuicErrorCode
 from pywebtransport.events import (
     ConnectionClosed,
     ConnectionEstablished,
     ConnectionMaxStreamsBidiUpdated,
     ConnectionMaxStreamsUniUpdated,
     Event,
+    EventEmitter,
+    EventHandler,
     SessionClosed,
     SessionDataBlocked,
     SessionDraining,
@@ -77,23 +93,34 @@ from pywebtransport.events import (
     StreamStopSendingReceived,
 )
 from pywebtransport.exceptions import (
-    ClientError,
-    ConfigurationError,
-    ConnectionError,
-    DatagramError,
-    ServerError,
-    SessionError,
-    StreamError,
-    TimeoutError,
+    WebTransportConnectionError,
     WebTransportError,
+    WebTransportSessionError,
+    WebTransportStreamError,
 )
 from pywebtransport.server import WebTransportServer
-from pywebtransport.session import WebTransportSession
+from pywebtransport.session import SessionDiagnostics, WebTransportSession
 from pywebtransport.stream import (
+    StreamDiagnostics,
     WebTransportBidirectionalStream,
     WebTransportReceiveStream,
     WebTransportSendStream,
     WebTransportStream,
 )
-from pywebtransport.types import Address, Headers
+from pywebtransport.types import (
+    Address,
+    ApplicationErrorCode,
+    Buffer,
+    ConnectionHandle,
+    ConnectionState,
+    ConnectionTermination,
+    Headers,
+    SessionId,
+    SessionState,
+    StreamDirection,
+    StreamId,
+    StreamReceiveState,
+    StreamSendState,
+)
+from pywebtransport.utilities import generate_certificate, initialize_tracing
 from pywebtransport.version import __version__

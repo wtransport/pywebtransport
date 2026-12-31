@@ -8,8 +8,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from pywebtransport import ClientConfig, SessionError, WebTransportClient
-from pywebtransport.utils import init_tracing
+from pywebtransport import ClientConfiguration, WebTransportClient, WebTransportSessionError, initialize_tracing
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -19,7 +18,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_protocol_negotiation")
 
@@ -29,10 +28,10 @@ async def test_exact_match() -> bool:
     logger.info("Test 08A: Exact Match")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["chat-v2", "chat-v1"]
             ) as session:
@@ -55,10 +54,10 @@ async def test_fallback_downgrade() -> bool:
     logger.info("Test 08B: Fallback Downgrade")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["chat-v3", "chat-v1"]
             ) as session:
@@ -81,17 +80,17 @@ async def test_mismatch_rejection() -> bool:
     logger.info("Test 08C: Mismatch Rejection")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["unknown-proto"]
             ) as session:
                 await session.wait_ready()
                 logger.error("FAILURE: Session became ready but should have been rejected")
                 return False
-    except SessionError as e:
+    except WebTransportSessionError as e:
         if e.status_code == http.HTTPStatus.FORBIDDEN:
             logger.info("SUCCESS: Session rejected successfully due to mismatch: %s", e)
             return True
@@ -108,17 +107,17 @@ async def test_missing_required() -> bool:
     logger.info("Test 08D: Missing Required Protocol")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=None
             ) as session:
                 await session.wait_ready()
                 logger.error("FAILURE: Session became ready but should have been rejected")
                 return False
-    except SessionError as e:
+    except WebTransportSessionError as e:
         if e.status_code == http.HTTPStatus.BAD_REQUEST:
             logger.info("SUCCESS: Session rejected successfully due to missing protocols: %s", e)
             return True
@@ -135,17 +134,17 @@ async def test_omitted_selection() -> bool:
     logger.info("Test 08E: Omitted Selection")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(
                 url=SERVER_URL + "protocol-negotiation", wt_available_protocols=["no-selection"]
             ) as session:
                 await session.wait_ready()
                 logger.error("FAILURE: Session became ready but should have been aborted by client")
                 return False
-    except SessionError as e:
+    except WebTransportSessionError as e:
         logger.info("SUCCESS: Client aborted the session due to the omitted selection: %s", e)
         return True
     except Exception as e:

@@ -2,7 +2,7 @@
 
 import asyncio
 import ipaddress
-import re
+import math
 import socket
 from typing import Any
 
@@ -10,13 +10,12 @@ import pytest
 from pytest_mock import MockerFixture
 
 from pywebtransport import (
-    ClientConfig,
-    ClientError,
-    ConnectionError,
-    TimeoutError,
+    ClientConfiguration,
     WebTransportClient,
     WebTransportConnection,
+    WebTransportConnectionError,
     WebTransportSession,
+    __version__,
 )
 from pywebtransport._controller.controller import EndpointController
 from pywebtransport.client import (
@@ -24,24 +23,22 @@ from pywebtransport.client import (
     _discover_nat64_prefixes,
     _extract_nat64_prefix,
     _has_source_address,
-    _merge_headers,
     _parse_webtransport_url,
     _remove_dot_segments,
     _resolve_host,
     _synthesize_nat64_address,
 )
-from pywebtransport.version import __version__
 
 
 class TestWebTransportClient:
 
     @pytest.fixture
-    def client(self, mock_client_config: Any, mock_controller_class: Any) -> WebTransportClient:
-        return WebTransportClient(config=mock_client_config)
+    def client(self, mock_client_configuration: Any, mock_controller_class: Any) -> WebTransportClient:
+        return WebTransportClient(configuration=mock_client_configuration)
 
     @pytest.fixture
-    def mock_client_config(self, mocker: MockerFixture) -> Any:
-        mock = mocker.create_autospec(spec=ClientConfig, instance=True)
+    def mock_client_configuration(self, mocker: MockerFixture) -> Any:
+        mock = mocker.create_autospec(spec=ClientConfiguration, instance=True)
         mock.connect_timeout = 10.0
         mock.headers = ()
         mock.wt_available_protocols = None
@@ -58,7 +55,7 @@ class TestWebTransportClient:
     def mock_controller(self, mocker: MockerFixture, mock_webtransport_connection: Any) -> Any:
         controller = mocker.create_autospec(spec=EndpointController, instance=True)
         controller.create_connection.return_value = mock_webtransport_connection
-        controller.get_local_addresses.return_value = [("192.0.2.1", 0)]
+        controller.local_addresses = [("192.0.2.1", 0)]
 
         return controller
 
@@ -83,9 +80,30 @@ class TestWebTransportClient:
     @pytest.fixture
     def mock_webtransport_connection(self, mocker: MockerFixture, mock_session: Any) -> Any:
         connection = mocker.create_autospec(spec=WebTransportConnection, instance=True)
-        connection.create_session.return_value = mock_session
+        connection._execute_create_session_command.return_value = mock_session
 
         return connection
+
+    async def test_close_concurrent_cancelled(self, client: WebTransportClient, mock_controller: Any) -> None:
+        resume_event = asyncio.Event()
+        mock_controller.close.side_effect = resume_event.wait
+        close_task = asyncio.create_task(coro=client.close())
+        await asyncio.sleep(delay=0)
+        concurrent_close_task = asyncio.create_task(coro=client.close())
+        await asyncio.sleep(delay=0)
+
+        concurrent_close_task.cancel()
+
+        with pytest.raises(expected_exception=asyncio.CancelledError):
+            await concurrent_close_task
+
+        assert not client.is_closed
+
+        resume_event.set()
+        await close_task
+
+        mock_controller.close.assert_awaited_once()
+        assert client.is_closed
 
     async def test_close_idempotency_and_concurrency(self, client: WebTransportClient, mock_controller: Any) -> None:
         await asyncio.gather(client.close(), client.close())
@@ -110,153 +128,130 @@ class TestWebTransportClient:
 
         await client.close()
 
+    async def test_connect_arguments_changed_while_connecting(
+        self,
+        client: WebTransportClient,
+        mock_controller: Any,
+        mock_webtransport_connection: Any,
+        mock_resolve_host: Any,
+    ) -> None:
+        headers: dict[str | bytes, str | bytes] = {"x-local": "1"}
+        wt_available_protocols = ["h3"]
+
+        async def create_connection(**kwargs: Any) -> Any:
+            headers["x-local"] = "2"
+            wt_available_protocols.append("dummy")
+            return mock_webtransport_connection
+
+        mock_controller.create_connection.side_effect = create_connection
+
+        await client.connect(url="https://example.com", headers=headers, wt_available_protocols=wt_available_protocols)
+
+        _, session_kwargs = mock_webtransport_connection._execute_create_session_command.call_args
+        session_request = session_kwargs["session_request"]
+        assert session_request.headers == [(b"user-agent", f"PyWebTransport/{__version__}"), (b"x-local", "1")]
+        assert session_request.wt_available_protocols == ["h3"]
+
     async def test_connect_controller_raises_exception(
         self, client: WebTransportClient, mock_controller: Any, mock_resolve_host: Any
     ) -> None:
-        mock_controller.create_connection.side_effect = RuntimeError("controller error")
+        error = WebTransportConnectionError("wt_connection establish failed")
+        mock_controller.create_connection.side_effect = error
 
-        with pytest.raises(
-            expected_exception=ClientError, match="wt_connection open failed actual=example.com"
-        ) as exception_info:
+        with pytest.raises(expected_exception=WebTransportConnectionError) as exception_info:
             await client.connect(url="https://example.com")
 
-        assert isinstance(exception_info.value.__cause__, RuntimeError)
-        assert "controller error" in str(exception_info.value.__cause__)
+        assert exception_info.value is error
 
     async def test_connect_fails_during_session_creation(
         self, client: WebTransportClient, mock_webtransport_connection: Any, mock_resolve_host: Any
     ) -> None:
-        mock_webtransport_connection.create_session.side_effect = RuntimeError("session init failed")
+        error = WebTransportConnectionError("wt_connection abort")
+        mock_webtransport_connection._execute_create_session_command.side_effect = error
 
-        with pytest.raises(
-            expected_exception=ClientError,
-            match="wt_connection open failed actual=example.com",
-        ):
+        with pytest.raises(expected_exception=WebTransportConnectionError) as exception_info:
             await client.connect(url="https://example.com")
 
-        mock_webtransport_connection.close.assert_awaited_once()
+        assert exception_info.value is error
+        mock_webtransport_connection.close.assert_awaited_once_with()
 
-    async def test_connect_failure_certificate(self, client: WebTransportClient, mock_controller: Any) -> None:
-        mock_controller.start.side_effect = Exception("certificate verify failed")
+    async def test_connect_fails_during_start(self, client: WebTransportClient, mock_controller: Any) -> None:
+        error = FileNotFoundError("No such file or directory (os error 2)")
+        mock_controller.start.side_effect = error
 
-        with pytest.raises(
-            expected_exception=ConnectionError,
-            match="wt_connection validate failed actual=example.com",
-        ):
+        with pytest.raises(expected_exception=FileNotFoundError) as exception_info:
             await client.connect(url="https://example.com")
 
-    async def test_connect_failure_connection_refused(self, client: WebTransportClient, mock_controller: Any) -> None:
-        mock_controller.start.side_effect = ConnectionRefusedError()
-
-        with pytest.raises(
-            expected_exception=ConnectionError,
-            match="wt_connection open failed actual=example.com",
-        ):
-            await client.connect(url="https://example.com")
-
-    async def test_connect_failure_generic(
-        self, client: WebTransportClient, mock_controller: Any, mock_webtransport_connection: Any
-    ) -> None:
-        mock_controller.start.side_effect = RuntimeError("generic failure")
-
-        with pytest.raises(
-            expected_exception=ClientError,
-            match="wt_connection open failed actual=example.com",
-        ):
-            await client.connect(url="https://example.com")
-
+        assert exception_info.value is error
         mock_controller.create_connection.assert_not_awaited()
-        mock_webtransport_connection.close.assert_not_awaited()
 
-    async def test_connect_failure_timeout(self, client: WebTransportClient, mock_controller: Any) -> None:
-        mock_controller.start.side_effect = asyncio.TimeoutError()
-
-        with pytest.raises(
-            expected_exception=TimeoutError,
-            match="wt_connection open failed actual=example.com",
-        ):
-            await client.connect(url="https://example.com")
-
+    @pytest.mark.parametrize(argnames="connect_timeout, timeout", argvalues=[(0.01, None), (math.inf, 0.01)])
     async def test_connect_failure_timeout_during_session(
-        self, client: WebTransportClient, mock_webtransport_connection: Any, mock_resolve_host: Any
+        self,
+        client: WebTransportClient,
+        mock_client_configuration: Any,
+        mock_webtransport_connection: Any,
+        mock_resolve_host: Any,
+        connect_timeout: float,
+        timeout: float | None,
     ) -> None:
-        async def create_session(**kwargs: Any) -> Any:
+        async def execute_create_session_command(**kwargs: Any) -> Any:
             await asyncio.Event().wait()
 
-        mock_webtransport_connection.create_session.side_effect = create_session
+        mock_client_configuration.connect_timeout = connect_timeout
+        mock_webtransport_connection._execute_create_session_command.side_effect = execute_create_session_command
 
-        with pytest.raises(
-            expected_exception=TimeoutError,
-            match="wt_session open failed actual=example.com",
-        ):
-            await client.connect(url="https://example.com", timeout=0.01)
+        with pytest.raises(expected_exception=TimeoutError):
+            await client.connect(url="https://example.com", timeout=timeout)
 
-        mock_webtransport_connection.close.assert_awaited_once()
+        mock_webtransport_connection.close.assert_awaited_once_with()
 
     async def test_connect_success(
         self,
         client: WebTransportClient,
+        mock_client_configuration: Any,
         mock_controller: Any,
         mock_webtransport_connection: Any,
         mock_session: Any,
         mock_resolve_host: Any,
     ) -> None:
-        session = await client.connect(url="https://example.com:4433")
+        mock_client_configuration.headers = (("x-global", "1"),)
+
+        session = await client.connect(
+            url="https://example.com:4433/chat", headers={"x-local": "2"}, wt_available_protocols=["h3", "dummy"]
+        )
 
         mock_controller.start.assert_awaited_once_with()
         mock_resolve_host.assert_awaited_once_with(host="example.com", port=4433)
         mock_controller.create_connection.assert_awaited_once_with(
             authority="example.com:4433", remote_addresses=[("192.0.2.1", 443)], server_name="example.com"
         )
-        mock_webtransport_connection.create_session.assert_awaited_once()
+        mock_webtransport_connection._execute_create_session_command.assert_awaited_once()
 
-        _, session_kwargs = mock_webtransport_connection.create_session.call_args
-        assert session_kwargs["path"] == "/"
-        assert session_kwargs["wt_available_protocols"] is None
+        _, session_kwargs = mock_webtransport_connection._execute_create_session_command.call_args
+        session_request = session_kwargs["session_request"]
+        assert session_request.headers == [
+            (b"user-agent", f"PyWebTransport/{__version__}"),
+            (b"x-global", "1"),
+            (b"x-local", "2"),
+        ]
+        assert session_request.path == "/chat"
+        assert session_request.wt_available_protocols == ["h3", "dummy"]
 
-        assert session_kwargs["headers"] == [(b"user-agent", f"PyWebTransport/{__version__}")]
-
+        mock_webtransport_connection.close.assert_not_awaited()
         assert session is mock_session
 
-    async def test_connect_success_with_wt_available_protocols(
-        self,
-        client: WebTransportClient,
-        mock_webtransport_connection: Any,
-        mock_session: Any,
-        mock_resolve_host: Any,
-    ) -> None:
-        session = await client.connect(url="https://example.com", wt_available_protocols=["h3", "dummy"])
+    async def test_connect_type_error(self, client: WebTransportClient, mock_controller: Any) -> None:
+        with pytest.raises(expected_exception=TypeError):
+            await client.connect(url="https://example.com", wt_available_protocols=[1])  # type: ignore[list-item]
 
-        assert session is mock_session
-        mock_webtransport_connection.create_session.assert_awaited_once()
-
-        _, session_kwargs = mock_webtransport_connection.create_session.call_args
-        assert session_kwargs["wt_available_protocols"] == ["h3", "dummy"]
-
-    async def test_connect_success_with_wt_available_protocols_from_config(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_webtransport_connection: Any,
-        mock_session: Any,
-        mock_resolve_host: Any,
-    ) -> None:
-        mock_client_config.wt_available_protocols = ("config-proto",)
-
-        session = await client.connect(url="https://example.com")
-
-        assert session is mock_session
-        mock_webtransport_connection.create_session.assert_awaited_once()
-
-        _, session_kwargs = mock_webtransport_connection.create_session.call_args
-        assert session_kwargs["wt_available_protocols"] == ["config-proto"]
-        assert isinstance(session_kwargs["wt_available_protocols"], list)
+        mock_controller.start.assert_not_awaited()
 
     async def test_connect_when_close_called(self, client: WebTransportClient, mock_controller: Any) -> None:
         close_task = asyncio.create_task(coro=client.close())
         await asyncio.sleep(delay=0)
 
-        with pytest.raises(expected_exception=ClientError, match="app_client validate failed"):
+        with pytest.raises(expected_exception=ValueError, match="wt_client validate failed"):
             await client.connect(url="https://example.com")
 
         await close_task
@@ -265,7 +260,7 @@ class TestWebTransportClient:
     async def test_connect_when_closed(self, client: WebTransportClient, mock_controller: Any) -> None:
         await client.close()
 
-        with pytest.raises(expected_exception=ClientError, match="app_client validate failed"):
+        with pytest.raises(expected_exception=ValueError, match="wt_client validate failed"):
             await client.connect(url="https://example.com")
 
         mock_controller.start.assert_not_awaited()
@@ -282,7 +277,7 @@ class TestWebTransportClient:
         close_task = asyncio.create_task(coro=client.close())
         await closing_event.wait()
 
-        with pytest.raises(expected_exception=ClientError, match="app_client validate failed"):
+        with pytest.raises(expected_exception=ValueError, match="wt_client validate failed"):
             await client.connect(url="https://example.com")
 
         assert not client.is_closed
@@ -290,47 +285,6 @@ class TestWebTransportClient:
         await close_task
 
         assert client.is_closed
-
-    async def test_connect_with_explicit_user_agent_header(
-        self, client: WebTransportClient, mock_webtransport_connection: Any, mock_resolve_host: Any
-    ) -> None:
-        custom_user_agent = "ExplicitUA/1.0"
-
-        await client.connect(url="https://example.com", headers={"user-agent": custom_user_agent})
-
-        mock_webtransport_connection.create_session.assert_awaited_once()
-        passed_headers = mock_webtransport_connection.create_session.call_args.kwargs["headers"]
-
-        assert passed_headers == [(b"user-agent", custom_user_agent)]
-
-    async def test_connect_with_headers_merging(
-        self,
-        client: WebTransportClient,
-        mock_client_config: Any,
-        mock_webtransport_connection: Any,
-        mock_resolve_host: Any,
-    ) -> None:
-        mock_client_config.headers = (("User-Agent", "ConfigUA/1.0"), ("x-global", "1"))
-
-        await client.connect(url="https://example.com", headers=[(b"X-Global", b"2"), ("x-local", "3")])
-
-        mock_webtransport_connection.create_session.assert_awaited_once()
-        passed_headers = mock_webtransport_connection.create_session.call_args.kwargs["headers"]
-
-        assert passed_headers == [(b"user-agent", "ConfigUA/1.0"), (b"x-global", b"2"), (b"x-local", "3")]
-
-    async def test_connect_with_headers_merging_real_config(
-        self, mock_controller_class: Any, mock_webtransport_connection: Any, mock_resolve_host: Any
-    ) -> None:
-        config = ClientConfig(headers={"global": "1"})
-        client = WebTransportClient(config=config)
-
-        await client.connect(url="https://example.com", headers={"local": "2"})
-
-        mock_webtransport_connection.create_session.assert_awaited_once()
-        passed_headers = mock_webtransport_connection.create_session.call_args.kwargs["headers"]
-
-        assert passed_headers == [(b"user-agent", f"PyWebTransport/{__version__}"), (b"global", "1"), (b"local", "2")]
 
     async def test_context_manager(self, client: WebTransportClient) -> None:
         async with client as entered_client:
@@ -348,31 +302,36 @@ class TestWebTransportClient:
 
         assert result is mock_connection_class.return_value
         mock_connection_class.assert_called_once_with(
-            handle=7, controller=mock_controller, config=client.config, is_client=True
+            handle=7, controller=mock_controller, configuration=client.configuration, is_client=True
         )
 
-    def test_initialization_custom_config(
+    def test_initialization_custom_configuration(
         self, mocker: MockerFixture, mock_controller_class: Any, mock_controller: Any
     ) -> None:
-        mock_config = mocker.create_autospec(spec=ClientConfig, instance=True)
+        mock_configuration = mocker.create_autospec(spec=ClientConfiguration, instance=True)
 
-        client = WebTransportClient(config=mock_config)
+        client = WebTransportClient(configuration=mock_configuration)
 
-        assert client.config is mock_config
-        mock_controller_class.assert_called_once_with(connection_factory=mocker.ANY, config=mock_config, is_client=True)
+        assert client.configuration is mock_configuration
+        mock_controller_class.assert_called_once_with(
+            connection_factory=mocker.ANY, configuration=mock_configuration, is_client=True
+        )
         assert client._controller is mock_controller
         assert not client.is_closed
 
     def test_initialization_default(self) -> None:
         client = WebTransportClient()
 
-        assert isinstance(client.config, ClientConfig)
+        assert isinstance(client.configuration, ClientConfiguration)
         assert isinstance(client._controller, EndpointController)
         assert not client.is_closed
 
-    def test_local_addresses(self, client: WebTransportClient, mock_controller: Any) -> None:
+    def test_initialization_invalid_configuration(self) -> None:
+        with pytest.raises(expected_exception=TypeError, match="wt_client validate invalid"):
+            WebTransportClient(configuration={})  # type: ignore[arg-type]
+
+    def test_local_addresses(self, client: WebTransportClient) -> None:
         assert client.local_addresses == [("192.0.2.1", 0)]
-        mock_controller.get_local_addresses.assert_called_once_with()
 
 
 async def test_discover_nat64_prefixes_gaierror(mocker: MockerFixture) -> None:
@@ -452,46 +411,33 @@ def test_has_source_address(mocker: MockerFixture, side_effect: OSError | None, 
     assert result is expected
 
 
-def test_merge_headers_dict() -> None:
-    result = _merge_headers(base=[(b"a", "1")], update={"B": "2", "K": "3"})
-
-    assert result == [(b"a", "1"), (b"b", "2"), ("K".encode(), "3")]
-
-
-def test_merge_headers_list() -> None:
-    result = _merge_headers(base=[(b"a", "1"), (b"a", "2"), (b"b", "3")], update=[("A", "4"), (b"A", "5")])
-
-    assert result == [(b"b", "3"), (b"a", "4"), (b"a", "5")]
-
-
 @pytest.mark.parametrize(
     argnames="url, expected_message",
     argvalues=[
-        ("http://example.com", "wt_url validate invalid actual=http expected=https"),
-        ("https://", "wt_url validate invalid actual=https://"),
-        ("https://[1::2::3]", "wt_url validate invalid actual=1::2::3"),
-        ("https://[fe80::1%25eth0]", "wt_url validate invalid actual=https://[fe80::1%25eth0]"),
-        ("https://[v1.x]", "wt_url validate invalid actual=https://[v1.x]"),
-        ("https://example.com/café", "wt_url validate invalid actual=https://example.com/café"),
-        ("https://example.com:65536", "wt_url validate invalid actual=65536"),
-        ("https://example.com:notaport", "wt_url validate invalid actual=https://example.com:notaport"),
-        ("https://example.com\\@evil.com/", "wt_url validate invalid actual=https://example.com\\@evil.com/"),
-        ("https://fa%C3%9F.de", "wt_url validate invalid actual=fa%C3%9F.de"),
-        ("https://faß.de", "wt_url validate invalid actual=https://faß.de"),
-        ("https://localhost%00.evil.com", "wt_url validate invalid actual=localhost%00.evil.com"),
+        ("http://example.com", "http_scheme validate invalid"),
+        ("https://", "http_uri validate invalid"),
+        ("https://[1::2::3]", "http_host validate invalid"),
+        ("https://[fe80::1%25eth0]", "http_uri validate invalid"),
+        ("https://[v1.x]", "http_uri validate invalid"),
+        ("https://example.com/café", "http_uri validate invalid"),
+        ("https://example.com:0", "http_port validate invalid"),
+        ("https://example.com:65536", "http_port validate invalid"),
+        ("https://example.com:notaport", "http_uri validate invalid"),
+        ("https://example.com\\@evil.com/", "http_uri validate invalid"),
+        ("https://fa%C3%9F.de", "http_host validate invalid"),
+        ("https://faß.de", "http_uri validate invalid"),
+        ("https://localhost%00.evil.com", "http_host validate invalid"),
     ],
 )
 def test_parse_webtransport_url_raises_error(url: str, expected_message: str) -> None:
-    with pytest.raises(expected_exception=ClientError, match=re.escape(pattern=expected_message)):
+    with pytest.raises(expected_exception=ValueError, match=expected_message):
         _parse_webtransport_url(url=url)
 
 
 def test_parse_webtransport_url_raises_error_on_oversized_port() -> None:
     port = "1" * 5000
 
-    with pytest.raises(
-        expected_exception=ClientError, match=f"wt_url validate invalid actual={port}"
-    ) as exception_info:
+    with pytest.raises(expected_exception=ValueError, match="http_port validate invalid") as exception_info:
         _parse_webtransport_url(url=f"https://example.com:{port}")
 
     assert isinstance(exception_info.value.__cause__, ValueError)
@@ -518,11 +464,11 @@ def test_parse_webtransport_url_raises_error_on_oversized_port() -> None:
             _ConnectionTarget(authority="example.com", host="example.com", path="/a/c", port=443),
         ),
         ("https://example.com:/x", _ConnectionTarget(authority="example.com", host="example.com", path="/x", port=443)),
-        ("https://example.com:0", _ConnectionTarget(authority="example.com:0", host="example.com", path="/", port=0)),
         (
             "https://example.com:0443",
             _ConnectionTarget(authority="example.com", host="example.com", path="/", port=443),
         ),
+        ("https://example.com:1", _ConnectionTarget(authority="example.com:1", host="example.com", path="/", port=1)),
         (
             "https://example.com?x=1",
             _ConnectionTarget(authority="example.com", host="example.com", path="/?x=1", port=443),
@@ -574,13 +520,16 @@ async def test_resolve_host_domain_name(mocker: MockerFixture) -> None:
     mock_has_source_address.assert_called_once_with(family=socket.AF_INET, address=("192.0.2.100", 443))
 
 
-async def test_resolve_host_gaierror_translation(mocker: MockerFixture) -> None:
+async def test_resolve_host_gaierror(mocker: MockerFixture) -> None:
+    error = socket.gaierror("Name or service not known")
     mock_loop = mocker.create_autospec(spec=asyncio.AbstractEventLoop, instance=True)
-    mock_loop.getaddrinfo.side_effect = socket.gaierror("Name or service not known")
+    mock_loop.getaddrinfo.side_effect = error
     mocker.patch(target="asyncio.get_running_loop", return_value=mock_loop)
 
-    with pytest.raises(expected_exception=ConnectionError, match="sys resolve failed actual=a..b"):
+    with pytest.raises(expected_exception=socket.gaierror) as exception_info:
         await _resolve_host(host="a..b", port=443)
+
+    assert exception_info.value is error
 
 
 async def test_resolve_host_ipv4_fast_path(mocker: MockerFixture) -> None:
@@ -656,6 +605,12 @@ async def test_resolve_host_nat64_synthesis(mocker: MockerFixture) -> None:
         ("2001:db8:64::808:808", 443, 0, 0),
         ("2001:db8:64::a00:5", 443, 0, 0),
     ]
+
+
+@pytest.mark.parametrize(argnames="host", argvalues=["0.0.0.0", "::"])
+async def test_resolve_host_unspecified_address(host: str) -> None:
+    with pytest.raises(expected_exception=ValueError, match="http_host validate invalid"):
+        await _resolve_host(host=host, port=443)
 
 
 @pytest.mark.parametrize(

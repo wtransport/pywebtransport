@@ -5,20 +5,27 @@ use std::io::Cursor;
 use std::net::Ipv6Addr;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tracing::debug;
 
 use crate::common::constants::{
-    ERR_WT_APPLICATION_ERROR_FIRST, ERR_WT_APPLICATION_ERROR_LAST, QUIC_STREAM_DIRECTION_MASK,
+    ERR_H3_CLOSED_CRITICAL_STREAM, ERR_H3_CONNECT_ERROR, ERR_H3_DATAGRAM_ERROR,
+    ERR_H3_EXCESSIVE_LOAD, ERR_H3_FRAME_ERROR, ERR_H3_FRAME_UNEXPECTED,
+    ERR_H3_GENERAL_PROTOCOL_ERROR, ERR_H3_ID_ERROR, ERR_H3_INTERNAL_ERROR, ERR_H3_MESSAGE_ERROR,
+    ERR_H3_MISSING_SETTINGS, ERR_H3_REQUEST_CANCELLED, ERR_H3_REQUEST_INCOMPLETE,
+    ERR_H3_REQUEST_REJECTED, ERR_H3_SETTINGS_ERROR, ERR_H3_STREAM_CREATION_ERROR,
+    ERR_H3_VERSION_FALLBACK, ERR_QPACK_DECODER_STREAM_ERROR, ERR_QPACK_DECOMPRESSION_FAILED,
+    ERR_QPACK_ENCODER_STREAM_ERROR, ERR_WT_ALPN_ERROR, ERR_WT_APPLICATION_ERROR_FIRST,
+    ERR_WT_APPLICATION_ERROR_LAST, ERR_WT_BUFFERED_STREAM_REJECTED, ERR_WT_FLOW_CONTROL_ERROR,
+    ERR_WT_REQUIREMENTS_NOT_MET, ERR_WT_SESSION_GONE, QUIC_STREAM_DIRECTION_MASK,
     QUIC_STREAM_INITIATOR_MASK,
 };
-use crate::common::types::{ErrorCode, Headers, SessionId, StreamId};
+use crate::common::types::{ApplicationErrorCode, H3ErrorCode, Headers, SessionId, StreamId};
 
 const H3_ERROR_RESERVED_MODULO: u64 = 0x1F;
 const H3_ERROR_RESERVED_OFFSET: u64 = 0x21;
 const H3_FIELD_OVERHEAD_SIZE: u64 = 32;
 const WT_ERROR_MAP_DIVISOR: u64 = 0x1E;
 
-pub(super) fn application_error_code(error_code: ErrorCode) -> Option<u32> {
+pub(super) fn application_error_code(error_code: H3ErrorCode) -> Option<ApplicationErrorCode> {
     if !(ERR_WT_APPLICATION_ERROR_FIRST..=ERR_WT_APPLICATION_ERROR_LAST).contains(&error_code) {
         return None;
     }
@@ -47,7 +54,7 @@ pub(super) fn combine_header<'a>(headers: &'a Headers, key: &[u8]) -> Option<Cow
     }
 }
 
-pub(super) fn encode_wt_protocol_list(protocols: &[String]) -> Result<Bytes, Cow<'static, str>> {
+pub(super) fn encode_wt_protocol_list(protocols: &[String]) -> Option<Bytes> {
     let mut buffer = BytesMut::new();
     for (index, protocol) in protocols.iter().enumerate() {
         if index > 0 {
@@ -61,21 +68,20 @@ pub(super) fn encode_wt_protocol_list(protocols: &[String]) -> Result<Bytes, Cow
             if (0x20..=0x7E).contains(&byte) {
                 buffer.put_u8(byte);
             } else {
-                debug!("wt_protocol validate invalid actual={byte} expected=printable_ascii");
-                return Err("wt_protocol validate invalid".into());
+                return None;
             }
         }
         buffer.put_u8(b'"');
     }
 
-    Ok(buffer.freeze())
+    Some(buffer.freeze())
 }
 
 pub(super) fn field_size(key: &[u8], value: &[u8]) -> u64 {
     key.len() as u64 + value.len() as u64 + H3_FIELD_OVERHEAD_SIZE
 }
 
-pub(super) fn h3_error_code(error_code: u32) -> ErrorCode {
+pub(super) fn h3_error_code(error_code: ApplicationErrorCode) -> H3ErrorCode {
     let error_code = u64::from(error_code);
     let base = ERR_WT_APPLICATION_ERROR_FIRST;
     let divisor = WT_ERROR_MAP_DIVISOR;
@@ -94,6 +100,37 @@ pub(super) fn is_connection_specific_header(key: &[u8], value: &[u8], is_request
     matches!(
         key,
         b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
+    )
+}
+
+pub(super) fn is_h3_no_error(error_code: H3ErrorCode) -> bool {
+    !matches!(
+        error_code,
+        ERR_H3_CLOSED_CRITICAL_STREAM
+            | ERR_H3_CONNECT_ERROR
+            | ERR_H3_DATAGRAM_ERROR
+            | ERR_H3_EXCESSIVE_LOAD
+            | ERR_H3_FRAME_ERROR
+            | ERR_H3_FRAME_UNEXPECTED
+            | ERR_H3_GENERAL_PROTOCOL_ERROR
+            | ERR_H3_ID_ERROR
+            | ERR_H3_INTERNAL_ERROR
+            | ERR_H3_MESSAGE_ERROR
+            | ERR_H3_MISSING_SETTINGS
+            | ERR_H3_REQUEST_CANCELLED
+            | ERR_H3_REQUEST_INCOMPLETE
+            | ERR_H3_REQUEST_REJECTED
+            | ERR_H3_SETTINGS_ERROR
+            | ERR_H3_STREAM_CREATION_ERROR
+            | ERR_H3_VERSION_FALLBACK
+            | ERR_QPACK_DECODER_STREAM_ERROR
+            | ERR_QPACK_DECOMPRESSION_FAILED
+            | ERR_QPACK_ENCODER_STREAM_ERROR
+            | ERR_WT_ALPN_ERROR
+            | ERR_WT_BUFFERED_STREAM_REJECTED
+            | ERR_WT_FLOW_CONTROL_ERROR
+            | ERR_WT_REQUIREMENTS_NOT_MET
+            | ERR_WT_SESSION_GONE
     )
 }
 

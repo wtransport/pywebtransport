@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__: list[str] = ["generate_certificate", "init_tracing"]
+__all__: list[str] = ["generate_certificate", "initialize_tracing"]
 
 from pywebtransport import _pywebtransport
 
@@ -16,6 +16,6 @@ def generate_certificate(
     )
 
 
-def init_tracing() -> None:
+def initialize_tracing() -> None:
     """Initialize tracing output to standard error."""
-    _pywebtransport.init_tracing()
+    _pywebtransport.initialize_tracing()

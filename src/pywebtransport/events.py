@@ -36,7 +36,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pywebtransport.types import ConnectionHandle, ErrorCode, SessionId, StreamDirection, StreamId
+from pywebtransport.exceptions import WebTransportConnectionError, WebTransportError
+from pywebtransport.types import (
+    ApplicationErrorCode,
+    ConnectionHandle,
+    ConnectionTermination,
+    SessionId,
+    StreamDirection,
+    StreamId,
+)
 
 type EventHandler[E: Event] = Callable[[E], None]
 """Callable invoked with an emitted event."""
@@ -54,8 +62,10 @@ class ConnectionClosed(Event):
     """Encapsulate connection closed event data."""
 
     connection_handle: ConnectionHandle
-    error_code: ErrorCode
-    reason: str
+    h3_error_code: int | None
+    quic_error_code: int | None
+    reason: str | None
+    termination: ConnectionTermination | None
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -145,15 +155,16 @@ class EventEmitter:
         for handler in handlers + once_handlers:
             try:
                 handler(event)
-            except Exception as e:
-                _logger.warning("rt_handler receive failed event=%s err=%s", type(event).__name__, e, exc_info=True)
+            except Exception:
+                _logger.warning("runtime_handler receive failed actual=%r", type(event).__name__, exc_info=True)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class SessionClosed(Event):
     """Encapsulate session closed event data."""
 
-    error_code: ErrorCode | None
+    connection_error: RuntimeError | WebTransportConnectionError | None
+    error_code: ApplicationErrorCode | None
     reason: str | None
     response_headers: tuple[tuple[bytes, bytes], ...] | None
     session_id: SessionId
@@ -253,6 +264,8 @@ class StreamAllDataCommitted(Event):
 class StreamClosed(Event):
     """Encapsulate stream closed event data."""
 
+    receive_error: RuntimeError | WebTransportError | None
+    send_error: RuntimeError | WebTransportError | None
     stream_id: StreamId
 
 
@@ -270,7 +283,7 @@ class StreamOpened(Event):
 class StreamResetReceived(Event):
     """Encapsulate stream reset received event data."""
 
-    error_code: ErrorCode | None
+    error_code: ApplicationErrorCode | None
     stream_id: StreamId
 
 
@@ -278,5 +291,5 @@ class StreamResetReceived(Event):
 class StreamStopSendingReceived(Event):
     """Encapsulate stream stop sending received event data."""
 
-    error_code: ErrorCode | None
+    error_code: ApplicationErrorCode | None
     stream_id: StreamId

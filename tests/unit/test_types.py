@@ -2,8 +2,9 @@
 
 import pytest
 
-from pywebtransport.types import (
+from pywebtransport import (
     ConnectionState,
+    ConnectionTermination,
     SessionState,
     StreamDirection,
     StreamReceiveState,
@@ -24,6 +25,19 @@ class TestEnumerations:
         ],
     )
     def test_connection_state(self, member: ConnectionState, expected_value: str) -> None:
+        assert member.value == expected_value
+
+    @pytest.mark.parametrize(
+        argnames="member, expected_value",
+        argvalues=[
+            (ConnectionTermination.IDLE_TIMEOUT, "idle_timeout"),
+            (ConnectionTermination.LOCAL_CLOSE, "local_close"),
+            (ConnectionTermination.PEER_CLOSE, "peer_close"),
+            (ConnectionTermination.STATELESS_RESET, "stateless_reset"),
+            (ConnectionTermination.VERSION_NEGOTIATION, "version_negotiation"),
+        ],
+    )
+    def test_connection_termination(self, member: ConnectionTermination, expected_value: str) -> None:
         assert member.value == expected_value
 
     @pytest.mark.parametrize(

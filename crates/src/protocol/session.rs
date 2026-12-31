@@ -2,35 +2,34 @@
 
 use std::borrow::Cow;
 use std::cmp;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::mem;
 use std::slice;
+use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
 use crate::common::constants::{
-    ERR_APP_NO_ERROR, ERR_H3_NO_ERROR, ERR_H3_REQUEST_CANCELLED, ERR_LIB_SESSION_STATE_ERROR,
-    ERR_LIB_STREAM_STATE_ERROR, ERR_WT_ALPN_ERROR, ERR_WT_BUFFERED_STREAM_REJECTED,
-    ERR_WT_FLOW_CONTROL_ERROR, ERR_WT_SESSION_GONE, H3_FIELD_STRING_SIZE_LIMIT,
-    HTTP_STATUS_CODE_OK, QUIC_VARINT_LIMIT, WT_AVAILABLE_PROTOCOLS, WT_CLOSE_REASON_SIZE_LIMIT,
-    WT_EXPORTER_LABEL, WT_PROTOCOL, WT_STREAMS_LIMIT,
+    ERR_H3_REQUEST_CANCELLED, ERR_WT_ALPN_ERROR, ERR_WT_BUFFERED_STREAM_REJECTED,
+    ERR_WT_FLOW_CONTROL_ERROR, ERR_WT_SESSION_GONE, HTTP_STATUS_CODE_OK, QUIC_VARINT_LIMIT,
+    WT_AVAILABLE_PROTOCOLS, WT_CLOSE_REASON_SIZE_LIMIT, WT_EXPORTER_LABEL, WT_PROTOCOL,
+    WT_STREAMS_LIMIT,
 };
 use crate::common::types::{
-    CommandId, ErrorCode, ErrorSource, Headers, SessionId, SessionState, StreamDirection, StreamId,
+    ApplicationErrorCode, CommandId, H3ErrorCode, Headers, SessionId, SessionState,
+    StreamDirection, StreamId,
 };
-use crate::protocol::events::{CommandResult, Effect};
+use crate::protocol::events::{CommandError, CommandResult, ConnectionError, Effect, SessionError};
 use crate::protocol::h3::H3Capsule;
-use crate::protocol::stream::{Stream, StreamEvent, StreamParameters};
-use crate::protocol::utils;
+use crate::protocol::stream::{Stream, StreamEvent};
+use crate::protocol::utilities;
 
 const CREDIT_REPLENISH_DIVISOR: u64 = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SessionDiagnostics {
-    pub(crate) close_code: Option<ErrorCode>,
-    pub(crate) close_reason: Option<String>,
-    pub(crate) closed_at: Option<f64>,
     pub(crate) created_at: f64,
     pub(crate) data_consumed: u64,
     pub(crate) data_received: u64,
@@ -63,7 +62,8 @@ pub(crate) struct SessionDiagnostics {
 #[derive(Clone, Debug)]
 pub(crate) enum SessionEvent {
     Closed {
-        error_code: Option<ErrorCode>,
+        connection_error: Option<Arc<ConnectionError>>,
+        error_code: Option<ApplicationErrorCode>,
         reason: Option<String>,
         response_headers: Option<Headers>,
         status_code: Option<u16>,
@@ -99,16 +99,14 @@ pub(crate) enum SessionEvent {
 }
 
 pub(super) struct Session {
-    blocked_create_stream_command_ids_bidi: VecDeque<CommandId>,
-    blocked_create_stream_command_ids_uni: VecDeque<CommandId>,
+    blocked_create_stream_command_ids_bidi: BTreeSet<CommandId>,
+    blocked_create_stream_command_ids_uni: BTreeSet<CommandId>,
     blocked_stream_ids: FxHashSet<StreamId>,
-    close_code: Option<ErrorCode>,
-    close_reason: Option<String>,
-    closed_at: Option<f64>,
     created_at: f64,
     data_consumed: u64,
     data_received: u64,
     data_sent: u64,
+    error: Option<Arc<SessionError>>,
     flow_control_negotiated: bool,
     headers: Headers,
     id: SessionId,
@@ -125,11 +123,11 @@ pub(super) struct Session {
     local_streams_uni_opened: u64,
     max_pending_datagrams: u64,
     max_pending_streams: u64,
-    max_write_buffer_size: u64,
     path: String,
     peer_max_data: u64,
     peer_max_streams_bidi: u64,
     peer_max_streams_uni: u64,
+    peer_session_gone_received: bool,
     peer_streams_bidi_closed: u64,
     peer_streams_bidi_opened: u64,
     peer_streams_uni_closed: u64,
@@ -159,17 +157,16 @@ impl Session {
         parameters: SessionParameters,
         created_at: f64,
     ) -> Self {
+        debug!("wt_session create session_id={id}");
         Self {
-            blocked_create_stream_command_ids_bidi: VecDeque::new(),
-            blocked_create_stream_command_ids_uni: VecDeque::new(),
+            blocked_create_stream_command_ids_bidi: BTreeSet::new(),
+            blocked_create_stream_command_ids_uni: BTreeSet::new(),
             blocked_stream_ids: FxHashSet::default(),
-            close_code: None,
-            close_reason: None,
-            closed_at: None,
             created_at,
             data_consumed: 0,
             data_received: 0,
             data_sent: 0,
+            error: None,
             flow_control_negotiated: parameters.flow_control_negotiated,
             headers,
             id,
@@ -186,11 +183,11 @@ impl Session {
             local_streams_uni_opened: 0,
             max_pending_datagrams: parameters.max_pending_datagrams,
             max_pending_streams: parameters.max_pending_streams,
-            max_write_buffer_size: parameters.max_write_buffer_size,
             path,
             peer_max_data: parameters.peer_max_data,
             peer_max_streams_bidi: parameters.peer_max_streams_bidi,
             peer_max_streams_uni: parameters.peer_max_streams_uni,
+            peer_session_gone_received: false,
             peer_streams_bidi_closed: 0,
             peer_streams_bidi_opened: 0,
             peer_streams_uni_closed: 0,
@@ -211,61 +208,36 @@ impl Session {
         }
     }
 
-    pub(super) fn abort(&mut self, error_code: ErrorCode, now: f64) -> Vec<Effect> {
+    pub(super) fn abort(&mut self, error_code: H3ErrorCode) -> Vec<Effect> {
         if self.state == SessionState::Closed {
             return Vec::new();
         }
 
-        debug!(
-            "wt_session abort actual={:?} session_id={} err={error_code}",
-            self.state, self.id
-        );
+        let connect_stream_effects = [
+            Effect::ResetH3RequestStream {
+                error_code,
+                stream_id: self.id,
+            },
+            Effect::StopH3RequestStream {
+                error_code,
+                stream_id: self.id,
+            },
+        ];
 
-        if self.state == SessionState::Closing && self.closed_at.is_some() {
+        if self.state == SessionState::Closing && self.error.is_some() {
             self.state = SessionState::Closed;
-            return vec![
-                Effect::ResetH3RequestStream {
-                    error_code,
-                    stream_id: self.id,
-                },
-                Effect::StopH3RequestStream {
-                    error_code,
-                    stream_id: self.id,
-                },
-            ];
+            return connect_stream_effects.into();
         }
 
-        self.closed_at = Some(now);
+        debug!(
+            "wt_session abort actual={error_code:#x} session_id={}",
+            self.id
+        );
         self.state = SessionState::Closed;
-        self.pending_datagrams.clear();
 
         let mut effects = self.abort_streams();
-        while let Some(command_id) = self.pending_read_datagram_command_ids.pop_front() {
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "wt_session abort".into(),
-                source: ErrorSource::Session,
-            });
-        }
-
-        effects.push(Effect::ResetH3RequestStream {
-            error_code,
-            stream_id: self.id,
-        });
-        effects.push(Effect::StopH3RequestStream {
-            error_code,
-            stream_id: self.id,
-        });
-        effects.push(Effect::EmitSessionEvent {
-            event: SessionEvent::Closed {
-                error_code: None,
-                reason: None,
-                response_headers: None,
-                status_code: None,
-            },
-            session_id: self.id,
-        });
+        effects.extend(connect_stream_effects);
+        effects.extend(self.handle_closed(None, None, None, "wt_session abort"));
 
         effects
     }
@@ -280,30 +252,46 @@ impl Session {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
 
-        if self.is_client {
+        if !matches!(
+            self.state,
+            SessionState::Connected | SessionState::Connecting | SessionState::Draining
+        ) {
             debug!(
-                "wt_session validate failed actual={} command_id={command_id} expected=false session_id={}",
-                self.is_client, self.id
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
+                self.state, self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: None,
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
+            });
+            return effects;
+        }
+
+        if self.is_client {
+            debug!(
+                "wt_session validate invalid command_id={command_id} session_id={}",
+                self.id
+            );
+            effects.push(Effect::FailUserCommand {
+                command_id,
+                error: CommandError::Invalid,
+                reason: "wt_session validate invalid".into(),
             });
             return effects;
         }
 
         if self.state != SessionState::Connecting {
             debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} expected=connecting session_id={}",
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connecting session_id={}",
                 self.state, self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                error: CommandError::Invalid,
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
             });
             return effects;
         }
@@ -315,9 +303,8 @@ impl Session {
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: None,
+                error: CommandError::Invalid,
                 reason: "h3_headers validate invalid".into(),
-                source: ErrorSource::Session,
             });
             return effects;
         }
@@ -329,21 +316,18 @@ impl Session {
         response_headers.extend(headers);
 
         if let Some(ref wt_protocol) = wt_protocol {
-            let encoded = match utils::encode_wt_protocol_list(slice::from_ref(wt_protocol)) {
-                Err(e) => {
-                    debug!(
-                        "wt_protocol encode failed command_id={command_id} session_id={} err={e:?}",
-                        self.id
-                    );
-                    effects.push(Effect::FailUserCommand {
-                        command_id,
-                        error_code: None,
-                        reason: "wt_protocol encode failed".into(),
-                        source: ErrorSource::Session,
-                    });
-                    return effects;
-                }
-                Ok(encoded) => encoded,
+            let Some(encoded) = utilities::encode_wt_protocol_list(slice::from_ref(wt_protocol))
+            else {
+                debug!(
+                    "wt_protocol encode invalid command_id={command_id} session_id={}",
+                    self.id
+                );
+                effects.push(Effect::FailUserCommand {
+                    command_id,
+                    error: CommandError::Invalid,
+                    reason: "wt_protocol encode invalid".into(),
+                });
+                return effects;
             };
 
             if !self
@@ -352,14 +336,13 @@ impl Session {
                 .is_some_and(|protocols| protocols.contains(wt_protocol))
             {
                 debug!(
-                    "wt_protocol validate invalid actual={wt_protocol} command_id={command_id} expected=wt_available_protocols session_id={}",
+                    "wt_protocol validate invalid command_id={command_id} expected=wt_available_protocols session_id={}",
                     self.id
                 );
                 effects.push(Effect::FailUserCommand {
                     command_id,
-                    error_code: None,
+                    error: CommandError::Invalid,
                     reason: "wt_protocol validate invalid".into(),
-                    source: ErrorSource::Session,
                 });
                 return effects;
             }
@@ -367,46 +350,29 @@ impl Session {
             response_headers.push((Bytes::from_static(WT_PROTOCOL), encoded));
         }
 
-        if response_headers.iter().any(|(key, value)| {
-            key.len() > H3_FIELD_STRING_SIZE_LIMIT || value.len() > H3_FIELD_STRING_SIZE_LIMIT
-        }) {
-            debug!(
-                "h3_headers validate exceeded command_id={command_id} expected=h3_field_string_size_limit session_id={}",
-                self.id
-            );
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "h3_headers validate exceeded".into(),
-                source: ErrorSource::Session,
-            });
-            return effects;
-        }
-
         let field_section_size: u64 = response_headers
             .iter()
-            .map(|(key, value)| utils::field_size(key, value))
+            .map(|(key, value)| utilities::field_size(key, value))
             .sum();
 
         if let Some(peer_max_field_section_size) = peer_max_field_section_size
             && field_section_size > peer_max_field_section_size
         {
             debug!(
-                "h3_field_section validate exceeded actual={field_section_size} command_id={command_id} limit={peer_max_field_section_size} session_id={}",
+                "h3_headers validate exceeded actual={field_section_size:?} command_id={command_id} expected=peer_max_field_section_size limit={peer_max_field_section_size:?} session_id={}",
                 self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: None,
-                reason: "h3_field_section validate exceeded".into(),
-                source: ErrorSource::Session,
+                error: CommandError::Invalid,
+                reason: "h3_headers validate exceeded".into(),
             });
             return effects;
         }
 
         debug!(
-            "wt_session open actual={:?} command_id={command_id} session_id={}",
-            self.state, self.id
+            "wt_session establish command_id={command_id} session_id={}",
+            self.id
         );
         self.ready_at = Some(now);
         self.response_headers = Some(response_headers.clone());
@@ -434,6 +400,9 @@ impl Session {
         });
 
         effects.extend(self.replay_pending_queues(now));
+        if self.peer_session_gone_received {
+            effects.extend(self.handle_terminated());
+        }
 
         if let Some(effect) = self.send_data_blocked() {
             effects.push(effect);
@@ -458,46 +427,38 @@ impl Session {
     }
 
     pub(super) fn cancel_create_stream_command(&mut self, command_id: CommandId) -> Vec<Effect> {
-        let blocked_create_stream_command_ids = if self
+        if !self
             .blocked_create_stream_command_ids_bidi
-            .contains(&command_id)
+            .remove(&command_id)
+            && !self
+                .blocked_create_stream_command_ids_uni
+                .remove(&command_id)
         {
-            &mut self.blocked_create_stream_command_ids_bidi
-        } else if self
-            .blocked_create_stream_command_ids_uni
-            .contains(&command_id)
-        {
-            &mut self.blocked_create_stream_command_ids_uni
-        } else {
             return Vec::new();
-        };
+        }
 
         debug!(
             "wt_stream create failed command_id={command_id} session_id={}",
             self.id
         );
-        blocked_create_stream_command_ids
-            .retain(|blocked_command_id| *blocked_command_id != command_id);
 
         vec![Effect::FailUserCommand {
             command_id,
-            error_code: None,
+            error: CommandError::Cancelled,
             reason: "wt_stream create failed".into(),
-            source: ErrorSource::Session,
         }]
     }
 
     pub(super) fn close(
         &mut self,
         command_id: CommandId,
-        error_code: ErrorCode,
+        error_code: ApplicationErrorCode,
         reason: Option<Cow<'static, str>>,
-        now: f64,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
 
-        if self.state == SessionState::Closing && self.closed_at.is_none() {
-            effects.extend(self.stop_connect_stream(now));
+        if self.state == SessionState::Closing && self.error.is_none() {
+            effects.extend(self.stop_connect_stream());
             effects.push(Effect::CompleteUserCommand {
                 command_id,
                 result: CommandResult::None,
@@ -514,7 +475,7 @@ impl Session {
         }
 
         if self.state == SessionState::Connecting && !self.is_client {
-            effects.extend(self.abort(ERR_H3_REQUEST_CANCELLED, now));
+            effects.extend(self.abort(ERR_H3_REQUEST_CANCELLED));
             effects.push(Effect::CompleteUserCommand {
                 command_id,
                 result: CommandResult::None,
@@ -526,52 +487,33 @@ impl Session {
         let limit = usize::try_from(WT_CLOSE_REASON_SIZE_LIMIT).unwrap_or(usize::MAX);
         let safe_limit = reason.floor_char_boundary(limit);
         let truncated_reason = reason.get(..safe_limit).unwrap_or_default();
-        let close_code = u32::try_from(error_code).unwrap_or(u32::MAX);
 
         debug!(
-            "wt_session close actual={:?} command_id={command_id} session_id={} err={error_code}",
-            self.state, self.id
+            "wt_session close actual={error_code:?} command_id={command_id} session_id={}",
+            self.id
         );
-        self.close_code = Some(u64::from(close_code));
-        self.close_reason = Some(truncated_reason.to_owned());
-        self.closed_at = Some(now);
         self.state = SessionState::Closing;
-        self.pending_datagrams.clear();
 
         effects.extend(self.abort_streams());
-        while let Some(command_id) = self.pending_read_datagram_command_ids.pop_front() {
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "wt_session abort".into(),
-                source: ErrorSource::Session,
-            });
-        }
-
-        let is_clean_close = error_code == ERR_APP_NO_ERROR && reason.is_empty();
-
-        if is_clean_close {
+        if error_code == 0 && reason.is_empty() {
             effects.push(Effect::CloseH3RequestStream { stream_id: self.id });
         } else {
             effects.push(Effect::SendH3Capsule {
                 capsule: H3Capsule::CloseSession {
-                    error_code: close_code,
+                    error_code,
                     reason: truncated_reason.to_owned(),
                 },
                 end_stream: true,
                 stream_id: self.id,
             });
         }
+        effects.extend(self.handle_closed(
+            None,
+            Some(error_code),
+            Some(truncated_reason.to_owned()),
+            "wt_session close",
+        ));
 
-        effects.push(Effect::EmitSessionEvent {
-            event: SessionEvent::Closed {
-                error_code: self.close_code,
-                reason: self.close_reason.clone(),
-                response_headers: None,
-                status_code: None,
-            },
-            session_id: self.id,
-        });
         effects.push(Effect::CompleteUserCommand {
             command_id,
             result: CommandResult::None,
@@ -588,19 +530,35 @@ impl Session {
         let mut effects = Vec::new();
 
         if !matches!(
-            self.state,
-            SessionState::Connected | SessionState::Connecting | SessionState::Draining
+            (self.state, &self.error),
+            (SessionState::Closing, None)
+                | (
+                    SessionState::Connected | SessionState::Connecting | SessionState::Draining,
+                    _
+                )
         ) {
             debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} session_id={}",
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
                 self.state, self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
             });
+            return effects;
+        }
+
+        if self.state == SessionState::Closing {
+            if is_unidirectional {
+                self.blocked_create_stream_command_ids_uni
+                    .insert(command_id);
+            } else {
+                self.blocked_create_stream_command_ids_bidi
+                    .insert(command_id);
+            }
             return effects;
         }
 
@@ -613,19 +571,11 @@ impl Session {
 
         if limit_exceeded {
             if is_unidirectional {
-                debug!(
-                    "wt_session validate exceeded actual={} command_id={command_id} limit={} session_id={}",
-                    self.local_streams_uni_opened, self.peer_max_streams_uni, self.id
-                );
                 self.blocked_create_stream_command_ids_uni
-                    .push_back(command_id);
+                    .insert(command_id);
             } else {
-                debug!(
-                    "wt_session validate exceeded actual={} command_id={command_id} limit={} session_id={}",
-                    self.local_streams_bidi_opened, self.peer_max_streams_bidi, self.id
-                );
                 self.blocked_create_stream_command_ids_bidi
-                    .push_back(command_id);
+                    .insert(command_id);
             }
 
             if let Some(effect) = self.send_streams_blocked(is_unidirectional) {
@@ -652,27 +602,43 @@ impl Session {
     pub(super) fn drain(&mut self, command_id: Option<CommandId>) -> Vec<Effect> {
         let mut effects = Vec::new();
 
-        if !matches!(self.state, SessionState::Connected | SessionState::Draining) {
+        if !matches!(
+            self.state,
+            SessionState::Connected | SessionState::Connecting | SessionState::Draining
+        ) {
             if let Some(command_id) = command_id {
                 debug!(
-                    "wt_session validate failed actual={:?} command_id={command_id} session_id={}",
+                    "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
                     self.state, self.id
                 );
                 effects.push(Effect::FailUserCommand {
                     command_id,
-                    error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                    error: CommandError::SessionTerminated {
+                        error: self.error.clone(),
+                    },
                     reason: "wt_session validate failed".into(),
-                    source: ErrorSource::Session,
+                });
+            }
+            return effects;
+        }
+
+        if !matches!(self.state, SessionState::Connected | SessionState::Draining) {
+            if let Some(command_id) = command_id {
+                debug!(
+                    "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Draining session_id={}",
+                    self.state, self.id
+                );
+                effects.push(Effect::FailUserCommand {
+                    command_id,
+                    error: CommandError::Invalid,
+                    reason: "wt_session validate failed".into(),
                 });
             }
             return effects;
         }
 
         if self.state == SessionState::Connected {
-            debug!(
-                "wt_session drain actual={:?} session_id={}",
-                self.state, self.id
-            );
+            debug!("wt_session drain session_id={}", self.id);
             self.state = SessionState::Draining;
 
             effects.push(Effect::SendH3Capsule {
@@ -702,6 +668,13 @@ impl Session {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
 
+        if !matches!(
+            self.state,
+            SessionState::Connected | SessionState::Connecting | SessionState::Draining
+        ) {
+            return effects;
+        }
+
         let (opened, limit, blocked_create_stream_command_ids) = if is_unidirectional {
             (
                 &mut self.local_streams_uni_opened,
@@ -717,7 +690,7 @@ impl Session {
         };
 
         while (!self.flow_control_negotiated || *opened < limit)
-            && let Some(command_id) = blocked_create_stream_command_ids.pop_front()
+            && let Some(command_id) = blocked_create_stream_command_ids.pop_first()
         {
             *opened += 1;
             effects.push(Effect::CreateH3WebTransportStream {
@@ -735,10 +708,28 @@ impl Session {
     }
 
     pub(super) fn get_diagnostics(&self, command_id: CommandId) -> Vec<Effect> {
+        if !matches!(
+            (self.state, &self.error),
+            (SessionState::Closing, None)
+                | (
+                    SessionState::Connected | SessionState::Connecting | SessionState::Draining,
+                    _
+                )
+        ) {
+            debug!(
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
+                self.state, self.id
+            );
+            return vec![Effect::FailUserCommand {
+                command_id,
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
+                reason: "wt_session validate failed".into(),
+            }];
+        }
+
         let diagnostics = SessionDiagnostics {
-            close_code: self.close_code,
-            close_reason: self.close_reason.clone(),
-            closed_at: self.closed_at,
             created_at: self.created_at,
             data_consumed: self.data_consumed,
             data_received: self.data_received,
@@ -779,32 +770,46 @@ impl Session {
         command_id: CommandId,
         label: &str,
         context: &[u8],
-        length: u32,
+        length: u16,
     ) -> Vec<Effect> {
-        if !matches!(self.state, SessionState::Connected | SessionState::Draining) {
+        if !matches!(
+            self.state,
+            SessionState::Connected | SessionState::Connecting | SessionState::Draining
+        ) {
             debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} session_id={}",
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
                 self.state, self.id
             );
             return vec![Effect::FailUserCommand {
                 command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
+            }];
+        }
+
+        if !matches!(self.state, SessionState::Connected | SessionState::Draining) {
+            debug!(
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Draining session_id={}",
+                self.state, self.id
+            );
+            return vec![Effect::FailUserCommand {
+                command_id,
+                error: CommandError::Invalid,
+                reason: "wt_session validate failed".into(),
             }];
         }
 
         if label.len() > usize::from(u8::MAX) || context.len() > usize::from(u8::MAX) {
             debug!(
-                "wt_session validate invalid actual={} command_id={command_id} session_id={}",
-                cmp::max(label.len(), context.len()),
+                "wt_exporter_context validate exceeded command_id={command_id} expected=u8 session_id={}",
                 self.id
             );
             return vec![Effect::FailUserCommand {
                 command_id,
-                error_code: None,
-                reason: "wt_session validate invalid".into(),
-                source: ErrorSource::Session,
+                error: CommandError::Invalid,
+                reason: "wt_exporter_context validate exceeded".into(),
             }];
         }
 
@@ -822,14 +827,15 @@ impl Session {
             SessionState::Connected | SessionState::Connecting | SessionState::Draining
         ) {
             debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} session_id={}",
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
                 self.state, self.id
             );
             return vec![Effect::FailUserCommand {
                 command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
             }];
         }
 
@@ -852,75 +858,75 @@ impl Session {
             "wt_stream resolve failed command_id={command_id} session_id={} stream_id={stream_id}",
             self.id
         );
-        vec![Effect::FailUserCommand {
-            command_id,
-            error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
-            reason: "wt_stream resolve failed".into(),
-            source: ErrorSource::Stream,
-        }]
+        vec![Effect::ReturnUserCommand { command_id }]
     }
 
-    pub(super) fn handle_request_stream_closed(
+    pub(super) fn handle_connection_closed(
         &mut self,
-        error_code: Option<ErrorCode>,
-        now: f64,
+        error: Arc<ConnectionError>,
+        reason: &'static str,
     ) -> Vec<Effect> {
         if self.state == SessionState::Closed {
             return Vec::new();
         }
 
-        if self.state == SessionState::Closing && self.closed_at.is_some() {
-            debug!(
-                "wt_session close actual={:?} session_id={}",
-                self.state, self.id
-            );
+        if self.state == SessionState::Closing && self.error.is_some() {
+            self.state = SessionState::Closed;
+            return Vec::new();
+        }
+
+        debug!("wt_session abort session_id={} error={error:?}", self.id);
+        self.state = SessionState::Closed;
+
+        let mut effects = self.abort_streams();
+        effects.push(Effect::ResetH3RequestStream {
+            error_code: ERR_H3_REQUEST_CANCELLED,
+            stream_id: self.id,
+        });
+        effects.push(Effect::StopH3RequestStream {
+            error_code: ERR_H3_REQUEST_CANCELLED,
+            stream_id: self.id,
+        });
+        effects.extend(self.handle_closed(Some(error), None, None, reason));
+
+        effects
+    }
+
+    pub(super) fn handle_request_stream_closed(
+        &mut self,
+        error_code: Option<H3ErrorCode>,
+    ) -> Vec<Effect> {
+        if self.state == SessionState::Closed {
+            return Vec::new();
+        }
+
+        if self.state == SessionState::Closing && self.error.is_some() {
             self.state = SessionState::Closed;
             return Vec::new();
         }
 
         let previous_state = self.state;
-        let is_clean_close = error_code.is_none();
 
-        if is_clean_close {
-            debug!(
-                "wt_session close actual={:?} session_id={}",
-                self.state, self.id
-            );
-            self.close_code = Some(ERR_APP_NO_ERROR);
-            self.close_reason = Some(String::new());
-        } else {
-            debug!(
-                "wt_session abort actual={:?} session_id={}",
-                self.state, self.id
-            );
-        }
-        self.closed_at = Some(now);
+        let (application_error_code, reason, failure_reason) = match error_code {
+            None => {
+                debug!("wt_session close session_id={}", self.id);
+                (Some(0), Some(String::new()), "wt_session close")
+            }
+            Some(error_code) => {
+                debug!(
+                    "wt_session abort actual={error_code:#x} session_id={}",
+                    self.id
+                );
+                (None, None, "wt_session abort")
+            }
+        };
         self.state = SessionState::Closed;
-        self.pending_datagrams.clear();
 
         let mut effects = self.abort_streams();
-        while let Some(command_id) = self.pending_read_datagram_command_ids.pop_front() {
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "wt_session abort".into(),
-                source: ErrorSource::Session,
-            });
-        }
-
-        if is_clean_close && previous_state != SessionState::Closing {
+        if error_code.is_none() && previous_state != SessionState::Closing {
             effects.push(Effect::CloseH3RequestStream { stream_id: self.id });
         }
-
-        effects.push(Effect::EmitSessionEvent {
-            event: SessionEvent::Closed {
-                error_code: self.close_code,
-                reason: self.close_reason.clone(),
-                response_headers: None,
-                status_code: None,
-            },
-            session_id: self.id,
-        });
+        effects.extend(self.handle_closed(None, application_error_code, reason, failure_reason));
 
         effects
     }
@@ -935,8 +941,8 @@ impl Session {
         effects
     }
 
-    pub(super) fn handle_request_stream_rejected(&mut self, now: f64) -> Vec<Effect> {
-        self.abort(ERR_H3_REQUEST_CANCELLED, now)
+    pub(super) fn handle_request_stream_rejected(&mut self) -> Vec<Effect> {
+        self.abort(ERR_H3_REQUEST_CANCELLED)
     }
 
     pub(super) fn handle_stream_blocked(
@@ -948,26 +954,17 @@ impl Session {
             self.state,
             SessionState::Connected | SessionState::Connecting | SessionState::Draining
         ) {
-            debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} session_id={}",
-                self.state, self.id
-            );
-            return vec![Effect::FailUserCommand {
-                command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
-                reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
-            }];
+            return self.create_stream(command_id, is_unidirectional);
         }
 
         if is_unidirectional {
             self.local_streams_uni_opened -= 1;
             self.blocked_create_stream_command_ids_uni
-                .push_back(command_id);
+                .insert(command_id);
         } else {
             self.local_streams_bidi_opened -= 1;
             self.blocked_create_stream_command_ids_bidi
-                .push_back(command_id);
+                .insert(command_id);
         }
 
         Vec::new()
@@ -990,10 +987,6 @@ impl Session {
             self.state,
             SessionState::Connected | SessionState::Connecting | SessionState::Draining
         ) {
-            debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} session_id={} stream_id={stream_id}",
-                self.state, self.id
-            );
             let mut effects = vec![Effect::ResetQuicStream {
                 error_code: ERR_WT_SESSION_GONE,
                 stream_id,
@@ -1004,29 +997,15 @@ impl Session {
                     stream_id,
                 });
             }
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
-                reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
-            });
+            effects.extend(self.create_stream(command_id, is_unidirectional));
             return effects;
         }
 
-        let stream = Stream::new(
-            stream_id,
-            self.id,
-            direction,
-            false,
-            StreamParameters {
-                max_write_buffer_size: self.max_write_buffer_size,
-            },
-            now,
-        );
+        let stream = Stream::new(stream_id, self.id, direction, false, now);
 
         self.streams.insert(stream_id, stream);
 
-        vec![
+        let mut effects = vec![
             Effect::EmitStreamEvent {
                 event: StreamEvent::Opened {
                     direction,
@@ -1039,7 +1018,12 @@ impl Session {
                 command_id,
                 result: CommandResult::StreamId(stream_id),
             },
-        ]
+        ];
+        if direction == StreamDirection::Bidirectional {
+            effects.push(Effect::ReceiveQuicResetStream { stream_id });
+        }
+
+        effects
     }
 
     pub(super) fn handle_stream_data_acknowledged(&mut self, stream_id: StreamId) -> Vec<Effect> {
@@ -1054,31 +1038,34 @@ impl Session {
         effects
     }
 
+    pub(super) fn handle_stream_data_blocked(
+        &mut self,
+        stream_id: StreamId,
+        unsent_length: usize,
+    ) -> Vec<Effect> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Vec::new();
+        };
+
+        stream.handle_data_blocked(unsent_length);
+        self.data_sent -= unsent_length as u64;
+
+        self.flush_blocked_writes()
+    }
+
     pub(super) fn handle_stream_data_sent(&mut self, stream_id: StreamId) -> Vec<Effect> {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Vec::new();
         };
 
-        let session_credit = if self.flow_control_negotiated {
-            self.peer_max_data.saturating_sub(self.data_sent)
-        } else {
-            u64::MAX
-        };
-
-        let (mut effects, sent) = stream.handle_data_sent(session_credit);
-        let is_blocked = stream.is_blocked();
-
-        self.data_sent += sent;
-
-        if is_blocked && self.blocked_stream_ids.insert(stream_id) {
-            self.queued_blocked_stream_ids.push_back(stream_id);
-        }
-
-        if let Some(effect) = self.send_data_blocked() {
-            effects.push(effect);
-        }
+        let mut effects = stream.handle_data_sent();
+        effects.extend(self.flush_stream_writes(stream_id));
 
         effects
+    }
+
+    pub(super) fn handle_stream_data_unblocked(&mut self, stream_id: StreamId) -> Vec<Effect> {
+        self.flush_stream_writes(stream_id)
     }
 
     pub(super) fn has_stream(&self, stream_id: StreamId) -> bool {
@@ -1103,9 +1090,9 @@ impl Session {
             let key = key.as_ref();
             let value = value.as_ref();
 
-            utils::is_valid_header(key, value)
+            utilities::is_valid_header(key, value)
                 && !(key.starts_with(b":")
-                    || utils::is_connection_specific_header(key, value, is_request)
+                    || utilities::is_connection_specific_header(key, value, is_request)
                     || (is_request && key == b"host")
                     || matches!(
                         key,
@@ -1116,29 +1103,33 @@ impl Session {
 
     pub(super) fn read_datagram(&mut self, command_id: CommandId, now: f64) -> Vec<Effect> {
         if !matches!(
-            self.state,
-            SessionState::Connected | SessionState::Connecting | SessionState::Draining
+            (self.state, &self.error),
+            (SessionState::Closing, None)
+                | (
+                    SessionState::Connected | SessionState::Connecting | SessionState::Draining,
+                    _
+                )
         ) {
             debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} session_id={}",
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
                 self.state, self.id
             );
             return vec![Effect::FailUserCommand {
                 command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
             }];
         }
 
         if self.state != SessionState::Connecting {
             while let Some((received_at, data)) = self.pending_datagrams.pop_front() {
-                if self
-                    .pending_datagram_ttl
-                    .is_some_and(|pending_datagram_ttl| now - received_at >= pending_datagram_ttl)
+                if let Some(pending_datagram_ttl) = self.pending_datagram_ttl
+                    && now - received_at >= pending_datagram_ttl
                 {
                     debug!(
-                        "wt_datagram validate exceeded actual={} expected=pending_datagram_ttl session_id={}",
+                        "wt_datagram validate exceeded actual={:?} command_id={command_id} expected=pending_datagram_ttl limit={pending_datagram_ttl:?} session_id={}",
                         now - received_at,
                         self.id
                     );
@@ -1170,12 +1161,7 @@ impl Session {
                 "wt_stream resolve failed command_id={command_id} session_id={} stream_id={stream_id}",
                 self.id
             );
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
-                reason: "wt_stream resolve failed".into(),
-                source: ErrorSource::Stream,
-            });
+            effects.push(Effect::ReturnUserCommand { command_id });
             return effects;
         };
 
@@ -1205,20 +1191,17 @@ impl Session {
                 .is_some_and(|wt_protocol| wt_available_protocols.contains(wt_protocol))
         {
             debug!(
-                "wt_protocol validate invalid actual={wt_protocol:?} expected=wt_available_protocols session_id={}",
+                "wt_protocol validate invalid expected=wt_available_protocols session_id={}",
                 self.id
             );
-            return self.abort(ERR_WT_ALPN_ERROR, now);
+            return self.abort(ERR_WT_ALPN_ERROR);
         }
 
         if self.state == SessionState::Closing {
             return vec![Effect::ReceiveH3Capsule { stream_id: self.id }];
         }
 
-        debug!(
-            "wt_session open actual={:?} session_id={}",
-            self.state, self.id
-        );
+        debug!("wt_session establish session_id={}", self.id);
         self.ready_at = Some(now);
         self.wt_protocol.clone_from(&wt_protocol);
         self.state = SessionState::Connected;
@@ -1236,11 +1219,14 @@ impl Session {
         ];
 
         effects.extend(self.replay_pending_queues(now));
+        if self.peer_session_gone_received {
+            effects.extend(self.handle_terminated());
+        }
 
         effects
     }
 
-    pub(super) fn receive_capsule(&mut self, capsule: H3Capsule, now: f64) -> Vec<Effect> {
+    pub(super) fn receive_capsule(&mut self, capsule: H3Capsule) -> Vec<Effect> {
         if !matches!(
             self.state,
             SessionState::Closing | SessionState::Connected | SessionState::Draining
@@ -1252,32 +1238,19 @@ impl Session {
 
         match capsule {
             H3Capsule::CloseSession { error_code, reason } => {
-                if self.state == SessionState::Closing && self.closed_at.is_some() {
-                    return self.stop_connect_stream(now);
+                if self.state == SessionState::Closing && self.error.is_some() {
+                    return self.stop_connect_stream();
                 }
 
                 let previous_state = self.state;
 
                 debug!(
-                    "wt_session close actual={:?} session_id={} err={error_code}",
-                    self.state, self.id
+                    "wt_session close actual={error_code:?} session_id={}",
+                    self.id
                 );
-                self.close_code = Some(u64::from(error_code));
-                self.close_reason = Some(reason);
-                self.closed_at = Some(now);
                 self.state = SessionState::Closed;
-                self.pending_datagrams.clear();
 
                 effects.extend(self.abort_streams());
-                while let Some(command_id) = self.pending_read_datagram_command_ids.pop_front() {
-                    effects.push(Effect::FailUserCommand {
-                        command_id,
-                        error_code: None,
-                        reason: "wt_session abort".into(),
-                        source: ErrorSource::Session,
-                    });
-                }
-
                 if previous_state != SessionState::Closing {
                     effects.push(Effect::CloseH3RequestStream { stream_id: self.id });
                 }
@@ -1285,15 +1258,12 @@ impl Session {
                     error_code: ERR_WT_SESSION_GONE,
                     stream_id: self.id,
                 });
-                effects.push(Effect::EmitSessionEvent {
-                    event: SessionEvent::Closed {
-                        error_code: self.close_code,
-                        reason: self.close_reason.clone(),
-                        response_headers: None,
-                        status_code: None,
-                    },
-                    session_id: self.id,
-                });
+                effects.extend(self.handle_closed(
+                    None,
+                    Some(error_code),
+                    Some(reason),
+                    "wt_session close",
+                ));
 
                 return effects;
             }
@@ -1302,36 +1272,24 @@ impl Session {
             | H3Capsule::MaxData { .. }
             | H3Capsule::MaxStreams { .. }
             | H3Capsule::StreamsBlocked { .. }
-                if !self.flow_control_negotiated =>
-            {
-                debug!(
-                    "wt_session validate failed actual={} expected=true session_id={}",
-                    self.flow_control_negotiated, self.id
-                );
-            }
+                if !self.flow_control_negotiated => {}
             H3Capsule::DataBlocked {
                 max_data: local_max_data,
             } => {
-                if local_max_data != self.local_max_data {
-                    debug!(
-                        "wt_session validate failed actual={local_max_data} session_id={}",
-                        self.id
-                    );
-                } else if let Some(credit_effect) = self.replenish_data_credit(true) {
-                    effects.push(credit_effect);
-                } else {
-                    effects.push(Effect::EmitSessionEvent {
-                        event: SessionEvent::DataBlocked,
-                        session_id: self.id,
-                    });
+                if local_max_data == self.local_max_data {
+                    if let Some(credit_effect) = self.replenish_data_credit(true) {
+                        effects.push(credit_effect);
+                    } else {
+                        effects.push(Effect::EmitSessionEvent {
+                            event: SessionEvent::DataBlocked,
+                            session_id: self.id,
+                        });
+                    }
                 }
             }
             H3Capsule::DrainSession => {
                 if self.state == SessionState::Connected {
-                    debug!(
-                        "wt_session drain actual={:?} session_id={}",
-                        self.state, self.id
-                    );
+                    debug!("wt_session drain session_id={}", self.id);
                     self.state = SessionState::Draining;
                     effects.push(Effect::EmitSessionEvent {
                         event: SessionEvent::Draining,
@@ -1351,10 +1309,10 @@ impl Session {
                     effects.extend(self.flush_blocked_writes());
                 } else {
                     debug!(
-                        "wt_session validate failed actual={peer_max_data} session_id={}",
-                        self.id
+                        "wt_max_data validate failed actual={peer_max_data:?} expected=peer_max_data limit={:?} session_id={}",
+                        self.peer_max_data, self.id
                     );
-                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
                 }
             }
             H3Capsule::MaxStreams {
@@ -1363,10 +1321,10 @@ impl Session {
             } => {
                 if peer_max_streams_bidi > WT_STREAMS_LIMIT {
                     debug!(
-                        "wt_session validate exceeded actual={peer_max_streams_bidi} expected=wt_streams_limit session_id={}",
+                        "wt_max_streams validate exceeded actual={peer_max_streams_bidi:?} expected=WT_STREAMS_LIMIT session_id={}",
                         self.id
                     );
-                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
                 }
                 if peer_max_streams_bidi > self.peer_max_streams_bidi {
                     self.peer_max_streams_bidi = peer_max_streams_bidi;
@@ -1380,10 +1338,10 @@ impl Session {
                     effects.extend(self.flush_blocked_create_stream_commands(false));
                 } else {
                     debug!(
-                        "wt_session validate failed actual={peer_max_streams_bidi} session_id={}",
-                        self.id
+                        "wt_max_streams validate failed actual={peer_max_streams_bidi:?} expected=peer_max_streams_bidi limit={:?} session_id={}",
+                        self.peer_max_streams_bidi, self.id
                     );
-                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
                 }
             }
             H3Capsule::MaxStreams {
@@ -1392,10 +1350,10 @@ impl Session {
             } => {
                 if peer_max_streams_uni > WT_STREAMS_LIMIT {
                     debug!(
-                        "wt_session validate exceeded actual={peer_max_streams_uni} expected=wt_streams_limit session_id={}",
+                        "wt_max_streams validate exceeded actual={peer_max_streams_uni:?} expected=WT_STREAMS_LIMIT session_id={}",
                         self.id
                     );
-                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
                 }
                 if peer_max_streams_uni > self.peer_max_streams_uni {
                     self.peer_max_streams_uni = peer_max_streams_uni;
@@ -1409,10 +1367,10 @@ impl Session {
                     effects.extend(self.flush_blocked_create_stream_commands(true));
                 } else {
                     debug!(
-                        "wt_session validate failed actual={peer_max_streams_uni} session_id={}",
-                        self.id
+                        "wt_max_streams validate failed actual={peer_max_streams_uni:?} expected=peer_max_streams_uni limit={:?} session_id={}",
+                        self.peer_max_streams_uni, self.id
                     );
-                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
                 }
             }
             H3Capsule::StreamsBlocked {
@@ -1421,24 +1379,21 @@ impl Session {
             } => {
                 if local_max_streams_bidi > WT_STREAMS_LIMIT {
                     debug!(
-                        "wt_session validate exceeded actual={local_max_streams_bidi} expected=wt_streams_limit session_id={}",
+                        "wt_streams_blocked validate exceeded actual={local_max_streams_bidi:?} expected=WT_STREAMS_LIMIT session_id={}",
                         self.id
                     );
-                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
                 }
 
-                if local_max_streams_bidi != self.local_max_streams_bidi {
-                    debug!(
-                        "wt_session validate failed actual={local_max_streams_bidi} session_id={}",
-                        self.id
-                    );
-                } else if let Some(credit_effect) = self.replenish_streams_credit(false, true) {
-                    effects.push(credit_effect);
-                } else {
-                    effects.push(Effect::EmitSessionEvent {
-                        event: SessionEvent::StreamsBlockedBidi,
-                        session_id: self.id,
-                    });
+                if local_max_streams_bidi == self.local_max_streams_bidi {
+                    if let Some(credit_effect) = self.replenish_streams_credit(false, true) {
+                        effects.push(credit_effect);
+                    } else {
+                        effects.push(Effect::EmitSessionEvent {
+                            event: SessionEvent::StreamsBlockedBidi,
+                            session_id: self.id,
+                        });
+                    }
                 }
             }
             H3Capsule::StreamsBlocked {
@@ -1447,24 +1402,21 @@ impl Session {
             } => {
                 if local_max_streams_uni > WT_STREAMS_LIMIT {
                     debug!(
-                        "wt_session validate exceeded actual={local_max_streams_uni} expected=wt_streams_limit session_id={}",
+                        "wt_streams_blocked validate exceeded actual={local_max_streams_uni:?} expected=WT_STREAMS_LIMIT session_id={}",
                         self.id
                     );
-                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+                    return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
                 }
 
-                if local_max_streams_uni != self.local_max_streams_uni {
-                    debug!(
-                        "wt_session validate failed actual={local_max_streams_uni} session_id={}",
-                        self.id
-                    );
-                } else if let Some(credit_effect) = self.replenish_streams_credit(true, true) {
-                    effects.push(credit_effect);
-                } else {
-                    effects.push(Effect::EmitSessionEvent {
-                        event: SessionEvent::StreamsBlockedUni,
-                        session_id: self.id,
-                    });
+                if local_max_streams_uni == self.local_max_streams_uni {
+                    if let Some(credit_effect) = self.replenish_streams_credit(true, true) {
+                        effects.push(credit_effect);
+                    } else {
+                        effects.push(Effect::EmitSessionEvent {
+                            event: SessionEvent::StreamsBlockedUni,
+                            session_id: self.id,
+                        });
+                    }
                 }
             }
         }
@@ -1478,7 +1430,6 @@ impl Session {
         &mut self,
         streams_bidi: u64,
         streams_uni: u64,
-        now: f64,
     ) -> Vec<Effect> {
         self.peer_streams_bidi_closed += streams_bidi;
         self.peer_streams_bidi_opened += streams_bidi;
@@ -1489,19 +1440,19 @@ impl Session {
             && self.peer_streams_bidi_opened > self.local_max_streams_bidi
         {
             debug!(
-                "wt_session validate exceeded actual={} limit={} session_id={}",
+                "wt_stream validate exceeded actual={:?} expected=local_max_streams_bidi limit={:?} session_id={}",
                 self.peer_streams_bidi_opened, self.local_max_streams_bidi, self.id
             );
-            return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+            return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
         }
 
         if self.flow_control_negotiated && self.peer_streams_uni_opened > self.local_max_streams_uni
         {
             debug!(
-                "wt_session validate exceeded actual={} limit={} session_id={}",
+                "wt_stream validate exceeded actual={:?} expected=local_max_streams_uni limit={:?} session_id={}",
                 self.peer_streams_uni_opened, self.local_max_streams_uni, self.id
             );
-            return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+            return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
         }
 
         Vec::new()
@@ -1518,18 +1469,17 @@ impl Session {
             SessionState::Connected | SessionState::Connecting | SessionState::Draining
         ) {
             debug!(
-                "wt_session validate failed actual={:?} session_id={}",
+                "wt_session validate failed actual={:?} expected=Connected|Connecting|Draining session_id={}",
                 self.state, self.id
             );
             return Vec::new();
         }
 
-        if self
-            .pending_datagram_ttl
-            .is_some_and(|pending_datagram_ttl| now - received_at >= pending_datagram_ttl)
+        if let Some(pending_datagram_ttl) = self.pending_datagram_ttl
+            && now - received_at >= pending_datagram_ttl
         {
             debug!(
-                "wt_datagram validate exceeded actual={} expected=pending_datagram_ttl session_id={}",
+                "wt_datagram validate exceeded actual={:?} expected=pending_datagram_ttl limit={pending_datagram_ttl:?} session_id={}",
                 now - received_at,
                 self.id
             );
@@ -1545,15 +1495,12 @@ impl Session {
             }];
         }
 
-        while let Some(&(pending_received_at, _)) = self.pending_datagrams.front()
-            && self
-                .pending_datagram_ttl
-                .is_some_and(|pending_datagram_ttl| {
-                    now - pending_received_at >= pending_datagram_ttl
-                })
+        while let Some(pending_datagram_ttl) = self.pending_datagram_ttl
+            && let Some(&(pending_received_at, _)) = self.pending_datagrams.front()
+            && now - pending_received_at >= pending_datagram_ttl
         {
             debug!(
-                "wt_datagram validate exceeded actual={} expected=pending_datagram_ttl session_id={}",
+                "wt_datagram validate exceeded actual={:?} expected=pending_datagram_ttl limit={pending_datagram_ttl:?} session_id={}",
                 now - pending_received_at,
                 self.id
             );
@@ -1562,8 +1509,9 @@ impl Session {
 
         if (self.pending_datagrams.len() as u64) >= self.max_pending_datagrams {
             debug!(
-                "wt_session validate exceeded actual={} expected=max_pending_datagrams session_id={}",
+                "wt_datagram validate exceeded actual={:?} expected=max_pending_datagrams limit={:?} session_id={}",
                 self.pending_datagrams.len(),
+                self.max_pending_datagrams,
                 self.id
             );
             return Vec::new();
@@ -1582,10 +1530,7 @@ impl Session {
             return Vec::new();
         }
 
-        debug!(
-            "wt_session drain actual={:?} session_id={}",
-            self.state, self.id
-        );
+        debug!("wt_session drain session_id={}", self.id);
         self.state = SessionState::Draining;
 
         vec![Effect::EmitSessionEvent {
@@ -1598,50 +1543,26 @@ impl Session {
         &mut self,
         response_headers: Headers,
         status_code: Option<u16>,
-        now: f64,
     ) -> Vec<Effect> {
         if self.state == SessionState::Closed {
             return Vec::new();
         }
 
-        if self.state == SessionState::Closing && self.closed_at.is_some() {
-            debug!(
-                "wt_session close actual={:?} session_id={}",
-                self.state, self.id
-            );
+        if self.state == SessionState::Closing && self.error.is_some() {
             self.state = SessionState::Closed;
             return Vec::new();
         }
 
         debug!(
-            "wt_session abort actual={:?} session_id={}",
-            self.state, self.id
+            "wt_session reject actual={status_code:?} session_id={}",
+            self.id
         );
-        self.closed_at = Some(now);
         self.response_headers = Some(response_headers);
         self.status_code = status_code;
         self.state = SessionState::Closed;
-        self.pending_datagrams.clear();
 
         let mut effects = self.abort_streams();
-        while let Some(command_id) = self.pending_read_datagram_command_ids.pop_front() {
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "wt_session abort".into(),
-                source: ErrorSource::Session,
-            });
-        }
-
-        effects.push(Effect::EmitSessionEvent {
-            event: SessionEvent::Closed {
-                error_code: None,
-                reason: None,
-                response_headers: self.response_headers.clone(),
-                status_code: self.status_code,
-            },
-            session_id: self.id,
-        });
+        effects.extend(self.handle_closed(None, None, None, "wt_session reject"));
 
         effects
     }
@@ -1649,20 +1570,31 @@ impl Session {
     pub(super) fn receive_reset_stream(
         &mut self,
         stream_id: StreamId,
-        error_code: ErrorCode,
-        now: f64,
+        error_code: H3ErrorCode,
     ) -> Vec<Effect> {
         if stream_id == self.id {
-            if self.state == SessionState::Closing && self.closed_at.is_some() {
-                debug!(
-                    "wt_session close actual={:?} session_id={}",
-                    self.state, self.id
-                );
+            if self.state == SessionState::Closed {
+                return Vec::new();
+            }
+
+            if self.state == SessionState::Closing && self.error.is_some() {
                 self.state = SessionState::Closed;
                 return Vec::new();
             }
 
-            return self.abort(ERR_H3_REQUEST_CANCELLED, now);
+            let mut effects = vec![
+                Effect::ResetH3RequestStream {
+                    error_code: ERR_H3_REQUEST_CANCELLED,
+                    stream_id: self.id,
+                },
+                Effect::StopH3RequestStream {
+                    error_code: ERR_H3_REQUEST_CANCELLED,
+                    stream_id: self.id,
+                },
+            ];
+            effects.extend(self.handle_request_stream_closed(Some(error_code)));
+
+            return effects;
         }
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
@@ -1671,6 +1603,9 @@ impl Session {
         let stream_effects = stream.receive_reset(error_code);
 
         let mut effects = self.buffer_pending_stream_events(stream_id, stream_effects);
+        if error_code == ERR_WT_SESSION_GONE {
+            effects.extend(self.handle_terminated());
+        }
         effects.extend(self.handle_stream_closed(stream_id));
 
         effects
@@ -1679,8 +1614,7 @@ impl Session {
     pub(super) fn receive_stop_sending(
         &mut self,
         stream_id: StreamId,
-        error_code: ErrorCode,
-        now: f64,
+        error_code: H3ErrorCode,
     ) -> Vec<Effect> {
         if stream_id == self.id {
             if self.state == SessionState::Closed {
@@ -1688,7 +1622,6 @@ impl Session {
             }
 
             if self.state == SessionState::Closing {
-                debug!("h3_request_stream abort stream_id={}", self.id);
                 return vec![Effect::ResetH3RequestStream {
                     error_code,
                     stream_id: self.id,
@@ -1701,26 +1634,22 @@ impl Session {
             }];
 
             if self.state == SessionState::Connecting && !self.is_client {
-                effects.extend(self.abort(ERR_H3_REQUEST_CANCELLED, now));
+                effects.push(Effect::StopH3RequestStream {
+                    error_code: ERR_H3_REQUEST_CANCELLED,
+                    stream_id: self.id,
+                });
+                effects.extend(self.handle_request_stream_closed(Some(error_code)));
                 return effects;
             }
 
             debug!(
-                "wt_session abort actual={:?} session_id={}",
-                self.state, self.id
+                "wt_connect_stream send failed actual={error_code:#x} session_id={}",
+                self.id
             );
             self.state = SessionState::Closing;
             self.pending_datagrams.clear();
 
             effects.extend(self.abort_streams());
-            while let Some(command_id) = self.pending_read_datagram_command_ids.pop_front() {
-                effects.push(Effect::FailUserCommand {
-                    command_id,
-                    error_code: None,
-                    reason: "wt_session abort".into(),
-                    source: ErrorSource::Session,
-                });
-            }
 
             return effects;
         }
@@ -1732,13 +1661,16 @@ impl Session {
         self.blocked_stream_ids.remove(&stream_id);
 
         let mut effects = self.buffer_pending_stream_events(stream_id, stream_effects);
+        if error_code == ERR_WT_SESSION_GONE {
+            effects.extend(self.handle_terminated());
+        }
         effects.extend(self.handle_stream_closed(stream_id));
 
         effects
     }
 
     pub(super) fn receive_stream(&mut self, stream_id: StreamId, now: f64) -> Vec<Effect> {
-        let direction = if utils::is_unidirectional_stream(stream_id) {
+        let direction = if utilities::is_unidirectional_stream(stream_id) {
             StreamDirection::ReceiveOnly
         } else {
             StreamDirection::Bidirectional
@@ -1754,7 +1686,7 @@ impl Session {
             SessionState::Connected | SessionState::Connecting | SessionState::Draining
         ) {
             debug!(
-                "wt_session validate failed actual={:?} session_id={} stream_id={stream_id}",
+                "wt_session validate failed actual={:?} expected=Connected|Connecting|Draining session_id={} stream_id={stream_id}",
                 self.state, self.id
             );
             let mut effects = Vec::new();
@@ -1776,7 +1708,7 @@ impl Session {
                 && self.peer_streams_bidi_opened >= self.local_max_streams_bidi
             {
                 debug!(
-                    "wt_session validate exceeded actual={} limit={} session_id={}",
+                    "wt_stream validate exceeded actual={:?} expected=local_max_streams_bidi limit={:?} session_id={} stream_id={stream_id}",
                     self.peer_streams_bidi_opened, self.local_max_streams_bidi, self.id
                 );
                 let mut effects = vec![
@@ -1789,7 +1721,7 @@ impl Session {
                         stream_id,
                     },
                 ];
-                effects.extend(self.abort(ERR_WT_FLOW_CONTROL_ERROR, now));
+                effects.extend(self.abort(ERR_WT_FLOW_CONTROL_ERROR));
 
                 return effects;
             }
@@ -1799,14 +1731,14 @@ impl Session {
                 && self.peer_streams_uni_opened >= self.local_max_streams_uni
             {
                 debug!(
-                    "wt_session validate exceeded actual={} limit={} session_id={}",
+                    "wt_stream validate exceeded actual={:?} expected=local_max_streams_uni limit={:?} session_id={} stream_id={stream_id}",
                     self.peer_streams_uni_opened, self.local_max_streams_uni, self.id
                 );
                 let mut effects = vec![Effect::StopQuicStream {
                     error_code,
                     stream_id,
                 }];
-                effects.extend(self.abort(ERR_WT_FLOW_CONTROL_ERROR, now));
+                effects.extend(self.abort(ERR_WT_FLOW_CONTROL_ERROR));
 
                 return effects;
             }
@@ -1816,8 +1748,9 @@ impl Session {
         if self.state == SessionState::Connecting {
             if (self.pending_streams.len() as u64) >= self.max_pending_streams {
                 debug!(
-                    "wt_session validate exceeded actual={} expected=max_pending_streams session_id={}",
+                    "wt_stream validate exceeded actual={:?} expected=max_pending_streams limit={:?} session_id={} stream_id={stream_id}",
                     self.pending_streams.len(),
+                    self.max_pending_streams,
                     self.id
                 );
                 let mut effects = Vec::new();
@@ -1850,16 +1783,7 @@ impl Session {
             self.pending_streams.push_back((stream_id, Vec::new()));
         }
 
-        let stream = Stream::new(
-            stream_id,
-            self.id,
-            direction,
-            true,
-            StreamParameters {
-                max_write_buffer_size: self.max_write_buffer_size,
-            },
-            now,
-        );
+        let stream = Stream::new(stream_id, self.id, direction, true, now);
 
         self.streams.insert(stream_id, stream);
 
@@ -1886,7 +1810,6 @@ impl Session {
         stream_id: StreamId,
         data: Bytes,
         stream_ended: bool,
-        now: f64,
     ) -> Vec<Effect> {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Vec::new();
@@ -1897,10 +1820,10 @@ impl Session {
 
         if self.flow_control_negotiated && self.data_received > self.local_max_data {
             debug!(
-                "wt_session validate exceeded actual={} limit={} session_id={}",
+                "wt_session validate exceeded actual={:?} expected=local_max_data limit={:?} session_id={} stream_id={stream_id}",
                 self.data_received, self.local_max_data, self.id
             );
-            return self.abort(ERR_WT_FLOW_CONTROL_ERROR, now);
+            return self.abort(ERR_WT_FLOW_CONTROL_ERROR);
         }
 
         let mut effects = stream.receive_data(data, stream_ended);
@@ -1920,49 +1843,64 @@ impl Session {
         command_id: CommandId,
         headers: Headers,
         status_code: u16,
+        error_code: H3ErrorCode,
         peer_max_field_section_size: Option<u64>,
-        now: f64,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
 
-        if self.is_client {
+        if !matches!(
+            self.state,
+            SessionState::Connected | SessionState::Connecting | SessionState::Draining
+        ) {
             debug!(
-                "wt_session validate failed actual={} command_id={command_id} expected=false session_id={}",
-                self.is_client, self.id
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
+                self.state, self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: None,
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
+            });
+            return effects;
+        }
+
+        if self.is_client {
+            debug!(
+                "wt_session validate invalid command_id={command_id} session_id={}",
+                self.id
+            );
+            effects.push(Effect::FailUserCommand {
+                command_id,
+                error: CommandError::Invalid,
+                reason: "wt_session validate invalid".into(),
             });
             return effects;
         }
 
         if self.state != SessionState::Connecting {
             debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} expected=connecting session_id={}",
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connecting session_id={}",
                 self.state, self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                error: CommandError::Invalid,
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
             });
             return effects;
         }
 
         if !(300..=599).contains(&status_code) {
             debug!(
-                "wt_session validate invalid actual={status_code} command_id={command_id} session_id={}",
+                "http_status_code validate invalid actual={status_code:?} command_id={command_id} session_id={}",
                 self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: None,
-                reason: "wt_session validate invalid".into(),
-                source: ErrorSource::Session,
+                error: CommandError::Invalid,
+                reason: "http_status_code validate invalid".into(),
             });
             return effects;
         }
@@ -1974,9 +1912,8 @@ impl Session {
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: None,
+                error: CommandError::Invalid,
                 reason: "h3_headers validate invalid".into(),
-                source: ErrorSource::Session,
             });
             return effects;
         }
@@ -1987,81 +1924,45 @@ impl Session {
         )];
         response_headers.extend(headers);
 
-        if response_headers.iter().any(|(key, value)| {
-            key.len() > H3_FIELD_STRING_SIZE_LIMIT || value.len() > H3_FIELD_STRING_SIZE_LIMIT
-        }) {
-            debug!(
-                "h3_headers validate exceeded command_id={command_id} expected=h3_field_string_size_limit session_id={}",
-                self.id
-            );
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "h3_headers validate exceeded".into(),
-                source: ErrorSource::Session,
-            });
-            return effects;
-        }
-
         let field_section_size: u64 = response_headers
             .iter()
-            .map(|(key, value)| utils::field_size(key, value))
+            .map(|(key, value)| utilities::field_size(key, value))
             .sum();
 
         if let Some(peer_max_field_section_size) = peer_max_field_section_size
             && field_section_size > peer_max_field_section_size
         {
             debug!(
-                "h3_field_section validate exceeded actual={field_section_size} command_id={command_id} limit={peer_max_field_section_size} session_id={}",
+                "h3_headers validate exceeded actual={field_section_size:?} command_id={command_id} expected=peer_max_field_section_size limit={peer_max_field_section_size:?} session_id={}",
                 self.id
             );
             effects.push(Effect::FailUserCommand {
                 command_id,
-                error_code: None,
-                reason: "h3_field_section validate exceeded".into(),
-                source: ErrorSource::Session,
+                error: CommandError::Invalid,
+                reason: "h3_headers validate exceeded".into(),
             });
             return effects;
         }
 
         debug!(
-            "wt_session reject actual={:?} command_id={command_id} session_id={} err={status_code}",
-            self.state, self.id
+            "wt_session reject actual={status_code:?} command_id={command_id} session_id={}",
+            self.id
         );
-        self.closed_at = Some(now);
         self.response_headers = Some(response_headers.clone());
         self.status_code = Some(status_code);
         self.state = SessionState::Closed;
-        self.pending_datagrams.clear();
 
         effects.extend(self.abort_streams());
-        while let Some(command_id) = self.pending_read_datagram_command_ids.pop_front() {
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "wt_session abort".into(),
-                source: ErrorSource::Session,
-            });
-        }
-
         effects.push(Effect::SendH3Headers {
             end_stream: true,
             headers: response_headers,
             stream_id: self.id,
         });
         effects.push(Effect::StopH3RequestStream {
-            error_code: ERR_H3_NO_ERROR,
+            error_code,
             stream_id: self.id,
         });
-        effects.push(Effect::EmitSessionEvent {
-            event: SessionEvent::Closed {
-                error_code: None,
-                reason: None,
-                response_headers: self.response_headers.clone(),
-                status_code: self.status_code,
-            },
-            session_id: self.id,
-        });
+        effects.extend(self.handle_closed(None, None, None, "wt_session reject"));
         effects.push(Effect::CompleteUserCommand {
             command_id,
             result: CommandResult::None,
@@ -2074,17 +1975,14 @@ impl Session {
         &mut self,
         stream_id: StreamId,
         command_id: CommandId,
-        error_code: ErrorCode,
+        error_code: ApplicationErrorCode,
     ) -> Vec<Effect> {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             debug!(
                 "wt_stream resolve failed command_id={command_id} session_id={} stream_id={stream_id}",
                 self.id
             );
-            return vec![Effect::CompleteUserCommand {
-                command_id,
-                result: CommandResult::None,
-            }];
+            return vec![Effect::ReturnUserCommand { command_id }];
         };
 
         let mut effects = stream.reset(command_id, error_code);
@@ -2100,14 +1998,15 @@ impl Session {
             SessionState::Connected | SessionState::Connecting | SessionState::Draining
         ) {
             debug!(
-                "wt_session validate failed actual={:?} command_id={command_id} session_id={}",
+                "wt_session validate failed actual={:?} command_id={command_id} expected=Connected|Connecting|Draining session_id={}",
                 self.state, self.id
             );
             return vec![Effect::FailUserCommand {
                 command_id,
-                error_code: Some(ERR_LIB_SESSION_STATE_ERROR),
+                error: CommandError::SessionTerminated {
+                    error: self.error.clone(),
+                },
                 reason: "wt_session validate failed".into(),
-                source: ErrorSource::Session,
             }];
         }
 
@@ -2118,19 +2017,15 @@ impl Session {
         }]
     }
 
-    pub(super) fn stop_connect_stream(&mut self, now: f64) -> Vec<Effect> {
+    pub(super) fn stop_connect_stream(&mut self) -> Vec<Effect> {
         if self.state == SessionState::Closed {
             return Vec::new();
         }
 
-        if self.closed_at.is_none() {
-            return self.abort(ERR_WT_SESSION_GONE, now);
+        if self.error.is_none() {
+            return self.abort(ERR_WT_SESSION_GONE);
         }
 
-        debug!(
-            "wt_session close actual={:?} session_id={}",
-            self.state, self.id
-        );
         self.state = SessionState::Closed;
 
         vec![Effect::StopH3RequestStream {
@@ -2143,17 +2038,14 @@ impl Session {
         &mut self,
         stream_id: StreamId,
         command_id: CommandId,
-        error_code: ErrorCode,
+        error_code: ApplicationErrorCode,
     ) -> Vec<Effect> {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             debug!(
                 "wt_stream resolve failed command_id={command_id} session_id={} stream_id={stream_id}",
                 self.id
             );
-            return vec![Effect::CompleteUserCommand {
-                command_id,
-                result: CommandResult::None,
-            }];
+            return vec![Effect::ReturnUserCommand { command_id }];
         };
 
         let mut effects = stream.stop(command_id, error_code);
@@ -2174,38 +2066,11 @@ impl Session {
                 "wt_stream resolve failed command_id={command_id} session_id={} stream_id={stream_id}",
                 self.id
             );
-            if data.is_empty() && end_stream {
-                return vec![Effect::CompleteUserCommand {
-                    command_id,
-                    result: CommandResult::None,
-                }];
-            }
-            return vec![Effect::FailUserCommand {
-                command_id,
-                error_code: Some(ERR_LIB_STREAM_STATE_ERROR),
-                reason: "wt_stream resolve failed".into(),
-                source: ErrorSource::Stream,
-            }];
+            return vec![Effect::ReturnUserCommand { command_id }];
         };
 
-        let session_credit = if self.flow_control_negotiated {
-            self.peer_max_data.saturating_sub(self.data_sent)
-        } else {
-            u64::MAX
-        };
-
-        let (mut effects, sent) = stream.write(command_id, data, end_stream, session_credit);
-        let is_blocked = stream.is_blocked();
-
-        self.data_sent += sent;
-
-        if is_blocked && self.blocked_stream_ids.insert(stream_id) {
-            self.queued_blocked_stream_ids.push_back(stream_id);
-        }
-
-        if let Some(effect) = self.send_data_blocked() {
-            effects.push(effect);
-        }
+        let mut effects = stream.write(command_id, data, end_stream);
+        effects.extend(self.flush_stream_writes(stream_id));
 
         effects
     }
@@ -2235,24 +2100,6 @@ impl Session {
         }
         self.blocked_stream_ids.clear();
         self.queued_blocked_stream_ids.clear();
-        self.pending_streams.clear();
-
-        while let Some(command_id) = self.blocked_create_stream_command_ids_bidi.pop_front() {
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "wt_session abort".into(),
-                source: ErrorSource::Session,
-            });
-        }
-        while let Some(command_id) = self.blocked_create_stream_command_ids_uni.pop_front() {
-            effects.push(Effect::FailUserCommand {
-                command_id,
-                error_code: None,
-                reason: "wt_session abort".into(),
-                source: ErrorSource::Session,
-            });
-        }
 
         effects
     }
@@ -2290,16 +2137,32 @@ impl Session {
             && let Some(stream_id) = self.queued_blocked_stream_ids.pop_front()
         {
             self.blocked_stream_ids.remove(&stream_id);
+            effects.extend(self.flush_stream_writes(stream_id));
+        }
 
-            let Some(stream) = self.streams.get_mut(&stream_id) else {
-                continue;
-            };
+        effects
+    }
 
-            let session_credit = self.peer_max_data - self.data_sent;
-            let (stream_effects, sent) = stream.flush_writes(session_credit);
+    fn flush_stream_writes(&mut self, stream_id: StreamId) -> Vec<Effect> {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return Vec::new();
+        };
 
-            effects.extend(stream_effects);
+        let available_credit = if self.flow_control_negotiated {
+            self.peer_max_data.saturating_sub(self.data_sent)
+        } else {
+            u64::MAX
+        };
+
+        let (mut effects, sent) = stream.flush_writes(available_credit);
+
+        if !effects.is_empty() {
             self.data_sent += sent;
+            return effects;
+        }
+
+        if stream.is_blocked() && self.blocked_stream_ids.insert(stream_id) {
+            self.queued_blocked_stream_ids.push_back(stream_id);
         }
 
         if let Some(effect) = self.send_data_blocked() {
@@ -2309,22 +2172,95 @@ impl Session {
         effects
     }
 
-    fn handle_stream_closed(&mut self, stream_id: StreamId) -> Vec<Effect> {
-        if !self.streams.get(&stream_id).is_some_and(Stream::is_closed) {
-            return Vec::new();
+    fn handle_closed(
+        &mut self,
+        connection_error: Option<Arc<ConnectionError>>,
+        error_code: Option<ApplicationErrorCode>,
+        reason: Option<String>,
+        failure_reason: &'static str,
+    ) -> Vec<Effect> {
+        let (response_headers, status_code) = if self.ready_at.is_none() {
+            (self.response_headers.clone(), self.status_code)
+        } else {
+            (None, None)
+        };
+        let session_error = Arc::new(SessionError {
+            error_code,
+            reason,
+            response_headers,
+            status_code,
+        });
+        let error = match &connection_error {
+            None => CommandError::SessionTerminated {
+                error: Some(Arc::clone(&session_error)),
+            },
+            Some(error) => CommandError::ConnectionTerminated {
+                error: Some(Arc::clone(error)),
+            },
+        };
+
+        self.error = Some(Arc::clone(&session_error));
+        self.pending_datagrams.clear();
+
+        let mut effects = Vec::new();
+
+        let mut stream_ids: Vec<_> = self.streams.keys().copied().collect();
+        stream_ids.sort_unstable();
+
+        for stream_id in stream_ids {
+            if let Some(stream) = self.streams.get_mut(&stream_id) {
+                effects.extend(stream.handle_session_closed(&error, failure_reason));
+            }
+            effects.extend(self.handle_stream_closed(stream_id));
+        }
+        self.pending_streams.clear();
+
+        for command_id in mem::take(&mut self.blocked_create_stream_command_ids_bidi)
+            .into_iter()
+            .chain(mem::take(&mut self.blocked_create_stream_command_ids_uni))
+            .chain(self.pending_read_datagram_command_ids.drain(..))
+        {
+            effects.push(Effect::FailUserCommand {
+                command_id,
+                error: error.clone(),
+                reason: failure_reason.into(),
+            });
         }
 
+        effects.push(Effect::EmitSessionEvent {
+            event: SessionEvent::Closed {
+                connection_error,
+                error_code: session_error.error_code,
+                reason: session_error.reason.clone(),
+                response_headers: session_error.response_headers.clone(),
+                status_code: session_error.status_code,
+            },
+            session_id: self.id,
+        });
+
+        effects
+    }
+
+    fn handle_stream_closed(&mut self, stream_id: StreamId) -> Vec<Effect> {
+        let Some(stream) = self
+            .streams
+            .get(&stream_id)
+            .filter(|stream| stream.is_closed())
+        else {
+            return Vec::new();
+        };
+
+        let stream_effects = stream.handle_closed();
+
+        debug!(
+            "wt_stream destroy session_id={} stream_id={stream_id}",
+            self.id
+        );
         self.streams.remove(&stream_id);
 
-        let mut effects = self.buffer_pending_stream_events(
-            stream_id,
-            vec![Effect::EmitStreamEvent {
-                event: StreamEvent::Closed,
-                stream_id,
-            }],
-        );
-        if utils::is_peer_initiated_stream(stream_id, self.is_client) {
-            if utils::is_unidirectional_stream(stream_id) {
+        let mut effects = self.buffer_pending_stream_events(stream_id, stream_effects);
+        if utilities::is_peer_initiated_stream(stream_id, self.is_client) {
+            if utilities::is_unidirectional_stream(stream_id) {
                 self.peer_streams_uni_closed += 1;
                 if let Some(effect) = self.replenish_streams_credit(true, false) {
                     effects.push(effect);
@@ -2336,6 +2272,25 @@ impl Session {
                 }
             }
         }
+
+        effects
+    }
+
+    fn handle_terminated(&mut self) -> Vec<Effect> {
+        self.peer_session_gone_received = true;
+
+        if matches!(
+            self.state,
+            SessionState::Closed | SessionState::Closing | SessionState::Connecting
+        ) {
+            return Vec::new();
+        }
+
+        self.state = SessionState::Closing;
+        self.pending_datagrams.clear();
+
+        let mut effects = self.abort_streams();
+        effects.push(Effect::CloseH3RequestStream { stream_id: self.id });
 
         effects
     }
@@ -2544,7 +2499,6 @@ pub(super) struct SessionParameters {
     pub(super) initial_max_streams_uni: u64,
     pub(super) max_pending_datagrams: u64,
     pub(super) max_pending_streams: u64,
-    pub(super) max_write_buffer_size: u64,
     pub(super) peer_max_data: u64,
     pub(super) peer_max_streams_bidi: u64,
     pub(super) peer_max_streams_uni: u64,

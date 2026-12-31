@@ -16,14 +16,14 @@ fn test_connection_state_traits_behavior_success() {
 }
 
 #[test]
-fn test_error_source_traits_behavior_success() {
-    let source = ErrorSource::Session;
+fn test_connection_termination_traits_behavior_success() {
+    let termination = ConnectionTermination::PeerClose;
 
-    let source_copy = source;
-    let debug_output = format!("{source:?}");
+    let termination_copy = termination;
+    let debug_output = format!("{termination:?}");
 
-    assert_eq!(source, source_copy);
-    assert_eq!(debug_output, "Session");
+    assert_eq!(termination, termination_copy);
+    assert_eq!(debug_output, "PeerClose");
 }
 
 #[test]
@@ -73,14 +73,14 @@ fn test_stream_send_state_traits_behavior_success() {
 #[test]
 fn test_type_aliases_instantiation_and_usage_success() {
     let connection_handle: ConnectionHandle = 42;
-    let error_code: ErrorCode = 404;
+    let h3_error_code: H3ErrorCode = 404;
     let headers: Headers = vec![(Bytes::from("content-type"), Bytes::from("application/json"))];
     let command_id: CommandId = 1001;
     let session_id: SessionId = 500;
     let stream_id: StreamId = 8;
 
     assert_eq!(connection_handle, 42);
-    assert_eq!(error_code, 404);
+    assert_eq!(h3_error_code, 404);
     assert_eq!(headers.len(), 1);
     assert_eq!(
         headers.first().map(|(key, _)| key),

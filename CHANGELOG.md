@@ -11,6 +11,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 No planned changes for the next release yet.
 
+## [0.25.0] - 2026-12-31
+
+This release raises built-in exceptions for invalid calls, reports why connections, sessions, and streams terminate, separates the error code spaces, and spells out abbreviated public names. It additionally replaces ls-qpack with a built-in QPACK codec, lets writes wait for flow control, and keeps delivering events when the application cancels its tasks.
+
+### Added
+
+- **Package Exports**: Exported every public name from the top-level package.
+
+### Changed
+
+- **Exception Naming**: Renamed `ConnectionError`, `SessionError`, and `StreamError` to `WebTransportConnectionError`, `WebTransportSessionError`, and `WebTransportStreamError`, no longer shadowing the built-in `ConnectionError`.
+- **Exception Types**: Invalid arguments, configuration values, URLs, and calls raise `TypeError`, `OverflowError`, or `ValueError`, expired timeouts the built-in `TimeoutError`, and library faults `RuntimeError`. Operating system errors are no longer wrapped, and reaching the session limit raises `WebTransportSessionError`.
+- **Operations After Termination**: Operations on a terminated connection, session, or stream raise the exception of the entity whose termination caused the failure, while `close()`, `reset()`, `stop_receiving()`, and an empty final `write()` complete, whether or not the handle has processed the termination.
+- **Termination Details**: `ConnectionClosed` and `WebTransportConnectionError` carry the new `ConnectionTermination` as `termination`, `h3_error_code` and `quic_error_code` in place of `error_code`, and `reason`, now limited to the reason phrase. `WebTransportSessionError` carries `reason`, `SessionClosed` carries `connection_error`, and `StreamClosed` carries `receive_error` and `send_error`.
+- **Error Codes**: Replaced `ErrorCodes` with `H3ErrorCode` and `QuicErrorCode`, the latter without the `QUIC_` prefix, and `ErrorCode` with `ApplicationErrorCode`, dropping the library-defined `APP_*` and `LIB_*` codes. `error_code` on session and stream exceptions and events holds a code exchanged with the peer or `None`.
+- **Argument Validation**: Error codes beyond 32 bits on sessions and streams or 62 bits on connections raise `OverflowError` instead of being replaced. `str` is no longer accepted as datagram data or exporter context.
+- **Context Exit**: Leaving a context with an exception no longer sends the `error_code` of that exception. Connections close with `H3_NO_ERROR`, and sessions and streams end with application error code 0.
+- **Configuration and Utility Naming**: Renamed the modules `config` and `utils` to `configuration` and `utilities`, `ClientConfig` and `ServerConfig` to `ClientConfiguration` and `ServerConfiguration`, the `config` parameters and properties to `configuration`, and `init_tracing()` to `initialize_tracing()`.
+- **Configuration Values**: `verify_mode` must be an `ssl.VerifyMode` member and `stream_receive_window` at least 1024 (RFC 9114, Sec. 6.2). `bind_port` accepts 0, binding all address families to one port assigned by the system.
+- **Datagram Sends**: `send_datagram()` returns whether the datagram was sent, instead of raising an exception when the send buffer is full. `get_max_datagram_size()` accounts for `datagram_send_buffer_size` and returns 0 when no payload fits (Overview-14, Sec. 4.2).
+- **Stream Writes**: `write()` accepts data of any length, sends it without other writes in between, and waits for flow control instead of failing when too much data is buffered.
+- **Remote Address**: Replaced the `WebTransportConnection.remote_address` property with the coroutine `get_remote_address()`, which reflects connection migration.
+- **Diagnostics**: Replaced `close_code`, `close_reason`, and `closed_at` on `ConnectionDiagnostics` with `error`, removed them from `SessionDiagnostics`, and replaced the error codes on `StreamDiagnostics` with `receive_error` and `send_error`.
+- **QPACK Codec**: Replaced the vendored ls-qpack with a built-in codec. Source builds no longer require libclang.
+- **Logging**: Unified the wording of log records, exception messages, and close reason phrases, attributed native records to their endpoint and connection, and limited Python records to failures that no caller receives.
+- **FFI Contract**: Incremented `ABI_VERSION` to 11 to accommodate the added opcodes and the changed event payloads.
+
+### Removed
+
+- **Exceptions**: Removed `ClientError`, `ConfigurationError`, `DatagramError`, `ServerError`, `TimeoutError`, `WebTransportError.from_cause()`, and the exception attributes `message`, `connection_handle`, `session_id`, and `stream_id`. `str()` no longer includes the error code.
+- **Stream Methods**: Removed `readline()`, `readuntil()`, and `write_all()`, the last superseded by `write()`.
+- **Configuration Fields**: Removed `max_write_buffer_size` and `read_timeout`, so `readexactly()` no longer times out after 60 seconds by default.
+- **Constants and Types**: Removed the `DEFAULT_*` constants and protocol limits from `pywebtransport.constants`, and `CommandId` from `pywebtransport.types`.
+
+### Fixed
+
+- **Event Delivery**: A reactor panic closes all connections and fails pending operations with `RuntimeError` instead of leaving them waiting, and cancelling all tasks of the application no longer stops event delivery.
+- **Cancelled Startup and Close**: Released the runtime when its startup is cancelled, and kept a cancelled `close()` of a client or server from cancelling concurrent ones.
+- **Connection Handles**: Stopped reusing connection handles, so a late operation cannot reach a newer connection.
+- **Connection Attempts**: Failed `connect()` as soon as the connection ends while sending, instead of after the timeout.
+- **Spare Connection IDs**: Supplied peers with spare connection IDs and their stateless reset tokens (RFC 9000, Sec. 5.1.1 & 10.3).
+- **Reserved Error Codes**: Sent a reserved error code in place of `H3_NO_ERROR` on randomly chosen connections (RFC 9114, Sec. 8.1).
+- **Session Requests**: Applied the default `User-Agent`, the configured `headers` and `wt_available_protocols`, and `stream_create_timeout` to `create_session()` (RFC 9110, Sec. 10.1.5), and omitted `WT-Available-Protocols` for an empty list, which previously failed the session.
+- **Cancelled Requests**: Closed a server session when the client resets its request before an answer, opened none for a request reset before the client's `SETTINGS` (Draft-17, Sec. 6), and stopped yielding ended connections and sessions from `incoming_connections()` and `incoming_sessions()`.
+- **Session Termination**: Treated `WT_SESSION_GONE` on a data stream as the end of the session, holding pending reads, writes, and stream requests until the close code and reason are known (Draft-17, Sec. 6), and exposed `response_headers` and `status_code` when the `WT-Protocol` of the response is invalid.
+- **Session Data Credit**: Counted only data accepted by QUIC toward the session data limit, so repeated stream resets no longer exhaust it (Draft-17, Sec. 5.4 & 5.6.4).
+- **Blocked Operations**: Resumed writes and session and stream requests blocked by a QUIC limit in the order they were blocked, instead of starving some of them.
+- **Stream Resets**: Emitted `StreamResetReceived` on arrival of the reset instead of with the next read, for streams created locally or already read from (Overview-14, Sec. 4.3).
+- **Stream and Datagram Reads**: Kept data received by an interrupted `read_all()` or `readexactly()` for the next read, served concurrent reads in call order, and discarded unread data once receiving is stopped.
+- **Field Sections**: Limited field names and values only by `max_field_section_size` and the limit of the peer instead of 65535 bytes, failed only the request for an empty field section, an empty field name, or an integer too large to decode, and rejected a field section prefix with the Sign bit set (RFC 9204, Sec. 4.5.1.2 & 7.4).
+
 ## [0.24.1] - 2026-12-19
 
 This release attaches exception information to the failure logs of the Python layer and removes the `/stats` endpoint of the interoperability server. It additionally applies uniform rules to constants, private functions, and identifier spelling, and unifies the markup of the project documents.
@@ -1348,7 +1399,8 @@ This is a major release focused on enhancing runtime safety and modernizing the 
 - cryptography (>=45.0.4,<46.0.0) for SSL/TLS operations
 - typing-extensions (>=4.14.0,<5.0.0) for Python <3.10 support
 
-[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/wtransport/pywebtransport/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/wtransport/pywebtransport/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/wtransport/pywebtransport/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/wtransport/pywebtransport/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/wtransport/pywebtransport/compare/v0.23.0...v0.23.1

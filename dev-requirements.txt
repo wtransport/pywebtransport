@@ -8,19 +8,19 @@ ast-serialize==0.13.1
     # via mypy
 black==26.12.0
     # via pywebtransport (pyproject.toml)
-click==8.4.2
+click==8.5.1
     # via black
-coverage[toml]==7.10.7
+coverage[toml]==7.18.1
     # via pytest-cov
 flake8==7.5.0
     # via pywebtransport (pyproject.toml)
-iniconfig==2.1.0
+iniconfig==2.3.1
     # via pytest
 isort==9.0.2
     # via pywebtransport (pyproject.toml)
 librt==0.17.0
     # via mypy
-maturin[patchelf]==1.16.0
+maturin[patchelf]==1.17.3
     # via pywebtransport (pyproject.toml)
 mccabe==0.7.0
     # via flake8
@@ -32,19 +32,19 @@ mypy-extensions==1.2.0
     #   isort
     #   librt
     #   mypy
-packaging==25.0
+packaging==26.4
     # via
     #   black
     #   pytest
-patchelf==0.17.2.4
+patchelf==0.19.3.0
     # via maturin
-pathspec==1.0.4
+pathspec==1.1.1
     # via
     #   black
     #   mypy
-platformdirs==4.4.0
+platformdirs==4.16.0
     # via black
-pluggy==1.6.0
+pluggy==1.7.0
     # via
     #   pytest
     #   pytest-cov
@@ -56,7 +56,7 @@ pycodestyle==2.15.0
     # via flake8
 pyflakes==4.1.0
     # via flake8
-pygments==2.20.0
+pygments==2.21.1
     # via pytest
 pytest==9.2.0
     # via
@@ -75,7 +75,7 @@ pytest-mock==3.17.0
     # via pywebtransport (pyproject.toml)
 pytokens==0.4.1
     # via black
-types-psutil==7.2.2.20261217
+types-psutil==7.2.2.20261223
     # via pywebtransport (pyproject.toml)
-typing-extensions==4.15.0
+typing-extensions==4.16.0
     # via mypy

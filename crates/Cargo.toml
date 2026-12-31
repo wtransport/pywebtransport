@@ -1,11 +1,10 @@
 [package]
 name = "pywebtransport-engine"
-version = "0.24.1"
+version = "0.25.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.100.1"
 publish = false
-build = "build.rs"
 
 [lib]
 name = "_pywebtransport"
@@ -22,6 +21,7 @@ quinn-proto = { version = "0.11.19", default-features = false, features = [
 quinn-udp = { version = "0.5.16", default-features = false, features = [
     "tracing",
 ] }
+rand = "0.10.5"
 rcgen = { version = "0.14.12", default-features = false, features = [
     "aws_lc_rs",
     "pem",
@@ -33,7 +33,7 @@ rustls = { version = "0.23.49", default-features = false, features = [
 ] }
 rustls-native-certs = "0.8.5"
 time = "0.3.55"
-tokio = { version = "1.54.2", features = [
+tokio = { version = "1.55.1", features = [
     "macros",
     "net",
     "rt",
@@ -47,10 +47,6 @@ webpki-roots = "1.0.12"
 
 [dev-dependencies]
 rstest = "0.29.1"
-
-[build-dependencies]
-bindgen = "0.73.2"
-cc = "1.14.0"
 
 [lints.rust]
 absolute_paths_not_starting_with_crate = "warn"

@@ -9,14 +9,15 @@ from pytest_mock import MockerFixture
 
 from pywebtransport import (
     ConnectionClosed,
+    ConnectionTermination,
+    EventEmitter,
     SessionClosed,
     SessionReady,
     StreamClosed,
+    StreamDirection,
     StreamOpened,
     StreamResetReceived,
 )
-from pywebtransport.events import EventEmitter
-from pywebtransport.types import StreamDirection
 
 
 @pytest.fixture
@@ -51,7 +52,7 @@ class TestEventEmitter:
     async def test_emit_defers_dispatch_in_order(self, emitter: EventEmitter, mocker: MockerFixture) -> None:
         handler = mocker.Mock()
         reset_event = StreamResetReceived(error_code=7, stream_id=1)
-        closed_event = StreamClosed(stream_id=1)
+        closed_event = StreamClosed(receive_error=None, send_error=None, stream_id=1)
 
         emitter._emit(event=reset_event)
         emitter._emit(event=closed_event)
@@ -63,7 +64,14 @@ class TestEventEmitter:
 
     async def test_emit_with_no_handlers(self, emitter: EventEmitter, mock_logger: Any) -> None:
         emitter._emit(
-            event=SessionClosed(error_code=None, reason=None, response_headers=None, session_id=0, status_code=None)
+            event=SessionClosed(
+                connection_error=None,
+                error_code=None,
+                reason=None,
+                response_headers=None,
+                session_id=0,
+                status_code=None,
+            )
         )
         await asyncio.sleep(delay=0)
 
@@ -82,7 +90,7 @@ class TestEventEmitter:
 
         handler1.assert_called_once()
         mock_logger.warning.assert_called_once_with(
-            "rt_handler receive failed event=%s err=%s", "SessionReady", mocker.ANY, exc_info=True
+            "runtime_handler receive failed actual=%r", "SessionReady", exc_info=True
         )
         handler2.assert_called_once()
 
@@ -99,7 +107,15 @@ class TestEventEmitter:
         emitter.on(event_type=ConnectionClosed, handler=handler)
 
         emitter.off(event_type=ConnectionClosed, handler=handler)
-        emitter._emit(event=ConnectionClosed(connection_handle=0, error_code=0, reason=""))
+        emitter._emit(
+            event=ConnectionClosed(
+                connection_handle=0,
+                h3_error_code=None,
+                quic_error_code=None,
+                reason=None,
+                termination=ConnectionTermination.IDLE_TIMEOUT,
+            )
+        )
         await asyncio.sleep(delay=0)
 
         handler.assert_not_called()
@@ -122,7 +138,15 @@ class TestEventEmitter:
         emitter.once(event_type=ConnectionClosed, handler=handler)
 
         emitter.off(event_type=ConnectionClosed, handler=handler)
-        emitter._emit(event=ConnectionClosed(connection_handle=0, error_code=0, reason=""))
+        emitter._emit(
+            event=ConnectionClosed(
+                connection_handle=0,
+                h3_error_code=None,
+                quic_error_code=None,
+                reason=None,
+                termination=ConnectionTermination.IDLE_TIMEOUT,
+            )
+        )
         await asyncio.sleep(delay=0)
 
         handler.assert_not_called()
@@ -193,7 +217,7 @@ class TestEventEmitter:
         assert result is event
 
     async def test_wait_for_timeout(self, emitter: EventEmitter) -> None:
-        with pytest.raises(expected_exception=asyncio.TimeoutError):
+        with pytest.raises(expected_exception=TimeoutError):
             await emitter.wait_for(event_type=SessionReady, timeout=0.01)
 
     async def test_wait_for_tuple_of_events(self, emitter: EventEmitter) -> None:

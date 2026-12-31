@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from pywebtransport import ConnectionClosed, SessionReady, StreamOpened
+from pywebtransport import ConnectionClosed, ConnectionTermination, SessionReady, StreamDirection, StreamOpened
 from pywebtransport._controller.events import (
     CommandFailed,
     CompleteUserCommand,
@@ -16,6 +16,7 @@ from pywebtransport._controller.events import (
     FailUserCommand,
     ProtocolEvent,
     ReactorShutdown,
+    ReturnUserCommand,
     UserAcceptSession,
     UserCancelCreateSessionCommand,
     UserCancelCreateStreamCommand,
@@ -29,6 +30,7 @@ from pywebtransport._controller.events import (
     UserGetKeyingMaterial,
     UserGetMaxDatagramSize,
     UserGetPeerCertificates,
+    UserGetRemoteAddress,
     UserGetSessionDiagnostics,
     UserGetStreamDiagnostics,
     UserReadDatagram,
@@ -39,7 +41,6 @@ from pywebtransport._controller.events import (
     UserStopStream,
     UserWriteStream,
 )
-from pywebtransport.types import StreamDirection
 
 
 class TestEffect:
@@ -50,7 +51,15 @@ class TestEffect:
             (CompleteUserCommand, {"command_id": 5, "result": "result_value"}),
             (
                 EmitConnectionEvent,
-                {"event": ConnectionClosed(connection_handle=1, error_code=100, reason="reason")},
+                {
+                    "event": ConnectionClosed(
+                        connection_handle=1,
+                        h3_error_code=100,
+                        quic_error_code=None,
+                        reason="reason",
+                        termination=ConnectionTermination.PEER_CLOSE,
+                    )
+                },
             ),
             (
                 EmitSessionEvent,
@@ -68,6 +77,7 @@ class TestEffect:
                     )
                 },
             ),
+            (ReturnUserCommand, {"command_id": 7}),
         ],
     )
     def test_instantiation(self, event_class: type[Any], kwargs: dict[str, Any]) -> None:
@@ -117,6 +127,7 @@ class TestProtocolEvent:
             ),
             (UserGetMaxDatagramSize, {"command_id": 1, "session_id": 1}),
             (UserGetPeerCertificates, {"command_id": 1}),
+            (UserGetRemoteAddress, {"command_id": 1}),
             (UserGetSessionDiagnostics, {"command_id": 1, "session_id": 1}),
             (UserGetStreamDiagnostics, {"command_id": 1, "stream_id": 4}),
             (UserReadDatagram, {"command_id": 1, "session_id": 1}),
@@ -146,8 +157,8 @@ class TestRuntimeEvent:
         argvalues=[
             (CommandFailed, {"command_id": 3, "exception": ValueError("failed")}),
             (ConnectionEffects, {"effects": [], "handle": 4}),
-            (ConnectionSpawned, {"effects": [], "handle": 5, "remote_address": ("127.0.0.1", 443)}),
-            (ReactorShutdown, {}),
+            (ConnectionSpawned, {"handle": 5}),
+            (ReactorShutdown, {"is_panicking": True}),
         ],
     )
     def test_instantiation(self, event_class: type[Any], kwargs: dict[str, Any]) -> None:

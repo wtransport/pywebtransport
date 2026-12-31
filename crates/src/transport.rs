@@ -2,5 +2,5 @@
 
 pub(crate) mod endpoint;
 
-mod config;
+mod configuration;
 mod connection;

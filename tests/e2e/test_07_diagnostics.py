@@ -7,9 +7,16 @@ import sys
 from collections.abc import Awaitable, Callable
 from typing import Final
 
-from pywebtransport import ClientConfig, WebTransportClient
-from pywebtransport.types import ConnectionState, SessionState, StreamDirection, StreamReceiveState, StreamSendState
-from pywebtransport.utils import init_tracing
+from pywebtransport import (
+    ClientConfiguration,
+    ConnectionState,
+    SessionState,
+    StreamDirection,
+    StreamReceiveState,
+    StreamSendState,
+    WebTransportClient,
+    initialize_tracing,
+)
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -19,7 +26,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="test_diagnostics")
 
@@ -29,10 +36,10 @@ async def test_connection_diagnostics() -> bool:
     logger.info("Test 07A: Connection Diagnostics")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 connection = session.connection
@@ -47,7 +54,7 @@ async def test_connection_diagnostics() -> bool:
                     and diagnostics.is_client
                     and diagnostics.peer_settings_received
                     and diagnostics.connected_at is not None
-                    and diagnostics.closed_at is None
+                    and diagnostics.error is None
                 ):
                     logger.info("SUCCESS: Connection diagnostics appear correct")
                     return True
@@ -64,10 +71,10 @@ async def test_session_diagnostics() -> bool:
     logger.info("Test 07B: Session Diagnostics")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 logger.info("Performing operations to generate diagnostics...")
@@ -76,7 +83,7 @@ async def test_session_diagnostics() -> bool:
                 for index in range(3):
                     data = f"Diagnostics test {index + 1}".encode()
                     stream = await session.create_bidirectional_stream()
-                    await stream.write_all(data=data, end_stream=True)
+                    await stream.write(data=data, end_stream=True)
                     await stream.read_all()
                     data_sent += len(data)
 
@@ -107,10 +114,10 @@ async def test_stream_diagnostics() -> bool:
     logger.info("Test 07C: Stream Diagnostics")
     logger.info("-" * 50)
 
-    config = ClientConfig(verify_mode=ssl.CERT_NONE)
+    configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
 
     try:
-        async with WebTransportClient(config=config) as client:
+        async with WebTransportClient(configuration=configuration) as client:
             async with await client.connect(url=SERVER_URL) as session:
                 await session.wait_ready()
                 stream = await session.create_bidirectional_stream()

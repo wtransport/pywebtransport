@@ -1,5 +1,6 @@
 //! FFI bindings for TLS certificates.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use pyo3::exceptions::PyValueError;
@@ -24,7 +25,7 @@ fn generate_certificate(
     validity_days: u32,
 ) -> PyResult<()> {
     if host.is_empty() {
-        return Err(PyValueError::new_err("host validate invalid"));
+        return Err(PyValueError::new_err("tls_certificate validate invalid"));
     }
 
     certificate::generate_certificate(
@@ -34,7 +35,11 @@ fn generate_certificate(
         Path::new(keyfile),
         is_client,
         validity_days,
-    )?;
-
-    Ok(())
+    )
+    .map_err(|e| match e.kind() {
+        ErrorKind::InvalidInput if e.raw_os_error().is_none() => {
+            PyValueError::new_err(e.to_string())
+        }
+        _ => e.into(),
+    })
 }

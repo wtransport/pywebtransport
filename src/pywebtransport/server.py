@@ -5,35 +5,36 @@ from __future__ import annotations
 __all__: list[str] = ["WebTransportServer"]
 
 import asyncio
+import copy
 import dataclasses
-import logging
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from types import TracebackType
 from typing import Self
 
 from pywebtransport._controller.controller import EndpointController
-from pywebtransport.config import ServerConfig
+from pywebtransport.configuration import ServerConfiguration
 from pywebtransport.connection import WebTransportConnection
-from pywebtransport.exceptions import ServerError
 from pywebtransport.types import Address, ConnectionHandle
-
-_logger = logging.getLogger(name=__name__)
 
 
 class WebTransportServer:
     """Manage WebTransport connections."""
 
-    def __init__(self, *, config: ServerConfig) -> None:
+    def __init__(self, *, configuration: ServerConfiguration) -> None:
         """Initialize the instance."""
-        self._config = config
+        if not isinstance(configuration, ServerConfiguration):
+            raise TypeError("wt_server validate invalid")
+
+        self._configuration = configuration
 
         self._closed = False
-        self._incoming_connections: asyncio.Queue[WebTransportConnection | None] = asyncio.Queue()
+        self._error: RuntimeError | None = None
+        self._incoming_connections: OrderedDict[ConnectionHandle, WebTransportConnection] = OrderedDict()
+        self._incoming_connections_updated = asyncio.Event()
 
-        self._close_task: asyncio.Task[None] | None = None
+        self._close_future: asyncio.Future[None] | None = None
         self._controller: EndpointController | None = None
-
-        _logger.info("app_server create")
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous context."""
@@ -46,9 +47,9 @@ class WebTransportServer:
         await self.close()
 
     @property
-    def config(self) -> ServerConfig:
+    def configuration(self) -> ServerConfiguration:
         """Return the server configuration."""
-        return self._config
+        return self._configuration
 
     @property
     def is_closed(self) -> bool:
@@ -64,42 +65,56 @@ class WebTransportServer:
     def local_addresses(self) -> list[Address]:
         """Return the local addresses."""
         if self._controller is not None:
-            return self._controller.get_local_addresses()
+            return self._controller.local_addresses
         return []
 
     async def close(self) -> None:
         """Terminate the server."""
-        if self._close_task is not None and not self._close_task.done():
-            await self._close_task
+        if self._close_future is not None:
+            await asyncio.shield(arg=self._close_future)
             return
 
-        if self._closed:
-            return
+        self._close_future = asyncio.get_running_loop().create_future()
 
-        self._close_task = asyncio.create_task(coro=self._close())
-        await self._close_task
+        try:
+            if self._controller is not None:
+                await self._controller.close()
+                self._controller = None
+        finally:
+            self._closed = True
+            self._incoming_connections_updated.set()
+            self._close_future.set_result(None)
 
     async def incoming_connections(self) -> AsyncGenerator[WebTransportConnection, None]:
         """Yield incoming connections until the server is closed."""
         while True:
-            connection = await self._incoming_connections.get()
-            if connection is None:
-                self._incoming_connections.put_nowait(item=None)
+            if self._incoming_connections:
+                _, connection = self._incoming_connections.popitem(last=False)
+                yield connection
+            elif self._error is not None:
+                raise copy.copy(self._error)
+            elif self._closed:
                 return
-            yield connection
+            else:
+                self._incoming_connections_updated.clear()
+                await self._incoming_connections_updated.wait()
 
     async def listen(self, *, host: str | None = None, port: int | None = None) -> None:
         """Start listening for connections."""
-        if self._close_task is not None or self._controller is not None:
-            raise ServerError(message="app_server validate failed")
+        if self._close_future is not None or self._controller is not None:
+            raise ValueError("wt_server validate failed")
 
         if host is not None or port is not None:
-            bind_host = host if host is not None else self._config.bind_host
-            bind_port = port if port is not None else self._config.bind_port
-            self._config = dataclasses.replace(self._config, bind_host=bind_host, bind_port=bind_port)
+            bind_host = host if host is not None else self.configuration.bind_host
+            bind_port = port if port is not None else self.configuration.bind_port
+            self._configuration = dataclasses.replace(self._configuration, bind_host=bind_host, bind_port=bind_port)
 
         controller = EndpointController(
-            connection_factory=self._create_connection, config=self._config, is_client=False
+            connection_factory=self._create_connection,
+            configuration=self.configuration,
+            is_client=False,
+            abort_handler=self._handle_runtime_aborted,
+            connection_close_handler=self._handle_connection_closed,
         )
         self._controller = controller
         success = False
@@ -108,30 +123,22 @@ class WebTransportServer:
             await controller.start()
 
             success = True
-
-            _logger.info("app_server open")
-
-        except FileNotFoundError as e:
-            raise ServerError(message="sys_file open failed") from e
-        except Exception as e:
-            raise ServerError.from_cause(message="app_server open failed", cause=e) from e
         finally:
             if not success:
                 self._controller = None
                 await controller.close()
 
-    async def _close(self) -> None:
-        try:
-            if self._controller is not None:
-                await self._controller.close()
-                self._controller = None
-        finally:
-            self._incoming_connections.put_nowait(item=None)
-            self._closed = True
-
-            _logger.info("app_server close")
-
     def _create_connection(self, controller: EndpointController, handle: ConnectionHandle) -> WebTransportConnection:
-        connection = WebTransportConnection(handle=handle, controller=controller, config=self._config, is_client=False)
-        self._incoming_connections.put_nowait(item=connection)
+        connection = WebTransportConnection(
+            handle=handle, controller=controller, configuration=self.configuration, is_client=False
+        )
+        self._incoming_connections[handle] = connection
+        self._incoming_connections_updated.set()
         return connection
+
+    def _handle_connection_closed(self, handle: ConnectionHandle) -> None:
+        self._incoming_connections.pop(key=handle, default=None)
+
+    def _handle_runtime_aborted(self, error: RuntimeError) -> None:
+        self._error = error
+        self._incoming_connections_updated.set()

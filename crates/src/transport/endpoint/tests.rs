@@ -8,11 +8,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use quinn_proto::crypto::rustls::QuicClientConfig as QuicCryptoClientConfig;
 use quinn_proto::{
-    ClientConfig as QuicClientConfig, ConnectionHandle as QuicConnectionHandle,
-    Endpoint as QuicEndpoint, EndpointConfig as QuicEndpointConfig, Transmit as QuicTransmit,
+    ClientConfig as QuicClientConfig, Endpoint as QuicEndpoint,
+    EndpointConfig as QuicEndpointConfig, TokenMemoryCache as QuicTokenMemoryCache,
+    TokenStore as QuicTokenStore, Transmit as QuicTransmit,
 };
 use rstest::rstest;
 use rustls::crypto::aws_lc_rs;
@@ -21,12 +22,12 @@ use rustls::version::TLS13;
 use rustls::{ClientConfig, RootCertStore};
 
 use super::*;
-use crate::common::config::{RustBaseConfig, RustClientConfig, RustServerConfig};
-use crate::common::constants::{
-    ERR_H3_NO_ERROR, ERR_LIB_CONNECTION_LIMIT_EXCEEDED, ERR_LIB_CONNECTION_STATE_ERROR,
-    ERR_LIB_INTERNAL_ERROR, H3_ALPN_PROTOCOL_ID,
+use crate::common::configuration::{
+    RustBaseConfiguration, RustClientConfiguration, RustServerConfiguration,
 };
-use crate::protocol::events::{CommandResult, Effect, ProtocolEvent};
+use crate::common::constants::{ERR_H3_GREASE, ERR_H3_NO_ERROR, H3_ALPN_PROTOCOL_ID};
+use crate::common::types::ConnectionTermination;
+use crate::protocol::events::{CommandError, CommandResult, Effect, ProtocolEvent};
 use crate::protocol::{ConnectionEvent, SessionEvent};
 use crate::tls::certificate;
 
@@ -95,7 +96,7 @@ fn create_complete_client_hello_datagram() -> BytesMut {
 
 fn create_test_client_endpoint() -> TransportEndpoint {
     let Ok(endpoint) =
-        TransportEndpoint::new_client(mock_client_config(), mock_local_addresses(), false)
+        TransportEndpoint::new_client(mock_client_configuration(), mock_local_addresses(), false)
     else {
         assert_eq!("ok", "err");
         unreachable!()
@@ -106,7 +107,7 @@ fn create_test_client_endpoint() -> TransportEndpoint {
 
 fn create_test_server_endpoint() -> TransportEndpoint {
     let Ok(endpoint) =
-        TransportEndpoint::new_server(mock_server_config(), mock_local_addresses(), false)
+        TransportEndpoint::new_server(mock_server_configuration(), mock_local_addresses(), false)
     else {
         assert_eq!("ok", "err");
         unreachable!()
@@ -134,7 +135,7 @@ fn deliver_transmits(
 ) -> Vec<Option<QuicTransmit>> {
     let mut responses = Vec::new();
 
-    while let Some(transmit) = source.poll_transmit(usize::MAX, now) {
+    while let Some(transmit) = source.poll_transmit(usize::MAX, 0.0, now) {
         let payload = source
             .transmit_workspace()
             .get(..transmit.size)
@@ -166,8 +167,8 @@ fn drain_transport_events(endpoint: &mut TransportEndpoint) -> Vec<TransportEven
     events
 }
 
-fn mock_base_config() -> RustBaseConfig {
-    RustBaseConfig {
+fn mock_base_configuration() -> RustBaseConfiguration {
+    RustBaseConfiguration {
         close_timeout: Duration::from_secs_f64(5.0),
         congestion_control_algorithm: "cubic".to_owned(),
         connection_receive_window: 16 * 1024 * 1024,
@@ -188,16 +189,15 @@ fn mock_base_config() -> RustBaseConfig {
         max_streams_bidi: 100,
         max_streams_uni: 100,
         max_udp_payload_size: 1472,
-        max_write_buffer_size: 1024 * 1024,
         pending_datagram_ttl: Some(Duration::from_secs_f64(30.0)),
         session_receive_window: 4 * 1024 * 1024,
         stream_receive_window: 1024 * 1024,
     }
 }
 
-fn mock_client_config() -> RustClientConfig {
-    RustClientConfig {
-        base: mock_base_config(),
+fn mock_client_configuration() -> RustClientConfiguration {
+    RustClientConfiguration {
+        base: mock_base_configuration(),
         cafile: None,
         certfile: None,
         connection_attempt_delay: Duration::from_secs_f64(0.25),
@@ -215,11 +215,11 @@ fn mock_local_addresses() -> Vec<SocketAddr> {
     ]
 }
 
-fn mock_server_config() -> RustServerConfig {
+fn mock_server_configuration() -> RustServerConfiguration {
     let (certfile, keyfile) = CERTIFICATE_PATHS.clone();
 
-    RustServerConfig {
-        base: mock_base_config(),
+    RustServerConfiguration {
+        base: mock_base_configuration(),
         bind_host: "127.0.0.1".to_owned(),
         bind_port: 4433,
         cafile: None,
@@ -245,8 +245,7 @@ fn test_cancel_create_connection_command_closes_attempts_and_reports_command_fai
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = endpoint.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -258,20 +257,20 @@ fn test_cancel_create_connection_command_closes_attempts_and_reports_command_fai
         [
             TransportEvent::CommandFailed {
                 command_id: 1,
-                error_code: None,
+                error: CommandError::Cancelled,
                 reason,
             },
             TransportEvent::ConnectionEffects {
                 effects,
                 handle: event_handle,
             }
-        ] if reason == "quic_connection open failed"
+        ] if reason == "wt_connection establish failed"
             && *event_handle == handle
             && matches!(
                 effects.as_slice(),
                 [Effect::EmitConnectionEvent {
                     event: ConnectionEvent::Closed {
-                        error_code: ERR_H3_NO_ERROR,
+                        h3_error_code: Some(ERR_H3_GREASE | ERR_H3_NO_ERROR),
                         ..
                     },
                     ..
@@ -291,12 +290,11 @@ fn test_cancel_create_connection_command_with_unknown_command_reports_nothing() 
 }
 
 #[test]
-fn test_create_connection_after_shutdown_reports_command_failed() {
+fn test_create_connection_after_removal_allocates_new_handle() {
     let mut endpoint = create_test_client_endpoint();
     let remote_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
     let now = Instant::now();
-    endpoint.shutdown(0.0, now);
-
+    let later = now + Duration::from_mins(1);
     endpoint.create_connection(
         1,
         "localhost".to_owned(),
@@ -304,22 +302,33 @@ fn test_create_connection_after_shutdown_reports_command_failed() {
         "localhost".to_owned(),
         now,
     );
+    let Some((&quic_handle, &removed_handle)) = endpoint.handles.iter().next() else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    endpoint.cancel_create_connection_command(1, 0.0, now);
+    endpoint.handle_timeout(60.0, later);
 
-    assert!(endpoint.connections.is_empty());
-    assert!(matches!(
-        endpoint.poll_transport_event(),
-        Some(TransportEvent::CommandFailed {
-            command_id: 1,
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            reason,
-        }) if reason == "quic_endpoint validate failed"
-    ));
+    endpoint.create_connection(
+        2,
+        "localhost".to_owned(),
+        vec![remote_address],
+        "localhost".to_owned(),
+        later,
+    );
+
+    assert!(
+        endpoint
+            .handles
+            .get(&quic_handle)
+            .is_some_and(|handle| *handle != removed_handle)
+    );
 }
 
 #[test]
 fn test_create_connection_exceeding_max_connections_reports_command_failed() {
     let mut endpoint = create_test_client_endpoint();
-    endpoint.base_config.max_connections = 1;
+    endpoint.base_configuration.max_connections = 1;
     let remote_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
     let now = Instant::now();
 
@@ -344,10 +353,10 @@ fn test_create_connection_exceeding_max_connections_reports_command_failed() {
             TransportEvent::ConnectionSpawned { .. },
             TransportEvent::CommandFailed {
                 command_id: 2,
-                error_code: Some(ERR_LIB_CONNECTION_LIMIT_EXCEEDED),
-                ..
+                error: CommandError::ConnectionTerminated { error: None },
+                reason,
             }
-        ]
+        ] if reason == "wt_connection validate exceeded"
     ));
     assert_eq!(endpoint.connections.len(), 1);
 }
@@ -370,7 +379,7 @@ fn test_create_connection_on_server_endpoint_reports_command_failed() {
         endpoint.poll_transport_event(),
         Some(TransportEvent::CommandFailed {
             command_id: 1,
-            error_code: Some(ERR_LIB_INTERNAL_ERROR),
+            error: CommandError::Invalid,
             ..
         })
     ));
@@ -390,8 +399,7 @@ fn test_create_connection_sets_session_request_authority() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = client.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = client.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -405,7 +413,7 @@ fn test_create_connection_sets_session_request_authority() {
 
     client.handle_protocol_event(
         handle,
-        2,
+        Some(2),
         ProtocolEvent::UserCreateSession {
             command_id: 2,
             headers: vec![],
@@ -455,15 +463,38 @@ fn test_create_connection_spawns_connection_and_routes_correctly(
         now,
     );
 
-    let Some(TransportEvent::ConnectionSpawned {
-        remote_address: spawned_remote_address,
-        ..
-    }) = endpoint.poll_transport_event()
-    else {
-        assert_eq!("some", "none");
-        unreachable!()
-    };
-    assert_eq!(spawned_remote_address.port(), port);
+    assert!(matches!(
+        drain_transport_events(&mut endpoint).as_slice(),
+        [TransportEvent::ConnectionSpawned { .. }]
+    ));
+    assert!(matches!(
+        endpoint.poll_transmit(usize::MAX, 0.0, now),
+        Some(transmit) if transmit.destination == remote_address
+    ));
+}
+
+#[test]
+fn test_create_connection_with_invalid_remote_address_reports_command_failed() {
+    let mut endpoint = create_test_client_endpoint();
+    let invalid_address = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 443);
+    let now = Instant::now();
+
+    endpoint.create_connection(
+        1,
+        "localhost".to_owned(),
+        vec![invalid_address],
+        "localhost".to_owned(),
+        now,
+    );
+
+    assert!(matches!(
+        drain_transport_events(&mut endpoint).as_slice(),
+        [TransportEvent::CommandFailed {
+            command_id: 1,
+            error: CommandError::ConnectionTerminated { error: None },
+            reason,
+        }] if reason == "wt_connection create failed"
+    ));
 }
 
 #[test]
@@ -483,10 +514,11 @@ fn test_create_connection_with_invalid_remote_address_starts_next_address() {
 
     assert!(matches!(
         drain_transport_events(&mut endpoint).as_slice(),
-        [TransportEvent::ConnectionSpawned {
-            remote_address: spawned_remote_address,
-            ..
-        }] if *spawned_remote_address == remote_address
+        [TransportEvent::ConnectionSpawned { .. }]
+    ));
+    assert!(matches!(
+        endpoint.poll_transmit(usize::MAX, 0.0, now),
+        Some(transmit) if transmit.destination == remote_address
     ));
 }
 
@@ -505,12 +537,12 @@ fn test_create_connection_with_invalid_server_name_reports_command_failed() {
     );
 
     assert!(matches!(
-        endpoint.poll_transport_event(),
-        Some(TransportEvent::CommandFailed {
+        drain_transport_events(&mut endpoint).as_slice(),
+        [TransportEvent::CommandFailed {
             command_id: 1,
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            ..
-        })
+            error: CommandError::Invalid,
+            reason,
+        }] if reason == "tls_server_name validate invalid"
     ));
 }
 
@@ -518,7 +550,7 @@ fn test_create_connection_with_invalid_server_name_reports_command_failed() {
 fn test_create_connection_without_local_address_family_reports_command_failed() {
     let local_addresses = vec![SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)];
     let Ok(mut endpoint) =
-        TransportEndpoint::new_client(mock_client_config(), local_addresses, false)
+        TransportEndpoint::new_client(mock_client_configuration(), local_addresses, false)
     else {
         assert_eq!("ok", "err");
         unreachable!()
@@ -538,9 +570,9 @@ fn test_create_connection_without_local_address_family_reports_command_failed() 
         drain_transport_events(&mut endpoint).as_slice(),
         [TransportEvent::CommandFailed {
             command_id: 1,
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+            error: CommandError::ConnectionTerminated { error: None },
             reason,
-        }] if reason == "quic_connection validate failed"
+        }] if reason == "runtime_socket resolve failed"
     ));
 }
 
@@ -569,10 +601,7 @@ fn test_handle_datagram_accepts_new_connection() {
 
     assert!(matches!(
         drain_transport_events(&mut server).first(),
-        Some(TransportEvent::ConnectionSpawned {
-            remote_address,
-            ..
-        }) if *remote_address == client_address
+        Some(TransportEvent::ConnectionSpawned { .. })
     ));
     assert_eq!(server.connections.len(), 1);
     assert!(
@@ -624,7 +653,7 @@ fn test_handle_datagram_closed_attempt_fails_command_without_remaining_addresses
 ) {
     let mut client = create_test_client_endpoint();
     let mut server = create_test_server_endpoint();
-    server.base_config.max_connections = 0;
+    server.base_configuration.max_connections = 0;
     let client_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 50000);
     let server_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
     let now = Instant::now();
@@ -658,9 +687,10 @@ fn test_handle_datagram_closed_attempt_fails_command_without_remaining_addresses
                 event,
                 TransportEvent::CommandFailed {
                     command_id: 1,
-                    error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                    error: CommandError::ConnectionTerminated { error: Some(error) },
                     reason,
-                } if reason == "quic_connection open failed"
+                } if error.termination == ConnectionTermination::PeerClose
+                    && reason == "wt_connection establish failed"
             )),
         expected_failed
     );
@@ -687,8 +717,7 @@ fn test_handle_datagram_complete_client_hello_processes_endpoint_events() {
     );
     assert!(matches!(
         drain_transport_events(&mut server).as_slice(),
-        [TransportEvent::ConnectionSpawned { remote_address, .. }]
-            if *remote_address == client_address
+        [TransportEvent::ConnectionSpawned { .. }]
     ));
 }
 
@@ -713,11 +742,9 @@ fn test_handle_datagram_established_attempt_closes_other_attempts() {
     let [
         TransportEvent::ConnectionSpawned {
             handle: closed_handle,
-            ..
         },
         TransportEvent::ConnectionSpawned {
             handle: established_handle,
-            ..
         },
     ] = events.as_slice()
     else {
@@ -742,7 +769,7 @@ fn test_handle_datagram_established_attempt_closes_other_attempts() {
                 [Effect::CompleteUserCommand {
                     command_id: 1,
                     result: CommandResult::ConnectionHandle(connection_handle),
-                }] if *connection_handle == established_handle.0 as u64
+                }] if connection_handle == established_handle
             )
     )));
     assert!(events.iter().any(|event| matches!(
@@ -752,7 +779,7 @@ fn test_handle_datagram_established_attempt_closes_other_attempts() {
                 effects.as_slice(),
                 [Effect::EmitConnectionEvent {
                     event: ConnectionEvent::Closed {
-                        error_code: ERR_H3_NO_ERROR,
+                        h3_error_code: Some(ERR_H3_GREASE | ERR_H3_NO_ERROR),
                         ..
                     },
                     ..
@@ -766,7 +793,7 @@ fn test_handle_datagram_established_attempt_closes_other_attempts() {
 fn test_handle_datagram_exceeding_max_connections_refuses() {
     let mut client = create_test_client_endpoint();
     let mut server = create_test_server_endpoint();
-    server.base_config.max_connections = 0;
+    server.base_configuration.max_connections = 0;
     let client_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 50000);
     let server_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
     let now = Instant::now();
@@ -786,6 +813,47 @@ fn test_handle_datagram_exceeding_max_connections_refuses() {
         Some(transmit) if transmit.destination == client_address
     )));
     assert!(server.connections.is_empty());
+}
+
+#[test]
+fn test_handle_datagram_initial_with_close_reports_termination() {
+    let mut client = create_test_client_endpoint();
+    let mut server = create_test_server_endpoint();
+    let client_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 50000);
+    let server_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+    let now = Instant::now();
+    client.create_connection(
+        1,
+        "localhost".to_owned(),
+        vec![server_address],
+        "localhost".to_owned(),
+        now,
+    );
+    client.cancel_create_connection_command(1, 0.0, now);
+
+    let responses = deliver_transmits(&mut client, &mut server, client_address, now);
+
+    assert_eq!(responses.len(), 1);
+    assert!(matches!(
+        drain_transport_events(&mut server).as_slice(),
+        [
+            TransportEvent::ConnectionSpawned { handle },
+            TransportEvent::ConnectionEffects {
+                effects,
+                handle: event_handle,
+            }
+        ] if event_handle == handle
+            && matches!(
+                effects.as_slice(),
+                [Effect::EmitConnectionEvent {
+                    event: ConnectionEvent::Closed {
+                        termination: ConnectionTermination::PeerClose,
+                        ..
+                    },
+                    ..
+                }]
+            )
+    ));
 }
 
 #[test]
@@ -819,6 +887,84 @@ fn test_handle_datagram_repeated_response_resets_workspace() {
     ));
 }
 
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_handle_datagram_stateless_reset_removes_connection(#[case] is_client: bool) {
+    let mut client = create_test_client_endpoint();
+    let mut server = create_test_server_endpoint();
+    let client_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 50000);
+    let server_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+    let now = Instant::now();
+    let later = now + Duration::from_mins(1);
+    client.create_connection(
+        1,
+        "localhost".to_owned(),
+        vec![server_address],
+        "localhost".to_owned(),
+        now,
+    );
+    loop {
+        let server_responses = deliver_transmits(&mut client, &mut server, client_address, now);
+        let client_responses = deliver_transmits(&mut server, &mut client, server_address, now);
+        if server_responses.is_empty() && client_responses.is_empty() {
+            break;
+        }
+    }
+    let (endpoint, peer, local_address, remote_address) = if is_client {
+        (&mut client, &mut server, client_address, server_address)
+    } else {
+        (&mut server, &mut client, server_address, client_address)
+    };
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    drain_transport_events(endpoint);
+    peer.shutdown(0.0, now);
+    peer.handle_timeout(60.0, later);
+    endpoint.handle_protocol_event(
+        handle,
+        Some(2),
+        ProtocolEvent::UserDrainConnection { command_id: 2 },
+        60.0,
+        later,
+    );
+    drain_transport_events(endpoint);
+    let responses = deliver_transmits(endpoint, peer, local_address, later);
+    let [Some(transmit)] = responses.as_slice() else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    let data = BytesMut::from(
+        peer.transmit_workspace()
+            .get(..transmit.size)
+            .unwrap_or_default(),
+    );
+
+    endpoint.handle_datagram(remote_address, None, None, data, 60.0, later);
+
+    assert!(endpoint.handles.is_empty());
+    assert!(endpoint.connections.is_empty());
+    assert!(matches!(
+        drain_transport_events(endpoint).as_slice(),
+        [TransportEvent::ConnectionEffects {
+            effects,
+            handle: event_handle,
+        }] if *event_handle == handle
+            && matches!(
+                effects.as_slice(),
+                [Effect::EmitConnectionEvent {
+                    event: ConnectionEvent::Closed {
+                        termination: ConnectionTermination::StatelessReset,
+                        ..
+                    },
+                    ..
+                }]
+            )
+    ));
+}
+
 #[test]
 fn test_handle_datagram_unauthenticated_initial_returns_none() {
     let mut client = create_test_client_endpoint();
@@ -833,7 +979,7 @@ fn test_handle_datagram_unauthenticated_initial_returns_none() {
         "localhost".to_owned(),
         now,
     );
-    let Some(initial) = client.poll_transmit(1, now) else {
+    let Some(initial) = client.poll_transmit(1, 0.0, now) else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -917,22 +1063,37 @@ fn test_handle_datagram_without_connections_returns_none() {
 }
 
 #[test]
-fn test_handle_protocol_event_with_invalid_handle_reports_command_failed() {
+fn test_handle_protocol_event_with_invalid_handle_returns_command() {
     let mut endpoint = create_test_client_endpoint();
-    let handle = QuicConnectionHandle(999);
-    let event = ProtocolEvent::InternalPruneEarlyEvents;
+    let handle = 999;
+    let event = ProtocolEvent::UserGetConnectionDiagnostics { command_id: 100 };
     let now = Instant::now();
 
-    endpoint.handle_protocol_event(handle, 100, event, 0.0, now);
+    endpoint.handle_protocol_event(handle, Some(100), event, 0.0, now);
 
     assert!(matches!(
-        endpoint.poll_transport_event(),
-        Some(TransportEvent::CommandFailed {
-            command_id: 100,
-            error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
-            ..
-        })
+        drain_transport_events(&mut endpoint).as_slice(),
+        [TransportEvent::ConnectionEffects {
+            effects,
+            handle: event_handle,
+        }] if *event_handle == handle
+            && matches!(
+                effects.as_slice(),
+                [Effect::ReturnUserCommand { command_id: 100 }]
+            )
     ));
+}
+
+#[test]
+fn test_handle_protocol_event_with_invalid_handle_without_command_reports_nothing() {
+    let mut endpoint = create_test_client_endpoint();
+    let handle = 999;
+    let event = ProtocolEvent::UserCancelCreateSessionCommand { command_id: 100 };
+    let now = Instant::now();
+
+    endpoint.handle_protocol_event(handle, None, event, 0.0, now);
+
+    assert!(endpoint.poll_transport_event().is_none());
 }
 
 #[test]
@@ -947,14 +1108,13 @@ fn test_handle_protocol_event_yielding_effects_collects_properly() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = endpoint.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
     let event = ProtocolEvent::UserGetConnectionDiagnostics { command_id: 100 };
 
-    endpoint.handle_protocol_event(handle, 100, event, 0.0, now);
+    endpoint.handle_protocol_event(handle, Some(100), event, 0.0, now);
 
     assert!(matches!(
         endpoint.poll_transport_event(),
@@ -978,12 +1138,11 @@ fn test_handle_timeout_closed_attempt_reports_command_failed() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = endpoint.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
-    assert!(endpoint.poll_transmit(usize::MAX, now).is_some());
+    assert!(endpoint.poll_transmit(usize::MAX, 0.0, now).is_some());
 
     endpoint.handle_timeout(120.0, now + Duration::from_mins(2));
 
@@ -996,10 +1155,12 @@ fn test_handle_timeout_closed_attempt_reports_command_failed() {
             },
             TransportEvent::CommandFailed {
                 command_id: 1,
-                error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                error: CommandError::ConnectionTerminated { error: Some(error) },
                 reason,
             }
-        ] if *event_handle == handle && reason == "quic_connection open failed"
+        ] if *event_handle == handle
+            && error.termination == ConnectionTermination::IdleTimeout
+            && reason == "wt_connection establish failed"
     ));
     assert!(endpoint.create_connection_commands.is_empty());
 }
@@ -1007,7 +1168,7 @@ fn test_handle_timeout_closed_attempt_reports_command_failed() {
 #[test]
 fn test_handle_timeout_exceeding_max_connections_postpones_connection_attempt() {
     let mut endpoint = create_test_client_endpoint();
-    endpoint.base_config.max_connections = 1;
+    endpoint.base_configuration.max_connections = 1;
     let remote_address1 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
     let remote_address2 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 444);
     let connection_attempt_delay = Duration::from_secs_f64(0.25);
@@ -1041,14 +1202,13 @@ fn test_handle_timeout_removes_drained_connection() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = endpoint.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
     endpoint.handle_protocol_event(
         handle,
-        2,
+        Some(2),
         ProtocolEvent::UserCloseConnection {
             command_id: 2,
             error_code: 0,
@@ -1061,6 +1221,7 @@ fn test_handle_timeout_removes_drained_connection() {
     endpoint.handle_timeout(60.0, now + Duration::from_mins(1));
 
     assert!(endpoint.connections.is_empty());
+    assert!(endpoint.handles.is_empty());
 }
 
 #[test]
@@ -1077,8 +1238,7 @@ fn test_handle_timeout_reports_connection_effects() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = client.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = client.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -1103,7 +1263,7 @@ fn test_handle_timeout_reports_connection_effects() {
                 effect,
                 Effect::EmitConnectionEvent {
                     event: ConnectionEvent::Closed {
-                        error_code: ERR_LIB_CONNECTION_STATE_ERROR,
+                        termination: ConnectionTermination::IdleTimeout,
                         ..
                     },
                     ..
@@ -1177,30 +1337,39 @@ fn test_interleave_addresses_alternates_address_families(
     assert_eq!(interleaved_addresses, expected_addresses);
 }
 
+#[test]
+fn test_local_addresses_returns_given_addresses() {
+    let endpoint = create_test_client_endpoint();
+
+    let local_addresses = endpoint.local_addresses();
+
+    assert_eq!(local_addresses, mock_local_addresses());
+}
+
 #[rstest]
 #[case::invalid_cafile(
-    RustClientConfig {
+    RustClientConfiguration {
         cafile: Some(PathBuf::from("/non/existent/ca.pem")),
         verify_server_certificate: true,
-        ..mock_client_config()
+        ..mock_client_configuration()
     },
     ErrorKind::NotFound
 )]
 #[case::invalid_max_udp_payload_size(
-    RustClientConfig {
-        base: RustBaseConfig {
+    RustClientConfiguration {
+        base: RustBaseConfiguration {
             max_udp_payload_size: 0,
-            ..mock_base_config()
+            ..mock_base_configuration()
         },
-        ..mock_client_config()
+        ..mock_client_configuration()
     },
     ErrorKind::InvalidInput
 )]
-fn test_new_client_with_invalid_config_returns_error(
-    #[case] config: RustClientConfig,
+fn test_new_client_with_invalid_configuration_returns_error(
+    #[case] configuration: RustClientConfiguration,
     #[case] expected_kind: ErrorKind,
 ) {
-    let result = TransportEndpoint::new_client(config, mock_local_addresses(), false);
+    let result = TransportEndpoint::new_client(configuration, mock_local_addresses(), false);
 
     assert!(matches!(result, Err(e) if e.kind() == expected_kind));
 }
@@ -1214,27 +1383,27 @@ fn test_new_server_enables_early_events() {
 
 #[rstest]
 #[case::invalid_certfile(
-    RustServerConfig {
+    RustServerConfiguration {
         certfile: PathBuf::from("/non/existent/cert.pem"),
-        ..mock_server_config()
+        ..mock_server_configuration()
     },
     ErrorKind::NotFound
 )]
 #[case::invalid_max_udp_payload_size(
-    RustServerConfig {
-        base: RustBaseConfig {
+    RustServerConfiguration {
+        base: RustBaseConfiguration {
             max_udp_payload_size: 0,
-            ..mock_base_config()
+            ..mock_base_configuration()
         },
-        ..mock_server_config()
+        ..mock_server_configuration()
     },
     ErrorKind::InvalidInput
 )]
-fn test_new_server_with_invalid_config_returns_error(
-    #[case] config: RustServerConfig,
+fn test_new_server_with_invalid_configuration_returns_error(
+    #[case] configuration: RustServerConfiguration,
     #[case] expected_kind: ErrorKind,
 ) {
-    let result = TransportEndpoint::new_server(config, mock_local_addresses(), false);
+    let result = TransportEndpoint::new_server(configuration, mock_local_addresses(), false);
 
     assert!(matches!(result, Err(e) if e.kind() == expected_kind));
 }
@@ -1260,7 +1429,7 @@ fn test_poll_timeout_with_multiple_connections_returns_minimum() {
         now,
     );
     assert!(matches!(
-        endpoint.poll_transmit(usize::MAX, now),
+        endpoint.poll_transmit(usize::MAX, 0.0, now),
         Some(transmit) if transmit.destination == remote_address1
     ));
     let Some(first_timeout) = endpoint.poll_timeout() else {
@@ -1268,7 +1437,7 @@ fn test_poll_timeout_with_multiple_connections_returns_minimum() {
         unreachable!()
     };
     assert!(matches!(
-        endpoint.poll_transmit(usize::MAX, now + Duration::from_millis(100)),
+        endpoint.poll_transmit(usize::MAX, 0.0, now + Duration::from_millis(100)),
         Some(transmit) if transmit.destination == remote_address2
     ));
 
@@ -1316,15 +1485,19 @@ fn test_poll_transmit_sends_mtu_probe_unless_may_fragment(
     #[case] is_client: bool,
     #[case] may_fragment: bool,
 ) {
-    let Ok(mut client) =
-        TransportEndpoint::new_client(mock_client_config(), mock_local_addresses(), may_fragment)
-    else {
+    let Ok(mut client) = TransportEndpoint::new_client(
+        mock_client_configuration(),
+        mock_local_addresses(),
+        may_fragment,
+    ) else {
         assert_eq!("ok", "err");
         unreachable!()
     };
-    let Ok(mut server) =
-        TransportEndpoint::new_server(mock_server_config(), mock_local_addresses(), may_fragment)
-    else {
+    let Ok(mut server) = TransportEndpoint::new_server(
+        mock_server_configuration(),
+        mock_local_addresses(),
+        may_fragment,
+    ) else {
         assert_eq!("ok", "err");
         unreachable!()
     };
@@ -1347,7 +1520,7 @@ fn test_poll_transmit_sends_mtu_probe_unless_may_fragment(
 
     loop {
         let mut is_delivered = false;
-        while let Some(transmit) = source.poll_transmit(1, now) {
+        while let Some(transmit) = source.poll_transmit(1, 0.0, now) {
             let payload = source
                 .transmit_workspace()
                 .get(..transmit.size)
@@ -1374,11 +1547,58 @@ fn test_poll_transmit_sends_mtu_probe_unless_may_fragment(
 }
 
 #[test]
+fn test_poll_transmit_terminated_connection_reports_command_failed() {
+    let mut endpoint = create_test_client_endpoint();
+    let remote_address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+    let now = Instant::now();
+    let token_store = QuicTokenMemoryCache::default();
+    token_store.insert("localhost", Bytes::from_static(&[0; 1200]));
+    let Some((configuration, _)) = &mut endpoint.client_configuration else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+    configuration.token_store(Arc::new(token_store));
+    endpoint.create_connection(
+        1,
+        "localhost".to_owned(),
+        vec![remote_address],
+        "localhost".to_owned(),
+        now,
+    );
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
+        assert_eq!("some", "none");
+        unreachable!()
+    };
+
+    let transmit = endpoint.poll_transmit(usize::MAX, 0.0, now);
+
+    assert!(transmit.is_none());
+    assert!(matches!(
+        drain_transport_events(&mut endpoint).as_slice(),
+        [
+            TransportEvent::ConnectionEffects {
+                handle: event_handle,
+                ..
+            },
+            TransportEvent::CommandFailed {
+                command_id: 1,
+                error: CommandError::ConnectionTerminated { error: Some(error) },
+                reason,
+            }
+        ] if *event_handle == handle
+            && error.termination == ConnectionTermination::LocalClose
+            && reason == "wt_connection establish failed"
+    ));
+    assert!(endpoint.connections.is_empty());
+    assert!(endpoint.handles.is_empty());
+}
+
+#[test]
 fn test_poll_transmit_with_no_connections_returns_none() {
     let mut endpoint = create_test_client_endpoint();
     let now = Instant::now();
 
-    let transmit = endpoint.poll_transmit(usize::MAX, now);
+    let transmit = endpoint.poll_transmit(usize::MAX, 0.0, now);
 
     assert!(transmit.is_none());
 }
@@ -1395,18 +1615,17 @@ fn test_routing_with_active_connection() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = endpoint.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
     let event = ProtocolEvent::InternalPruneEarlyEvents;
     let future_time = now + Duration::from_secs_f64(60.0);
 
-    endpoint.handle_protocol_event(handle, 100, event, 0.0, now);
+    endpoint.handle_protocol_event(handle, None, event, 0.0, now);
     let earliest_timeout = endpoint.poll_timeout();
     endpoint.handle_timeout(60.0, future_time);
-    let transmit = endpoint.poll_transmit(usize::MAX, now);
+    let transmit = endpoint.poll_transmit(usize::MAX, 0.0, now);
     assert!(endpoint.poll_transport_event().is_none());
     assert!(earliest_timeout.is_none());
     assert!(transmit.is_some());
@@ -1425,8 +1644,7 @@ fn test_shutdown_closes_connections_through_protocol_core() {
         "localhost".to_owned(),
         now,
     );
-    let Some(TransportEvent::ConnectionSpawned { handle, .. }) = endpoint.poll_transport_event()
-    else {
+    let Some(TransportEvent::ConnectionSpawned { handle }) = endpoint.poll_transport_event() else {
         assert_eq!("some", "none");
         unreachable!()
     };
@@ -1440,20 +1658,20 @@ fn test_shutdown_closes_connections_through_protocol_core() {
         [
             TransportEvent::CommandFailed {
                 command_id: 1,
-                error_code: Some(ERR_LIB_CONNECTION_STATE_ERROR),
+                error: CommandError::ConnectionTerminated { error: None },
                 reason,
             },
             TransportEvent::ConnectionEffects {
                 effects,
                 handle: event_handle,
             }
-        ] if reason == "quic_connection open failed"
+        ] if reason == "wt_connection establish failed"
             && *event_handle == handle
             && matches!(
                 effects.as_slice(),
                 [Effect::EmitConnectionEvent {
                     event: ConnectionEvent::Closed {
-                        error_code: ERR_H3_NO_ERROR,
+                        h3_error_code: Some(ERR_H3_GREASE | ERR_H3_NO_ERROR),
                         ..
                     },
                     ..

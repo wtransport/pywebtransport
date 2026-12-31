@@ -1,451 +1,419 @@
 //! QPACK codec.
 
-use std::cmp;
-use std::ffi::{c_char, c_int, c_void};
-use std::marker::PhantomPinned;
-use std::mem::{self, MaybeUninit};
-use std::pin::Pin;
-use std::ptr;
-use std::slice;
+use std::io::Cursor;
 
-use bytes::Bytes;
-use tracing::debug;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::common::types::{Headers, StreamId};
-use crate::protocol::qpack::bindings::{
-    lsqpack_dec, lsqpack_dec_hset_if, lsqpack_enc, lsqpack_enc_status, lsqpack_read_header_status,
-    lsxpack_header,
+use crate::common::types::Headers;
+use crate::protocol::utilities;
+
+const QPACK_HUFFMAN_DECODE_TABLE: [(u32, u64, &[u8]); 21] = [
+    (5, 0x0, b"012aceiost"),
+    (6, 0x14, b" %-./3456789=A_bdfghlmnpru"),
+    (7, 0x5C, b":BCDEFGHIJKLMNOPQRSTUVWYjkqvwxyz"),
+    (8, 0xF8, b"&*,;XZ"),
+    (10, 0x3F8, b"!\"()?"),
+    (11, 0x7FA, b"'+|"),
+    (12, 0xFFA, b"#>"),
+    (13, 0x1FF8, b"\0$@[]~"),
+    (14, 0x3FFC, b"^}"),
+    (15, 0x7FFC, b"<`{"),
+    (19, 0x7_FFF0, b"\\\xC3\xD0"),
+    (20, 0xF_FFE6, b"\x80\x82\x83\xA2\xB8\xC2\xE0\xE2"),
+    (21, 0x1F_FFDC, b"\x99\xA1\xA7\xAC\xB0\xB1\xB3\xD1\xD8\xD9\xE3\xE5\xE6"),
+    (22, 0x3F_FFD2, b"\x81\x84\x85\x86\x88\x92\x9A\x9C\xA0\xA3\xA4\xA9\xAA\xAD\xB2\xB5\xB9\xBA\xBB\xBD\xBE\xC4\xC6\xE4\xE8\xE9"),
+    (23, 0x7F_FFD8, b"\x01\x87\x89\x8A\x8B\x8C\x8D\x8F\x93\x95\x96\x97\x98\x9B\x9D\x9E\xA5\xA6\xA8\xAE\xAF\xB4\xB6\xB7\xBC\xBF\xC5\xE7\xEF"),
+    (24, 0xFF_FFEA, b"\t\x8E\x90\x91\x94\x9F\xAB\xCE\xD7\xE1\xEC\xED"),
+    (25, 0x1FF_FFEC, b"\xC7\xCF\xEA\xEB"),
+    (26, 0x3FF_FFE0, b"\xC0\xC1\xC8\xC9\xCA\xCD\xD2\xD5\xDA\xDB\xEE\xF0\xF2\xF3\xFF"),
+    (27, 0x7FF_FFDE, b"\xCB\xCC\xD3\xD4\xD6\xDD\xDE\xDF\xF1\xF4\xF5\xF6\xF7\xF8\xFA\xFB\xFC\xFD\xFE"),
+    (28, 0xFFF_FFE2, b"\x02\x03\x04\x05\x06\x07\x08\x0B\x0C\x0E\x0F\x10\x11\x12\x13\x14\x15\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x7F\xDC\xF9"),
+    (30, 0x3FFF_FFFC, b"\n\r\x16"),
+];
+const QPACK_HUFFMAN_ENCODE_TABLE: [(u32, u64); 256] = {
+    let mut table = [(0, 0); 256];
+    let mut rows = QPACK_HUFFMAN_DECODE_TABLE.as_slice();
+
+    while let [(code_bits, first_code, symbols), remaining_rows @ ..] = rows {
+        let mut code = *first_code;
+        let mut symbols = *symbols;
+
+        while let [symbol, remaining_symbols @ ..] = symbols {
+            if let (_, [entry, ..]) = table.split_at_mut(*symbol as usize) {
+                *entry = (*code_bits, code);
+            }
+            code += 1;
+            symbols = remaining_symbols;
+        }
+
+        rows = remaining_rows;
+    }
+
+    table
 };
-use crate::protocol::utils;
-
-mod bindings {
-    #![allow(warnings, clippy::all, clippy::pedantic, clippy::restriction)]
-    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
-}
-
-const FIELD_LINE_BUFFER_CAPACITY: usize = 4096;
-const FIELD_LINE_REPRESENTATION_BUFFER_CAPACITY: usize = 4096;
-const FIELD_LINE_REPRESENTATION_OVERHEAD_SIZE: usize = 256;
-
-pub(super) struct Decoder {
-    inner: Pin<Box<InnerDecoder>>,
-}
-
-impl Decoder {
-    pub(super) fn new() -> Self {
-        let mut decoder = Self {
-            inner: Box::pin(InnerDecoder {
-                _pin: PhantomPinned,
-                decoder: unsafe { MaybeUninit::zeroed().assume_init() },
-                header_set_interface: lsqpack_dec_hset_if {
-                    dhi_unblocked: None,
-                    dhi_prepare_decode: Some(dhi_prepare_decode),
-                    dhi_process_header: Some(dhi_process_header),
-                },
-            }),
-        };
-
-        let inner = unsafe { decoder.inner.as_mut().get_unchecked_mut() };
-
-        unsafe {
-            bindings::lsqpack_dec_init(
-                &raw mut inner.decoder,
-                ptr::null_mut(),
-                0,
-                0,
-                &raw const inner.header_set_interface,
-                0,
-            );
-        }
-
-        decoder
-    }
-
-    pub(super) fn decode(
-        &mut self,
-        stream_id: StreamId,
-        data: &[u8],
-        max_field_section_size: u64,
-    ) -> Result<Headers, QpackError> {
-        let inner = unsafe { self.inner.as_mut().get_unchecked_mut() };
-
-        let mut context = HeaderBlockContext {
-            error: None,
-            field_section_size: 0,
-            header: unsafe { MaybeUninit::zeroed().assume_init() },
-            header_buffer: Vec::with_capacity(FIELD_LINE_BUFFER_CAPACITY),
-            headers: Headers::new(),
-            max_field_section_size,
-        };
-        let mut cursor = data.as_ptr();
-
-        // SAFETY: The decoder releases the context on return because a complete block never suspends without a dynamic table.
-        let status = unsafe {
-            bindings::lsqpack_dec_header_in(
-                &raw mut inner.decoder,
-                (&raw mut context).cast::<c_void>(),
-                stream_id,
-                data.len(),
-                &raw mut cursor,
-                data.len(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-
-        if let Some(e) = context.error {
-            return Err(e);
-        }
-
-        if status != lsqpack_read_header_status::LQRHS_DONE {
-            return Err(QpackError::DecoderError);
-        }
-
-        Ok(context.headers)
-    }
-
-    pub(super) fn feed_encoder(&mut self, data: &[u8]) -> Result<(), QpackError> {
-        let inner = unsafe { self.inner.as_mut().get_unchecked_mut() };
-
-        let result = unsafe {
-            bindings::lsqpack_dec_enc_in(&raw mut inner.decoder, data.as_ptr(), data.len())
-        };
-
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(QpackError::DecoderError)
-        }
-    }
-}
-
-unsafe impl Send for Decoder {}
-
-pub(super) struct Encoder {
-    inner: Pin<Box<InnerEncoder>>,
-}
-
-impl Encoder {
-    pub(super) fn new() -> Self {
-        let mut encoder = Self {
-            inner: Box::pin(InnerEncoder {
-                _pin: PhantomPinned,
-                encoder: unsafe { MaybeUninit::zeroed().assume_init() },
-                header_buffer: Vec::new(),
-            }),
-        };
-
-        let inner = unsafe { encoder.inner.as_mut().get_unchecked_mut() };
-
-        unsafe {
-            bindings::lsqpack_enc_preinit(&raw mut inner.encoder, ptr::null_mut());
-        }
-
-        encoder
-    }
-
-    pub(super) fn encode(
-        &mut self,
-        stream_id: StreamId,
-        headers: &Headers,
-    ) -> Result<Vec<u8>, QpackError> {
-        let mut qpack_headers = Vec::with_capacity(headers.len());
-        for (key, value) in headers {
-            qpack_headers.push(Header::new(key, value)?);
-        }
-
-        let mut lsxpack_headers = Vec::with_capacity(qpack_headers.len());
-        for header in &mut qpack_headers {
-            lsxpack_headers.push(header.create_lsxpack_header());
-        }
-
-        let inner = unsafe { self.inner.as_mut().get_unchecked_mut() };
-
-        if unsafe { bindings::lsqpack_enc_start_header(&raw mut inner.encoder, stream_id, 0) } != 0
-        {
-            return Err(QpackError::EncoderError);
-        }
-
-        inner.header_buffer.clear();
-        inner
-            .header_buffer
-            .reserve(FIELD_LINE_REPRESENTATION_BUFFER_CAPACITY);
-
-        for header in &mut lsxpack_headers {
-            inner.encode_single_header(header)?;
-        }
-
-        let max_prefix_size =
-            unsafe { bindings::lsqpack_enc_header_block_prefix_size(&raw const inner.encoder) };
-        let mut final_header_block =
-            Vec::with_capacity(max_prefix_size + inner.header_buffer.len());
-
-        let result = unsafe {
-            bindings::lsqpack_enc_end_header(
-                &raw mut inner.encoder,
-                final_header_block.as_mut_ptr(),
-                max_prefix_size,
-                ptr::null_mut(),
-            )
-        };
-
-        let prefix_length = match usize::try_from(result) {
-            Ok(prefix_length) if prefix_length > 0 => prefix_length,
-            _ => return Err(QpackError::EncoderError),
-        };
-
-        // SAFETY: FFI execution and contiguous non-overlapping copy strictly initialize the extended length.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                inner.header_buffer.as_ptr(),
-                final_header_block.as_mut_ptr().add(prefix_length),
-                inner.header_buffer.len(),
-            );
-            final_header_block.set_len(prefix_length + inner.header_buffer.len());
-        }
-
-        Ok(final_header_block)
-    }
-
-    pub(super) fn feed_decoder(&mut self, data: &[u8]) -> Result<(), QpackError> {
-        let inner = unsafe { self.inner.as_mut().get_unchecked_mut() };
-
-        let result = unsafe {
-            bindings::lsqpack_enc_decoder_in(&raw mut inner.encoder, data.as_ptr(), data.len())
-        };
-
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(QpackError::EncoderError)
-        }
-    }
-}
-
-unsafe impl Send for Encoder {}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum QpackError {
-    DecoderError,
-    EncoderError,
-    FieldSectionTooLarge,
-    HeaderTooLong,
-}
+const QPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = [
+    (b":authority", b""),
+    (b":path", b"/"),
+    (b"age", b"0"),
+    (b"content-disposition", b""),
+    (b"content-length", b"0"),
+    (b"cookie", b""),
+    (b"date", b""),
+    (b"etag", b""),
+    (b"if-modified-since", b""),
+    (b"if-none-match", b""),
+    (b"last-modified", b""),
+    (b"link", b""),
+    (b"location", b""),
+    (b"referer", b""),
+    (b"set-cookie", b""),
+    (b":method", b"CONNECT"),
+    (b":method", b"DELETE"),
+    (b":method", b"GET"),
+    (b":method", b"HEAD"),
+    (b":method", b"OPTIONS"),
+    (b":method", b"POST"),
+    (b":method", b"PUT"),
+    (b":scheme", b"http"),
+    (b":scheme", b"https"),
+    (b":status", b"103"),
+    (b":status", b"200"),
+    (b":status", b"304"),
+    (b":status", b"404"),
+    (b":status", b"503"),
+    (b"accept", b"*/*"),
+    (b"accept", b"application/dns-message"),
+    (b"accept-encoding", b"gzip, deflate, br"),
+    (b"accept-ranges", b"bytes"),
+    (b"access-control-allow-headers", b"cache-control"),
+    (b"access-control-allow-headers", b"content-type"),
+    (b"access-control-allow-origin", b"*"),
+    (b"cache-control", b"max-age=0"),
+    (b"cache-control", b"max-age=2592000"),
+    (b"cache-control", b"max-age=604800"),
+    (b"cache-control", b"no-cache"),
+    (b"cache-control", b"no-store"),
+    (b"cache-control", b"public, max-age=31536000"),
+    (b"content-encoding", b"br"),
+    (b"content-encoding", b"gzip"),
+    (b"content-type", b"application/dns-message"),
+    (b"content-type", b"application/javascript"),
+    (b"content-type", b"application/json"),
+    (b"content-type", b"application/x-www-form-urlencoded"),
+    (b"content-type", b"image/gif"),
+    (b"content-type", b"image/jpeg"),
+    (b"content-type", b"image/png"),
+    (b"content-type", b"text/css"),
+    (b"content-type", b"text/html; charset=utf-8"),
+    (b"content-type", b"text/plain"),
+    (b"content-type", b"text/plain;charset=utf-8"),
+    (b"range", b"bytes=0-"),
+    (b"strict-transport-security", b"max-age=31536000"),
+    (
+        b"strict-transport-security",
+        b"max-age=31536000; includesubdomains",
+    ),
+    (
+        b"strict-transport-security",
+        b"max-age=31536000; includesubdomains; preload",
+    ),
+    (b"vary", b"accept-encoding"),
+    (b"vary", b"origin"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-xss-protection", b"1; mode=block"),
+    (b":status", b"100"),
+    (b":status", b"204"),
+    (b":status", b"206"),
+    (b":status", b"302"),
+    (b":status", b"400"),
+    (b":status", b"403"),
+    (b":status", b"421"),
+    (b":status", b"425"),
+    (b":status", b"500"),
+    (b"accept-language", b""),
+    (b"access-control-allow-credentials", b"FALSE"),
+    (b"access-control-allow-credentials", b"TRUE"),
+    (b"access-control-allow-headers", b"*"),
+    (b"access-control-allow-methods", b"get"),
+    (b"access-control-allow-methods", b"get, post, options"),
+    (b"access-control-allow-methods", b"options"),
+    (b"access-control-expose-headers", b"content-length"),
+    (b"access-control-request-headers", b"content-type"),
+    (b"access-control-request-method", b"get"),
+    (b"access-control-request-method", b"post"),
+    (b"alt-svc", b"clear"),
+    (b"authorization", b""),
+    (
+        b"content-security-policy",
+        b"script-src 'none'; object-src 'none'; base-uri 'none'",
+    ),
+    (b"early-data", b"1"),
+    (b"expect-ct", b""),
+    (b"forwarded", b""),
+    (b"if-range", b""),
+    (b"origin", b""),
+    (b"purpose", b"prefetch"),
+    (b"server", b""),
+    (b"timing-allow-origin", b"*"),
+    (b"upgrade-insecure-requests", b"1"),
+    (b"user-agent", b""),
+    (b"x-forwarded-for", b""),
+    (b"x-frame-options", b"deny"),
+    (b"x-frame-options", b"sameorigin"),
+];
 
 #[derive(Debug)]
-struct Header {
-    buffer: Vec<u8>,
-    name_length: u16,
-    value_length: u16,
+pub(super) enum QpackError {
+    FieldSectionTooLarge,
+    IntegerTooLarge,
+    Invalid,
 }
 
-impl Header {
-    fn new<N, V>(name: N, value: V) -> Result<Self, QpackError>
-    where
-        N: AsRef<[u8]>,
-        V: AsRef<[u8]>,
-    {
-        let name = name.as_ref();
-        let value = value.as_ref();
-
-        let name_length = name.len().try_into().map_err(|e| {
-            debug!(
-                "qpack_field_name convert failed actual={} expected=u16 err={e:?}",
-                name.len()
-            );
-            QpackError::HeaderTooLong
-        })?;
-        let value_length = value.len().try_into().map_err(|e| {
-            debug!(
-                "qpack_field_value convert failed actual={} expected=u16 err={e:?}",
-                value.len()
-            );
-            QpackError::HeaderTooLong
-        })?;
-
-        let mut buffer = Vec::with_capacity(name.len() + value.len());
-        buffer.extend_from_slice(name);
-        buffer.extend_from_slice(value);
-
-        Ok(Self {
-            buffer,
-            name_length,
-            value_length,
-        })
-    }
-
-    fn create_lsxpack_header(&mut self) -> lsxpack_header {
-        let mut header: lsxpack_header = unsafe { MaybeUninit::zeroed().assume_init() };
-
-        header.buf = self.buffer.as_mut_ptr().cast::<c_char>();
-        header.name_len = self.name_length;
-        header.name_offset = 0;
-        header.val_len = self.value_length;
-        header.val_offset = i32::from(self.name_length);
-
-        header
-    }
-}
-
-struct HeaderBlockContext {
-    error: Option<QpackError>,
-    field_section_size: u64,
-    header: lsxpack_header,
-    header_buffer: Vec<u8>,
-    headers: Headers,
+pub(super) fn decode_field_section(
+    data: &[u8],
     max_field_section_size: u64,
-}
-
-struct InnerDecoder {
-    _pin: PhantomPinned,
-    decoder: lsqpack_dec,
-    header_set_interface: lsqpack_dec_hset_if,
-}
-
-impl Drop for InnerDecoder {
-    fn drop(&mut self) {
-        // SAFETY: lsqpack_dec_cleanup exclusively frees decoder-internal memory and invokes no callbacks.
-        unsafe { bindings::lsqpack_dec_cleanup(&raw mut self.decoder) };
+) -> Result<Headers, QpackError> {
+    if !matches!(data, [0x00, 0x00..=0x7F, ..]) {
+        return Err(QpackError::Invalid);
     }
-}
 
-struct InnerEncoder {
-    _pin: PhantomPinned,
-    encoder: lsqpack_enc,
-    header_buffer: Vec<u8>,
-}
+    let mut cursor = Cursor::new(data);
+    let mut field_section_size = 0;
+    let mut headers = Headers::new();
 
-impl InnerEncoder {
-    fn encode_single_header(&mut self, header: &mut lsxpack_header) -> Result<(), QpackError> {
-        let header_offset = self.header_buffer.len();
-        self.header_buffer.reserve(
-            usize::from(header.name_len)
-                + usize::from(header.val_len)
-                + FIELD_LINE_REPRESENTATION_OVERHEAD_SIZE,
-        );
+    cursor.advance(1);
+    read_integer(&mut cursor, 7)?.ok_or(QpackError::Invalid)?;
 
-        let mut encoder_written = 0;
-        let mut header_written = self.header_buffer.capacity() - header_offset;
-        let header_cursor = unsafe { self.header_buffer.as_mut_ptr().add(header_offset) };
+    while let Some(&byte) = cursor.chunk().first() {
+        let (key, value) = match byte {
+            0x20..=0x3F => (read_string(&mut cursor, 4)?, read_string(&mut cursor, 8)?),
+            0x50..=0x5F | 0x70..=0x7F => {
+                let index = read_integer(&mut cursor, 4)?.ok_or(QpackError::Invalid)?;
+                let &(key, _) = QPACK_STATIC_TABLE
+                    .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    .ok_or(QpackError::Invalid)?;
 
-        // SAFETY: The encoder never writes to the zero-length encoder stream buffer without a dynamic table.
-        let status = unsafe {
-            bindings::lsqpack_enc_encode(
-                &raw mut self.encoder,
-                header_cursor,
-                &raw mut encoder_written,
-                header_cursor,
-                &raw mut header_written,
-                header,
-                0,
-            )
+                (Bytes::from_static(key), read_string(&mut cursor, 8)?)
+            }
+            0xC0..=0xFF => {
+                let index = read_integer(&mut cursor, 6)?.ok_or(QpackError::Invalid)?;
+                let &(key, value) = QPACK_STATIC_TABLE
+                    .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    .ok_or(QpackError::Invalid)?;
+
+                (Bytes::from_static(key), Bytes::from_static(value))
+            }
+            _ => return Err(QpackError::Invalid),
         };
 
-        if status != lsqpack_enc_status::LQES_OK {
-            return Err(QpackError::EncoderError);
+        field_section_size += utilities::field_size(&key, &value);
+        if field_section_size > max_field_section_size {
+            return Err(QpackError::FieldSectionTooLarge);
         }
 
-        // SAFETY: FFI contract guarantees header_written bytes are initialized upon LQES_OK.
-        unsafe {
-            self.header_buffer.set_len(header_offset + header_written);
+        headers.push((key, value));
+    }
+
+    Ok(headers)
+}
+
+pub(super) fn discard_decoder_instructions(buffer: &mut BytesMut) -> Result<(), QpackError> {
+    while let Some(&byte) = buffer.first() {
+        if !matches!(byte, 0x40..=0x7F) {
+            return Err(QpackError::Invalid);
         }
 
-        Ok(())
+        let mut cursor = Cursor::new(&buffer[..]);
+        if read_integer(&mut cursor, 6)?.is_none() {
+            break;
+        }
+
+        let instruction_length = buffer.len() - cursor.remaining();
+        buffer.advance(instruction_length);
+    }
+
+    Ok(())
+}
+
+pub(super) fn discard_encoder_instructions(buffer: &mut BytesMut) -> Result<(), QpackError> {
+    if buffer.iter().any(|&byte| byte != 0x20) {
+        return Err(QpackError::Invalid);
+    }
+
+    buffer.clear();
+
+    Ok(())
+}
+
+pub(super) fn encode_field_section(headers: &Headers) -> Bytes {
+    let mut buffer = BytesMut::from(&[0x00, 0x00][..]);
+
+    for (key, value) in headers {
+        let mut entries = QPACK_STATIC_TABLE
+            .iter()
+            .zip(0..)
+            .filter(|((static_key, _), _)| key == static_key)
+            .peekable();
+        let name_index = entries.peek().map(|&(_, index)| index);
+        let entry_index = entries
+            .find(|((_, static_value), _)| value == static_value)
+            .map(|(_, index)| index);
+
+        if let Some(index) = entry_index {
+            write_integer(&mut buffer, index, 0xC0, 6);
+        } else if let Some(index) = name_index {
+            write_integer(&mut buffer, index, 0x50, 4);
+            write_string(&mut buffer, value, 0x00, 8);
+        } else {
+            write_string(&mut buffer, key, 0x20, 4);
+            write_string(&mut buffer, value, 0x00, 8);
+        }
+    }
+
+    buffer.freeze()
+}
+
+fn decode_huffman(data: &[u8]) -> Option<Bytes> {
+    let mut string = BytesMut::with_capacity(data.len());
+    let mut bytes = data.iter();
+    let mut bit_buffer = 0;
+    let mut buffered_bits = 0;
+
+    loop {
+        while buffered_bits + 8 < u64::BITS
+            && let Some(&byte) = bytes.next()
+        {
+            buffered_bits += 8;
+            bit_buffer |= u64::from(byte) << (u64::BITS - buffered_bits);
+        }
+
+        let padded_buffer = bit_buffer | (u64::MAX >> buffered_bits);
+        let mut rows = QPACK_HUFFMAN_DECODE_TABLE.iter();
+        let code = rows.find_map(|&(code_bits, first_code, symbols)| {
+            let offset = (padded_buffer >> (u64::BITS - code_bits)) - first_code;
+            let &symbol = symbols.get(usize::try_from(offset).unwrap_or(usize::MAX))?;
+
+            Some((code_bits, symbol))
+        });
+
+        match code {
+            None if buffered_bits < 8 => return Some(string.freeze()),
+            Some((code_bits, symbol)) if code_bits <= buffered_bits => {
+                string.put_u8(symbol);
+                bit_buffer <<= code_bits;
+                buffered_bits -= code_bits;
+            }
+            _ => return None,
+        }
     }
 }
 
-impl Drop for InnerEncoder {
-    fn drop(&mut self) {
-        // SAFETY: lsqpack_enc_cleanup exclusively frees encoder-internal memory and invokes no callbacks.
-        unsafe { bindings::lsqpack_enc_cleanup(&raw mut self.encoder) };
+fn encode_huffman(string: &[u8]) -> BytesMut {
+    let mut data = BytesMut::with_capacity(string.len());
+    let mut bit_buffer = 0;
+    let mut buffered_bits = 0;
+
+    let codes = string
+        .iter()
+        .filter_map(|&symbol| QPACK_HUFFMAN_ENCODE_TABLE.get(usize::from(symbol)));
+
+    for &(code_bits, code) in codes {
+        bit_buffer = (bit_buffer << code_bits) | code;
+        buffered_bits += code_bits;
+
+        if buffered_bits >= u32::BITS {
+            buffered_bits -= u32::BITS;
+            data.put_uint(bit_buffer >> buffered_bits, size_of::<u32>());
+        }
     }
+
+    let padding_bits = buffered_bits.next_multiple_of(8) - buffered_bits;
+    data.put_uint(
+        (bit_buffer << padding_bits) | ((1 << padding_bits) - 1),
+        buffered_bits.div_ceil(8) as usize,
+    );
+
+    data
 }
 
-unsafe extern "C" fn dhi_prepare_decode(
-    hblock_ctx: *mut c_void,
-    header: *mut lsxpack_header,
-    space: usize,
-) -> *mut lsxpack_header {
-    let hblock_ctx = unsafe { &mut *hblock_ctx.cast::<HeaderBlockContext>() };
+fn read_integer(cursor: &mut Cursor<&[u8]>, prefix_bits: u32) -> Result<Option<u64>, QpackError> {
+    let mask = (1 << prefix_bits) - 1;
+    let Ok(byte) = cursor.try_get_u8() else {
+        return Ok(None);
+    };
+    let mut value = u64::from(byte) & mask;
 
-    let used_length = if header.is_null() {
-        hblock_ctx.header = unsafe { mem::zeroed() };
-        0
+    if value < mask {
+        return Ok(Some(value));
+    }
+
+    for shift in (0..62).step_by(7) {
+        let Ok(byte) = cursor.try_get_u8() else {
+            return Ok(None);
+        };
+
+        value += u64::from(byte & 0x7F) << shift;
+        if byte < 0x80 {
+            return Ok(Some(value));
+        }
+    }
+
+    Err(QpackError::IntegerTooLarge)
+}
+
+fn read_string(cursor: &mut Cursor<&[u8]>, prefix_bits: u32) -> Result<Bytes, QpackError> {
+    let is_huffman = cursor
+        .chunk()
+        .first()
+        .is_some_and(|byte| byte & (1 << (prefix_bits - 1)) != 0);
+    let length = read_integer(cursor, prefix_bits - 1)?.ok_or(QpackError::Invalid)?;
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    let data = cursor.chunk().get(..length).ok_or(QpackError::Invalid)?;
+
+    let string = if is_huffman {
+        decode_huffman(data).ok_or(QpackError::Invalid)?
     } else {
-        hblock_ctx.header = unsafe { *header };
-        let header = &hblock_ctx.header;
-
-        let name_offset = usize::try_from(header.name_offset).unwrap_or(0);
-        let val_offset = usize::try_from(header.val_offset).unwrap_or(0);
-
-        let name_end = name_offset + usize::from(header.name_len);
-        let value_end = val_offset + usize::from(header.val_len);
-        cmp::max(name_end, value_end)
+        Bytes::copy_from_slice(data)
     };
+    cursor.advance(length);
 
-    let Ok(val_len) = u16::try_from(space) else {
-        hblock_ctx.error = Some(QpackError::HeaderTooLong);
-        return ptr::null_mut();
-    };
-
-    // SAFETY: Synchronization of the Rust Vec's view of physical bytes written by the C library.
-    unsafe {
-        hblock_ctx.header_buffer.set_len(used_length);
-    }
-    hblock_ctx
-        .header_buffer
-        .reserve(space.saturating_sub(used_length));
-
-    hblock_ctx.header.buf = hblock_ctx.header_buffer.as_mut_ptr().cast::<c_char>();
-    hblock_ctx.header.val_len = val_len;
-
-    &raw mut hblock_ctx.header
+    Ok(string)
 }
 
-unsafe extern "C" fn dhi_process_header(
-    hblock_ctx: *mut c_void,
-    header: *mut lsxpack_header,
-) -> c_int {
-    let hblock_ctx = unsafe { &mut *hblock_ctx.cast::<HeaderBlockContext>() };
+fn write_integer(buffer: &mut BytesMut, value: u64, pattern: u64, prefix_bits: u32) {
+    let mask = (1 << prefix_bits) - 1;
 
-    if hblock_ctx.error.is_some() {
-        return 1;
+    if value < mask {
+        buffer.put_uint(pattern | value, 1);
+        return;
     }
 
-    let header = unsafe { &*header };
+    buffer.put_uint(pattern | mask, 1);
 
-    let Ok(name_offset) = usize::try_from(header.name_offset) else {
-        return 1;
-    };
-    let Ok(val_offset) = usize::try_from(header.val_offset) else {
-        return 1;
-    };
-
-    let name = unsafe {
-        slice::from_raw_parts(
-            header.buf.add(name_offset).cast::<u8>(),
-            usize::from(header.name_len),
-        )
-    };
-    let value = unsafe {
-        slice::from_raw_parts(
-            header.buf.add(val_offset).cast::<u8>(),
-            usize::from(header.val_len),
-        )
-    };
-
-    hblock_ctx.field_section_size += utils::field_size(name, value);
-
-    if hblock_ctx.field_section_size > hblock_ctx.max_field_section_size {
-        hblock_ctx.error = Some(QpackError::FieldSectionTooLarge);
-        return 1;
+    let mut remaining = value - mask;
+    while remaining >= 0x80 {
+        buffer.put_uint(remaining | 0x80, 1);
+        remaining >>= 7;
     }
+    buffer.put_uint(remaining, 1);
+}
 
-    hblock_ctx
-        .headers
-        .push((Bytes::copy_from_slice(name), Bytes::copy_from_slice(value)));
+fn write_string(buffer: &mut BytesMut, string: &[u8], pattern: u64, prefix_bits: u32) {
+    let encoded = encode_huffman(string);
+    let length_bits = prefix_bits - 1;
 
-    0
+    if encoded.len() < string.len() {
+        write_integer(
+            buffer,
+            encoded.len() as u64,
+            pattern | (1 << length_bits),
+            length_bits,
+        );
+        buffer.put(encoded);
+    } else {
+        write_integer(buffer, string.len() as u64, pattern, length_bits);
+        buffer.put_slice(string);
+    }
 }
 
 #[cfg(test)]

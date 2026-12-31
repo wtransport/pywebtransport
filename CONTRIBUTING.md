@@ -22,7 +22,7 @@ Before contributing, review our [Implementation Philosophy](PHILOSOPHY.md). All 
 
 ### Prerequisites
 
-- **Clang**: Required for C-bindings generation.
+- **C compiler**: Required for building AWS-LC (Clang on Windows ARM64).
 - **Git**: Version control.
 - **pyenv**: Python version management.
 - **rustup**: Rust toolchain management.

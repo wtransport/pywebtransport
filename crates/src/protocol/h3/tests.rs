@@ -7,7 +7,7 @@ use super::*;
 use crate::common::constants::{
     ERR_H3_CLOSED_CRITICAL_STREAM, ERR_H3_DATAGRAM_ERROR, ERR_H3_EXCESSIVE_LOAD,
     ERR_H3_FRAME_ERROR, ERR_H3_FRAME_UNEXPECTED, ERR_H3_GENERAL_PROTOCOL_ERROR, ERR_H3_ID_ERROR,
-    ERR_H3_INTERNAL_ERROR, ERR_H3_MESSAGE_ERROR, ERR_H3_MISSING_SETTINGS, ERR_H3_REQUEST_CANCELLED,
+    ERR_H3_MESSAGE_ERROR, ERR_H3_MISSING_SETTINGS, ERR_H3_REQUEST_CANCELLED,
     ERR_H3_REQUEST_INCOMPLETE, ERR_H3_REQUEST_REJECTED, ERR_H3_SETTINGS_ERROR,
     ERR_H3_STREAM_CREATION_ERROR, ERR_QPACK_DECODER_STREAM_ERROR, ERR_QPACK_DECOMPRESSION_FAILED,
     ERR_QPACK_ENCODER_STREAM_ERROR, ERR_WT_SESSION_GONE, H3_FRAME_TYPE_DATA, H3_FRAME_TYPE_HEADERS,
@@ -16,8 +16,7 @@ use crate::common::constants::{
 };
 use crate::common::types::{Headers, StreamId};
 use crate::protocol::events::{Effect, ProtocolEvent};
-use crate::protocol::qpack::Encoder;
-use crate::protocol::utils;
+use crate::protocol::{qpack, utilities};
 
 fn create_h3(is_client: bool) -> H3 {
     let parameters = H3Parameters {
@@ -31,11 +30,11 @@ fn create_h3(is_client: bool) -> H3 {
     H3::new(is_client, parameters)
 }
 
-fn create_headers_frame(header_block: &[u8]) -> Bytes {
+fn create_headers_frame(field_section: &[u8]) -> Bytes {
     let mut frame = BytesMut::new();
-    utils::write_varint(&mut frame, H3_FRAME_TYPE_HEADERS);
-    utils::write_varint(&mut frame, header_block.len() as u64);
-    frame.put_slice(header_block);
+    utilities::write_varint(&mut frame, H3_FRAME_TYPE_HEADERS);
+    utilities::write_varint(&mut frame, field_section.len() as u64);
+    frame.put_slice(field_section);
     frame.freeze()
 }
 
@@ -64,18 +63,6 @@ fn create_request_stream(h3: &mut H3, stream_id: StreamId) {
     });
 }
 
-fn encode_header_block(headers: &Headers) -> Vec<u8> {
-    let mut encoder = Encoder::new();
-
-    match encoder.encode(0, headers) {
-        Err(e) => {
-            assert_eq!(format!("{e:?}"), "");
-            unreachable!()
-        }
-        Ok(header_block) => header_block,
-    }
-}
-
 fn valid_request_headers() -> Headers {
     vec![
         (Bytes::from(":method"), Bytes::from("GET")),
@@ -95,8 +82,8 @@ fn valid_settings_frame() -> Bytes {
     let payload = encode_settings(&settings);
 
     let mut frame = BytesMut::new();
-    utils::write_varint(&mut frame, H3_FRAME_TYPE_SETTINGS);
-    utils::write_varint(&mut frame, payload.len() as u64);
+    utilities::write_varint(&mut frame, H3_FRAME_TYPE_SETTINGS);
+    utilities::write_varint(&mut frame, payload.len() as u64);
     frame.put(payload);
     frame.freeze()
 }
@@ -129,6 +116,7 @@ fn test_close_request_stream_ends_stream() {
     assert!(matches!(
         effects.as_slice(),
         [Effect::SendQuicStreamData {
+            command_id: None,
             data,
             end_stream: true,
             stream_id: 0,
@@ -303,7 +291,7 @@ fn test_handle_quic_event_datagram_session_id_exceeded(#[case] data: &'static [u
             error_code: ERR_H3_DATAGRAM_ERROR,
             reason: Some(reason),
             timeout: None,
-        }] if reason == "wt_datagram validate exceeded"
+        }] if reason == "wt_session_id validate exceeded"
     ));
 }
 
@@ -606,7 +594,7 @@ fn test_handle_quic_event_stream_blocked_local_stream_fails() {
             error_code: ERR_H3_GENERAL_PROTOCOL_ERROR,
             reason: Some(reason),
             timeout: None,
-        }] if reason == "h3_stream create failed"
+        }] if reason == "h3_critical_stream create exceeded"
     ));
 }
 
@@ -658,16 +646,19 @@ fn test_handle_quic_event_stream_created_local_streams_success() {
         effects.as_slice(),
         [
             Effect::SendQuicStreamData {
+                command_id: None,
                 data: control_data,
                 end_stream: false,
                 stream_id: 2,
             },
             Effect::SendQuicStreamData {
+                command_id: None,
                 data: encoder_data,
                 end_stream: false,
                 stream_id: 6,
             },
             Effect::SendQuicStreamData {
+                command_id: None,
                 data: decoder_data,
                 end_stream: false,
                 stream_id: 10,
@@ -767,6 +758,7 @@ fn test_handle_quic_event_stream_created_webtransport_stream_bidirectional() {
     assert!(matches!(
         effects.as_slice(),
         [Effect::SendQuicStreamData {
+            command_id: None,
             data,
             end_stream: false,
             stream_id: 4,
@@ -797,6 +789,7 @@ fn test_handle_quic_event_stream_created_webtransport_stream_unidirectional() {
     assert!(matches!(
         effects.as_slice(),
         [Effect::SendQuicStreamData {
+            command_id: None,
             data,
             end_stream: false,
             stream_id: 6,
@@ -887,7 +880,7 @@ fn test_initialize_settings_role_requirements(
 }
 
 #[test]
-fn test_new_valid_config_success() {
+fn test_new_valid_configuration_success() {
     let parameters = H3Parameters {
         initial_max_data: 4 * 1024 * 1024,
         initial_max_streams_bidi: 10,
@@ -1239,7 +1232,7 @@ fn test_receive_bidirectional_stream_data_after_goaway_rejected() {
     h3.handle_quic_event(&ProtocolEvent::QuicStreamReceived { stream_id });
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&encode_header_block(&valid_request_headers())),
+        data: create_headers_frame(&qpack::encode_field_section(&valid_request_headers())),
         stream_ended: false,
         stream_id,
     });
@@ -1280,7 +1273,7 @@ fn test_receive_bidirectional_stream_data_connect_headers_marks_connect_stream(
     ];
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&encode_header_block(&headers)),
+        data: create_headers_frame(&qpack::encode_field_section(&headers)),
         stream_ended: false,
         stream_id,
     });
@@ -1294,7 +1287,10 @@ fn test_receive_bidirectional_stream_data_connect_headers_marks_connect_stream(
     ));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::ReceiveQuicStopSending { stream_id: 0 }]
+        [
+            Effect::ReceiveQuicStopSending { stream_id: 0 },
+            Effect::ReceiveQuicResetStream { stream_id: 0 }
+        ]
     ));
     assert!(
         h3.streams
@@ -1417,10 +1413,8 @@ fn test_receive_bidirectional_stream_data_headers_frame_flow() {
     h3.handle_quic_event(&ProtocolEvent::QuicStreamReceived { stream_id });
 
     let headers = valid_request_headers();
-    let mut sender_h3 = create_h3(true);
-    create_local_streams(&mut sender_h3, [2, 6, 10]);
 
-    let encoded_effects = sender_h3.send_headers(stream_id, &headers, false);
+    let encoded_effects = H3::send_headers(stream_id, &headers, false);
 
     let mut frame_data = BytesMut::new();
 
@@ -1445,7 +1439,10 @@ fn test_receive_bidirectional_stream_data_headers_frame_flow() {
     ));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::ReceiveQuicStopSending { stream_id: 0 }]
+        [
+            Effect::ReceiveQuicStopSending { stream_id: 0 },
+            Effect::ReceiveQuicResetStream { stream_id: 0 }
+        ]
     ));
 }
 
@@ -1458,7 +1455,7 @@ fn test_receive_bidirectional_stream_data_headers_too_large() {
 
     let mut data = BytesMut::new();
     data.put_u8(0x01);
-    utils::write_varint(&mut data, 65537);
+    utilities::write_varint(&mut data, 65537);
 
     let (_, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
         data: data.freeze(),
@@ -1484,7 +1481,7 @@ fn test_receive_bidirectional_stream_data_headers_too_large() {
 #[test]
 fn test_receive_bidirectional_stream_data_headers_updates_goaway_identifier() {
     let mut h3 = create_h3(false);
-    let data = create_headers_frame(&encode_header_block(&valid_request_headers()));
+    let data = create_headers_frame(&qpack::encode_field_section(&valid_request_headers()));
 
     for stream_id in [8, 4] {
         h3.handle_quic_event(&ProtocolEvent::QuicStreamReceived { stream_id });
@@ -1515,6 +1512,7 @@ fn test_receive_bidirectional_stream_data_incomplete_frame_buffered() {
         effects.as_slice(),
         [
             Effect::ReceiveQuicStopSending { stream_id: 0 },
+            Effect::ReceiveQuicResetStream { stream_id: 0 },
             Effect::ReceiveQuicStreamData {
                 max_size: 1,
                 stream_id: 0,
@@ -1536,7 +1534,7 @@ fn test_receive_bidirectional_stream_data_large_unknown_frame_streamed() {
 
     let mut data = BytesMut::new();
     data.put_u8(0x21);
-    utils::write_varint(&mut data, 5000);
+    utilities::write_varint(&mut data, 5000);
     data.put_slice(&[0xFF; 3]);
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
@@ -1905,7 +1903,7 @@ fn test_receive_bidirectional_stream_data_zero_length_frame_before_headers() {
     let headers = valid_request_headers();
     let mut data = BytesMut::new();
     data.put_slice(&[0x21, 0x00]);
-    data.put(create_headers_frame(&encode_header_block(&headers)));
+    data.put(create_headers_frame(&qpack::encode_field_section(&headers)));
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
         data: data.freeze(),
@@ -1922,7 +1920,10 @@ fn test_receive_bidirectional_stream_data_zero_length_frame_before_headers() {
     ));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::ReceiveQuicStopSending { stream_id: 0 }]
+        [
+            Effect::ReceiveQuicStopSending { stream_id: 0 },
+            Effect::ReceiveQuicResetStream { stream_id: 0 }
+        ]
     ));
 }
 
@@ -2556,7 +2557,7 @@ fn test_receive_control_large_unknown_frame_streamed() {
 
     let mut data = BytesMut::new();
     data.put_u8(0x21);
-    utils::write_varint(&mut data, 5000);
+    utilities::write_varint(&mut data, 5000);
     data.put_slice(&[0xFF; 3]);
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
@@ -2598,8 +2599,8 @@ fn test_receive_control_reserved_frame_fails() {
     });
 
     let mut data = BytesMut::new();
-    utils::write_varint(&mut data, H3_FRAME_TYPE_RESERVED_PRIORITY);
-    utils::write_varint(&mut data, 0);
+    utilities::write_varint(&mut data, H3_FRAME_TYPE_RESERVED_PRIORITY);
+    utilities::write_varint(&mut data, 0);
 
     let (_, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
         data: data.freeze(),
@@ -2726,7 +2727,7 @@ fn test_receive_control_wt_stream_frame_fails() {
     });
 
     let mut data = BytesMut::new();
-    utils::write_varint(&mut data, H3_FRAME_TYPE_WT_STREAM);
+    utilities::write_varint(&mut data, H3_FRAME_TYPE_WT_STREAM);
 
     let (_, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
         data: data.freeze(),
@@ -2846,7 +2847,7 @@ fn test_receive_headers_dynamic_table_fails_with_zero_capacity() {
 
     let mut data = BytesMut::new();
     data.put_u8(0x01);
-    utils::write_varint(&mut data, 3);
+    utilities::write_varint(&mut data, 3);
     data.extend_from_slice(&[0x02, 0x00, 0x80]);
 
     let (_, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
@@ -2868,10 +2869,11 @@ fn test_receive_headers_field_section_too_large_fails() {
     let stream_id = 0;
     h3.settings_received = true;
     h3.handle_quic_event(&ProtocolEvent::QuicStreamReceived { stream_id });
-    let headers = vec![(Bytes::from("accept"), Bytes::from("*/*")); 1599];
+    let mut headers = valid_request_headers();
+    headers.extend(vec![(Bytes::from("accept"), Bytes::from("*/*")); 1599]);
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&encode_header_block(&headers)),
+        data: create_headers_frame(&qpack::encode_field_section(&headers)),
         stream_ended: false,
         stream_id,
     });
@@ -2900,16 +2902,17 @@ fn test_receive_headers_field_section_too_large_fails() {
 }
 
 #[test]
-fn test_receive_headers_field_too_long_fails() {
+fn test_receive_headers_integer_too_large_fails() {
     let mut h3 = create_h3(false);
     let stream_id = 0;
     h3.settings_received = true;
     h3.handle_quic_event(&ProtocolEvent::QuicStreamReceived { stream_id });
-    let mut header_block = vec![0x00, 0x00, 0x21, b'a', 0xFF, 0xE7, 0xD4, 0x02];
-    header_block.resize(header_block.len() + 43_750, 0x00);
+    let field_section = [
+        0x00, 0x7F, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ];
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&header_block),
+        data: create_headers_frame(&field_section),
         stream_ended: false,
         stream_id,
     });
@@ -2930,6 +2933,49 @@ fn test_receive_headers_field_too_long_fails() {
             },
             Effect::StopQuicStream {
                 error_code: ERR_QPACK_DECOMPRESSION_FAILED,
+                stream_id: 0,
+            }
+        ]
+    ));
+    assert!(!h3.streams.contains_key(&stream_id));
+}
+
+#[rstest]
+#[case::client(true)]
+#[case::server(false)]
+fn test_receive_headers_without_field_lines_fails(#[case] is_client: bool) {
+    let mut h3 = create_h3(is_client);
+    let stream_id = 0;
+
+    let stream = H3Stream {
+        is_connect_stream: is_client,
+        is_request_stream: true,
+        ..Default::default()
+    };
+    h3.streams.insert(stream_id, stream);
+
+    let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
+        data: create_headers_frame(&[0x00, 0x00]),
+        stream_ended: false,
+        stream_id,
+    });
+
+    assert!(matches!(
+        events.as_slice(),
+        [ProtocolEvent::H3RequestStreamClosed {
+            error_code: Some(ERR_H3_MESSAGE_ERROR),
+            stream_id: 0,
+        }]
+    ));
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            Effect::ResetQuicStream {
+                error_code: ERR_H3_MESSAGE_ERROR,
+                stream_id: 0,
+            },
+            Effect::StopQuicStream {
+                error_code: ERR_H3_MESSAGE_ERROR,
                 stream_id: 0,
             }
         ]
@@ -2971,8 +3017,8 @@ fn test_receive_request_reserved_frame_fails() {
     create_request_stream(&mut h3, stream_id);
 
     let mut data = BytesMut::new();
-    utils::write_varint(&mut data, H3_FRAME_TYPE_RESERVED_PRIORITY);
-    utils::write_varint(&mut data, 5000);
+    utilities::write_varint(&mut data, H3_FRAME_TYPE_RESERVED_PRIORITY);
+    utilities::write_varint(&mut data, 5000);
 
     let (_, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
         data: data.freeze(),
@@ -3019,7 +3065,7 @@ fn test_receive_response_headers_interim_before_final() {
     let headers = vec![(Bytes::from(":status"), Bytes::from("200"))];
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&encode_header_block(&interim_headers)),
+        data: create_headers_frame(&qpack::encode_field_section(&interim_headers)),
         stream_ended: false,
         stream_id,
     });
@@ -3039,7 +3085,7 @@ fn test_receive_response_headers_interim_before_final() {
     );
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&encode_header_block(&headers)),
+        data: create_headers_frame(&qpack::encode_field_section(&headers)),
         stream_ended: false,
         stream_id,
     });
@@ -3062,7 +3108,7 @@ fn test_receive_response_headers_non_2xx_aborts_stream() {
     let headers = vec![(Bytes::from(":status"), Bytes::from("403"))];
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&encode_header_block(&headers)),
+        data: create_headers_frame(&qpack::encode_field_section(&headers)),
         stream_ended: false,
         stream_id,
     });
@@ -3098,7 +3144,7 @@ fn test_receive_response_headers_on_connect_stream() {
     let headers = vec![(Bytes::from(":status"), Bytes::from("200"))];
 
     let (events, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
-        data: create_headers_frame(&encode_header_block(&headers)),
+        data: create_headers_frame(&qpack::encode_field_section(&headers)),
         stream_ended: false,
         stream_id,
     });
@@ -3170,8 +3216,8 @@ fn test_receive_unidirectional_stream_data_control_data_frame_fails() {
     });
 
     let mut data = BytesMut::new();
-    utils::write_varint(&mut data, H3_FRAME_TYPE_DATA);
-    utils::write_varint(&mut data, 0);
+    utilities::write_varint(&mut data, H3_FRAME_TYPE_DATA);
+    utilities::write_varint(&mut data, 0);
 
     let (_, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
         data: data.freeze(),
@@ -3487,7 +3533,7 @@ fn test_receive_unidirectional_stream_push_rejected(
 }
 
 #[test]
-fn test_receive_unidirectional_stream_qpack_decoder_feed() {
+fn test_receive_unidirectional_stream_qpack_decoder_instruction_fragmented() {
     let mut h3 = create_h3(true);
     let stream_id = 11;
     h3.handle_quic_event(&ProtocolEvent::QuicStreamReceived { stream_id });
@@ -3497,19 +3543,22 @@ fn test_receive_unidirectional_stream_qpack_decoder_feed() {
         stream_id,
     });
 
-    let event = ProtocolEvent::QuicStreamDataReceived {
-        data: Bytes::from_static(b"instruction"),
-        stream_ended: false,
-        stream_id,
-    };
-    let (_, effects) = h3.handle_quic_event(&event);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::ReceiveQuicStreamData {
-            max_size: u64::MAX,
-            stream_id: 11,
-        }]
-    ));
+    for byte in [0x7F, 0x00] {
+        let (_, effects) = h3.handle_quic_event(&ProtocolEvent::QuicStreamDataReceived {
+            data: Bytes::from(vec![byte]),
+            stream_ended: false,
+            stream_id,
+        });
+
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::ReceiveQuicStreamData {
+                max_size: u64::MAX,
+                stream_id: 11,
+            }]
+        ));
+    }
+
     assert_eq!(h3.peer_decoder_stream_id, Some(stream_id));
     assert!(
         h3.streams
@@ -3545,7 +3594,7 @@ fn test_receive_unidirectional_stream_qpack_decoder_malformed_instruction_fails(
 }
 
 #[test]
-fn test_receive_unidirectional_stream_qpack_encoder_feed() {
+fn test_receive_unidirectional_stream_qpack_encoder_instruction_accepted() {
     let mut h3 = create_h3(true);
     let stream_id = 11;
     h3.handle_quic_event(&ProtocolEvent::QuicStreamReceived { stream_id });
@@ -3812,11 +3861,13 @@ fn test_send_capsule_success() {
         effects.as_slice(),
         [
             Effect::SendQuicStreamData {
+                command_id: None,
                 data: frame_header,
                 end_stream: false,
                 stream_id: 0,
             },
             Effect::SendQuicStreamData {
+                command_id: None,
                 data: frame_payload,
                 end_stream: true,
                 stream_id: 0,
@@ -3853,6 +3904,7 @@ fn test_send_goaway_client_keeps_connect_streams() {
     assert!(matches!(
         effects.as_slice(),
         [Effect::SendQuicStreamData {
+            command_id: None,
             data,
             end_stream: false,
             stream_id: 2,
@@ -3953,6 +4005,7 @@ fn test_send_goaway_rejects_unprocessed_request_streams() {
                 stream_id: 12,
             },
             Effect::SendQuicStreamData {
+                command_id: None,
                 data,
                 end_stream: false,
                 stream_id: 3,
@@ -3967,33 +4020,16 @@ fn test_send_goaway_rejects_unprocessed_request_streams() {
 }
 
 #[test]
-fn test_send_headers_field_too_long_failure() {
-    let mut h3 = create_h3(true);
-    let headers = vec![(Bytes::from("x-large"), Bytes::from(vec![b'a'; 70000]))];
-
-    let effects = h3.send_headers(0, &headers, false);
-
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::CloseQuicConnection {
-            error_code: ERR_H3_INTERNAL_ERROR,
-            reason: Some(reason),
-            timeout: None,
-        }] if reason == "qpack_encoder encode failed"
-    ));
-}
-
-#[test]
 fn test_send_headers_success() {
-    let mut h3 = create_h3(true);
     let headers = valid_request_headers();
 
-    let effects = h3.send_headers(0, &headers, true);
+    let effects = H3::send_headers(0, &headers, true);
 
     assert!(matches!(
         effects.as_slice(),
         [
             Effect::SendQuicStreamData {
+                command_id: None,
                 data: frame_header,
                 end_stream: false,
                 stream_id: 0,

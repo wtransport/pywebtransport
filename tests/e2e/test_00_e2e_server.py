@@ -9,18 +9,18 @@ from pathlib import Path
 from typing import Final
 
 from pywebtransport import (
-    ConnectionError,
-    DatagramError,
-    ServerConfig,
-    SessionError,
-    StreamError,
+    ServerConfiguration,
     WebTransportBidirectionalStream,
     WebTransportConnection,
+    WebTransportConnectionError,
+    WebTransportError,
     WebTransportReceiveStream,
     WebTransportServer,
     WebTransportSession,
+    WebTransportSessionError,
+    generate_certificate,
+    initialize_tracing,
 )
-from pywebtransport.utils import generate_certificate, init_tracing
 
 CERTIFICATE_HOST: Final[str] = "localhost"
 CA_PATH: Final[Path] = Path(f"{CERTIFICATE_HOST}_ca.crt")
@@ -34,7 +34,7 @@ DEBUG_MODE: Final[bool] = "--debug" in sys.argv
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 if DEBUG_MODE:
     logging.getLogger().setLevel(level=logging.DEBUG)
-    init_tracing()
+    initialize_tracing()
 
 logger = logging.getLogger(name="e2e_server")
 
@@ -44,7 +44,7 @@ async def discard_stream(*, stream: WebTransportReceiveStream) -> None:
     try:
         async for _ in stream:
             pass
-    except (ConnectionError, StreamError) as e:
+    except WebTransportError as e:
         logger.debug("Stream %d discard ended: %s", stream.stream_id, e)
 
 
@@ -69,9 +69,9 @@ async def echo_datagrams(*, session: WebTransportSession) -> None:
             data = await session.read_datagram()
             try:
                 await session.send_datagram(data=b"ECHO: " + data)
-            except DatagramError as e:
+            except ValueError as e:
                 logger.debug("Datagram echo dropped for session %d: %s", session.session_id, e)
-    except (ConnectionError, SessionError) as e:
+    except (WebTransportConnectionError, WebTransportSessionError) as e:
         logger.debug("Datagram echo ended for session %d: %s", session.session_id, e)
 
 
@@ -87,8 +87,8 @@ async def echo_stream(*, stream: WebTransportBidirectionalStream) -> None:
     """Echo the data of a bidirectional stream."""
     try:
         data = await stream.read_all()
-        await stream.write_all(data=b"ECHO: " + data, end_stream=True)
-    except (ConnectionError, StreamError) as e:
+        await stream.write(data=b"ECHO: " + data, end_stream=True)
+    except WebTransportError as e:
         logger.debug("Stream %d echo ended: %s", stream.stream_id, e)
 
 
@@ -99,8 +99,8 @@ async def export_keying_material(*, stream: WebTransportBidirectionalStream) -> 
         keying_material = await stream.session.export_keying_material(
             label=request["label"], context=bytes.fromhex(request["context_hex"]), length=request["length"]
         )
-        await stream.write_all(data=keying_material, end_stream=True)
-    except (ConnectionError, SessionError, StreamError) as e:
+        await stream.write(data=keying_material, end_stream=True)
+    except WebTransportError as e:
         logger.debug("Stream %d keying material export ended: %s", stream.stream_id, e)
 
 
@@ -162,17 +162,17 @@ async def main() -> None:
             host=CERTIFICATE_HOST, cafile=str(CA_PATH), certfile=str(CERTIFICATE_PATH), keyfile=str(KEY_PATH)
         )
 
-    config = ServerConfig(
+    configuration = ServerConfiguration(
         bind_host=SERVER_HOST,
         bind_port=SERVER_PORT,
         certfile=str(CERTIFICATE_PATH),
         keyfile=str(KEY_PATH),
     )
 
-    async with WebTransportServer(config=config) as server:
+    async with WebTransportServer(configuration=configuration) as server:
         await server.listen()
 
-        logger.info("Server binding to %s:%d", config.bind_host, config.bind_port)
+        logger.info("Server binding to %s:%d", configuration.bind_host, configuration.bind_port)
         if DEBUG_MODE:
             logger.info("Debug mode enabled")
         logger.info("Ready for E2E tests")

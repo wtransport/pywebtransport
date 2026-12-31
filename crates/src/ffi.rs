@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 
 mod abi;
 mod certificate;
-mod config;
+mod configuration;
 mod constants;
 mod conversion;
 mod endpoint;

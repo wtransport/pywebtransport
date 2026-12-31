@@ -59,7 +59,7 @@ Distributed under the terms of the Apache License 2.0. See
    :maxdepth: 1
 
    api-reference/client
-   api-reference/config
+   api-reference/configuration
    api-reference/connection
    api-reference/constants
    api-reference/events
@@ -68,4 +68,4 @@ Distributed under the terms of the Apache License 2.0. See
    api-reference/session
    api-reference/stream
    api-reference/types
-   api-reference/utils
+   api-reference/utilities

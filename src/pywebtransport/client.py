@@ -6,22 +6,18 @@ __all__: list[str] = ["WebTransportClient"]
 
 import asyncio
 import ipaddress
-import logging
 import re
 import socket
 import urllib.parse
-from collections.abc import Mapping
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Final, Self, cast
 
 from pywebtransport._controller.controller import EndpointController
-from pywebtransport.config import ClientConfig
+from pywebtransport.configuration import ClientConfiguration
 from pywebtransport.connection import WebTransportConnection
-from pywebtransport.exceptions import ClientError, ConnectionError, TimeoutError
 from pywebtransport.session import WebTransportSession
 from pywebtransport.types import Address, Headers
-from pywebtransport.version import __version__
 
 _HTTPS_DEFAULT_PORT: Final[int] = 443
 _NAT64_PREFIX_LENGTHS: Final[tuple[int, ...]] = (32, 40, 48, 56, 64, 96)
@@ -44,28 +40,27 @@ _URL_SYNTAX: Final[re.Pattern[str]] = re.compile(
     )
 )
 
-_logger = logging.getLogger(name=__name__)
-
 
 class WebTransportClient:
     """Manage WebTransport connections."""
 
-    def __init__(self, *, config: ClientConfig | None = None) -> None:
+    def __init__(self, *, configuration: ClientConfiguration | None = None) -> None:
         """Initialize the instance."""
-        self._config = config if config is not None else ClientConfig()
+        if configuration is not None and not isinstance(configuration, ClientConfiguration):
+            raise TypeError("wt_client validate invalid")
+
+        self._configuration = configuration if configuration is not None else ClientConfiguration()
 
         self._closed = False
         self._controller = EndpointController(
             connection_factory=lambda controller, handle: WebTransportConnection(
-                handle=handle, controller=controller, config=self._config, is_client=True
+                handle=handle, controller=controller, configuration=self._configuration, is_client=True
             ),
-            config=self._config,
+            configuration=self._configuration,
             is_client=True,
         )
 
-        self._close_task: asyncio.Task[None] | None = None
-
-        _logger.info("app_client create")
+        self._close_future: asyncio.Future[None] | None = None
 
     async def __aenter__(self) -> Self:
         """Enter the asynchronous context."""
@@ -78,9 +73,9 @@ class WebTransportClient:
         await self.close()
 
     @property
-    def config(self) -> ClientConfig:
+    def configuration(self) -> ClientConfiguration:
         """Return the client configuration."""
-        return self._config
+        return self._configuration
 
     @property
     def is_closed(self) -> bool:
@@ -90,19 +85,21 @@ class WebTransportClient:
     @property
     def local_addresses(self) -> list[Address]:
         """Return the local addresses."""
-        return self._controller.get_local_addresses()
+        return self._controller.local_addresses
 
     async def close(self) -> None:
         """Terminate the client."""
-        if self._close_task is not None and not self._close_task.done():
-            await self._close_task
+        if self._close_future is not None:
+            await asyncio.shield(arg=self._close_future)
             return
 
-        if self._closed:
-            return
+        self._close_future = asyncio.get_running_loop().create_future()
 
-        self._close_task = asyncio.create_task(coro=self._close())
-        await self._close_task
+        try:
+            await self._controller.close()
+        finally:
+            self._closed = True
+            self._close_future.set_result(None)
 
     async def connect(
         self,
@@ -112,32 +109,25 @@ class WebTransportClient:
         wt_available_protocols: list[str] | None = None,
         timeout: float | None = None,
     ) -> WebTransportSession:
-        """Establish a session."""
-        if self._close_task is not None:
-            raise ClientError(message="app_client validate failed")
+        """Establish a session on a new connection."""
+        if self._close_future is not None:
+            raise ValueError("wt_client validate failed")
 
         target = _parse_webtransport_url(url=url)
-        connect_timeout = timeout if timeout is not None else self._config.connect_timeout
+        session_request = WebTransportConnection._build_session_request(
+            configuration=self.configuration,
+            path=target.path,
+            headers=headers,
+            wt_available_protocols=wt_available_protocols,
+        )
+
+        connect_timeout = timeout if timeout is not None else self.configuration.connect_timeout
 
         connection: WebTransportConnection | None = None
         success = False
 
         try:
             async with asyncio.timeout(delay=connect_timeout):
-                default_headers = _merge_headers(
-                    base=[(b"user-agent", f"PyWebTransport/{__version__}")], update=self._config.headers
-                )
-                request_headers = _merge_headers(base=default_headers, update=headers if headers is not None else [])
-
-                effective_wt_available_protocols = (
-                    list(self._config.wt_available_protocols)
-                    if self._config.wt_available_protocols is not None
-                    else None
-                )
-                effective_wt_available_protocols = (
-                    wt_available_protocols if wt_available_protocols is not None else effective_wt_available_protocols
-                )
-
                 await self._controller.start()
 
                 resolved_addresses = await _resolve_host(host=target.host, port=target.port)
@@ -146,36 +136,13 @@ class WebTransportClient:
                     authority=target.authority, remote_addresses=resolved_addresses, server_name=target.host
                 )
 
-                session = await connection.create_session(
-                    path=target.path, headers=request_headers, wt_available_protocols=effective_wt_available_protocols
-                )
+                session = await connection._execute_create_session_command(session_request=session_request)
 
                 success = True
                 return session
-
-        except asyncio.TimeoutError:
-            if connection is not None:
-                raise TimeoutError(message=f"wt_session open failed actual={target.host}") from None
-            raise TimeoutError(message=f"wt_connection open failed actual={target.host}") from None
-        except ConnectionRefusedError as e:
-            raise ConnectionError.from_cause(message=f"wt_connection open failed actual={target.host}", cause=e) from e
-        except Exception as e:
-            if "certificate verify failed" in str(e):
-                raise ConnectionError.from_cause(
-                    message=f"wt_connection validate failed actual={target.host}", cause=e
-                ) from e
-            raise ClientError.from_cause(message=f"wt_connection open failed actual={target.host}", cause=e) from e
         finally:
             if not success and connection is not None:
                 await connection.close()
-
-    async def _close(self) -> None:
-        try:
-            await self._controller.close()
-        finally:
-            self._closed = True
-
-            _logger.info("app_client close")
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -230,44 +197,31 @@ def _has_source_address(*, family: socket.AddressFamily, address: Address) -> bo
     return True
 
 
-def _merge_headers(
-    *, base: list[tuple[str | bytes, str | bytes]], update: Headers | tuple[tuple[str | bytes, str | bytes], ...]
-) -> list[tuple[str | bytes, str | bytes]]:
-    items = update.items() if isinstance(update, Mapping) else update
-    update_headers: list[tuple[str | bytes, str | bytes]] = [
-        ((key.encode() if isinstance(key, str) else key).lower(), value) for key, value in items
-    ]
-    update_keys = {key for key, _ in update_headers}
-    return [(key, value) for key, value in base if key not in update_keys] + update_headers
-
-
 def _parse_webtransport_url(*, url: str) -> _ConnectionTarget:
     components = _URL_SYNTAX.fullmatch(string=url)
     if components is None:
-        raise ClientError(message=f"wt_url validate invalid actual={url}")
+        raise ValueError("http_uri validate invalid")
 
     if components["scheme"].lower() != "https":
-        raise ClientError(message=f"wt_url validate invalid actual={components['scheme']} expected=https")
+        raise ValueError("http_scheme validate invalid")
 
     try:
         port = int(components["port"]) if components["port"] is not None else _HTTPS_DEFAULT_PORT
     except ValueError as e:
-        raise ClientError.from_cause(message=f"wt_url validate invalid actual={components['port']}", cause=e) from e
-    if port > 65535:
-        raise ClientError(message=f"wt_url validate invalid actual={components['port']}")
+        raise ValueError("http_port validate invalid") from e
+    if port == 0 or port > 65535:
+        raise ValueError("http_port validate invalid")
 
     if components["ip_address"] is not None:
         try:
             ipaddress.IPv6Address(address=components["ip_address"])
         except ValueError as e:
-            raise ClientError.from_cause(
-                message=f"wt_url validate invalid actual={components['ip_address']}", cause=e
-            ) from e
+            raise ValueError("http_host validate invalid") from e
         host = components["ip_address"].lower()
     else:
         host = urllib.parse.unquote(string=components["registered_name"])
         if urllib.parse.quote(string=host, safe="!$&'()*+,;=") != host:
-            raise ClientError(message=f"wt_url validate invalid actual={components['registered_name']}")
+            raise ValueError("http_host validate invalid")
         host = host.lower()
 
     authority = f"[{host}]" if components["ip_address"] is not None else host
@@ -303,12 +257,12 @@ async def _resolve_host(*, host: str, port: int) -> list[Address]:
         )
     except socket.gaierror:
         loop = asyncio.get_running_loop()
-        try:
-            resolution_results = await loop.getaddrinfo(
-                host=host.encode(), port=port, family=socket.AF_UNSPEC, type=socket.SOCK_DGRAM
-            )
-        except socket.gaierror as e:
-            raise ConnectionError(message=f"sys resolve failed actual={host}") from e
+        resolution_results = await loop.getaddrinfo(
+            host=host.encode(), port=port, family=socket.AF_UNSPEC, type=socket.SOCK_DGRAM
+        )
+    else:
+        if ipaddress.ip_address(address=cast(Address, resolution_results[0][4])[0]).is_unspecified:
+            raise ValueError("http_host validate invalid")
 
     nat64_prefixes: list[ipaddress.IPv6Network] | None = None
     resolved_addresses: list[Address] = []

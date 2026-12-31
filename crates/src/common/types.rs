@@ -2,10 +2,12 @@
 
 use bytes::Bytes;
 
+pub(crate) type ApplicationErrorCode = u32;
 pub(crate) type CommandId = u64;
 pub(crate) type ConnectionHandle = u64;
-pub(crate) type ErrorCode = u64;
+pub(crate) type H3ErrorCode = u64;
 pub(crate) type Headers = Vec<(Bytes, Bytes)>;
+pub(crate) type QuicErrorCode = u64;
 pub(crate) type SessionId = u64;
 pub(crate) type StreamId = u64;
 
@@ -19,11 +21,12 @@ pub(crate) enum ConnectionState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ErrorSource {
-    Connection,
-    Datagram,
-    Session,
-    Stream,
+pub(crate) enum ConnectionTermination {
+    IdleTimeout,
+    LocalClose,
+    PeerClose,
+    StatelessReset,
+    VersionNegotiation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

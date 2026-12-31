@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
-pub(crate) struct RustBaseConfig {
+pub(crate) struct RustBaseConfiguration {
     pub(crate) close_timeout: Duration,
     pub(crate) congestion_control_algorithm: String,
     pub(crate) connection_receive_window: u64,
@@ -25,15 +25,14 @@ pub(crate) struct RustBaseConfig {
     pub(crate) max_streams_bidi: u64,
     pub(crate) max_streams_uni: u64,
     pub(crate) max_udp_payload_size: u64,
-    pub(crate) max_write_buffer_size: u64,
     pub(crate) pending_datagram_ttl: Option<Duration>,
     pub(crate) session_receive_window: u64,
     pub(crate) stream_receive_window: u64,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RustClientConfig {
-    pub(crate) base: RustBaseConfig,
+pub(crate) struct RustClientConfiguration {
+    pub(crate) base: RustBaseConfiguration,
     pub(crate) cafile: Option<PathBuf>,
     pub(crate) certfile: Option<PathBuf>,
     pub(crate) connection_attempt_delay: Duration,
@@ -44,8 +43,8 @@ pub(crate) struct RustClientConfig {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RustServerConfig {
-    pub(crate) base: RustBaseConfig,
+pub(crate) struct RustServerConfiguration {
+    pub(crate) base: RustBaseConfiguration,
     pub(crate) bind_host: String,
     pub(crate) bind_port: u16,
     pub(crate) cafile: Option<PathBuf>,

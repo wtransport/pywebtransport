@@ -5,93 +5,67 @@ from typing import Any
 import pytest
 
 from pywebtransport import (
-    ClientError,
-    ConfigurationError,
-    ConnectionError,
-    DatagramError,
-    ErrorCodes,
-    ServerError,
-    SessionError,
-    StreamError,
-    TimeoutError,
+    ConnectionTermination,
+    WebTransportConnectionError,
     WebTransportError,
+    WebTransportSessionError,
+    WebTransportStreamError,
 )
 
 
 class TestSubclassExceptions:
 
-    def test_custom_attributes_in_repr(self) -> None:
-        exception = ConfigurationError(message="invalid value", config_key="max_sessions", config_value=-1)
-
-        representation = repr(exception)
-
-        assert "ConfigurationError" in representation
-        assert "message='invalid value'" in representation
-        assert "config_key='max_sessions'" in representation
-        assert "config_value=-1" in representation
-
     @pytest.mark.parametrize(
-        argnames="exception_class, default_code",
+        argnames="exception, expected_representation",
         argvalues=[
-            (ClientError, ErrorCodes.APP_INVALID_REQUEST),
-            (DatagramError, ErrorCodes.APP_GENERIC_ERROR),
-            (ServerError, ErrorCodes.APP_SERVICE_UNAVAILABLE),
-            (TimeoutError, ErrorCodes.APP_OPERATION_TIMEOUT),
+            (
+                WebTransportConnectionError(
+                    message="connection closed",
+                    termination=ConnectionTermination.PEER_CLOSE,
+                    h3_error_code=256,
+                    reason="bye",
+                ),
+                "WebTransportConnectionError('connection closed', "
+                "termination=<ConnectionTermination.PEER_CLOSE: 'peer_close'>, "
+                "h3_error_code=256, quic_error_code=None, reason='bye')",
+            ),
+            (
+                WebTransportSessionError(
+                    message="session rejected", response_headers=((b":status", b"403"),), status_code=403
+                ),
+                "WebTransportSessionError('session rejected', response_headers=((b':status', b'403'),), "
+                "status_code=403, error_code=None, reason=None)",
+            ),
         ],
     )
-    def test_subclass_default_error_code(self, exception_class: type[WebTransportError], default_code: int) -> None:
-        exception = exception_class(message="test")
-
-        assert exception.error_code == default_code
+    def test_custom_attributes_in_repr(self, exception: WebTransportError, expected_representation: str) -> None:
+        assert repr(exception) == expected_representation
 
     @pytest.mark.parametrize(
-        argnames="exception_class, kwargs",
+        argnames="exception, expected_attributes",
         argvalues=[
-            (ConfigurationError, {"config_key": "timeout", "config_value": -1}),
-            (ConnectionError, {"connection_handle": 42}),
-            (SessionError, {"session_id": 100, "response_headers": [(b":status", b"403")], "status_code": 403}),
-            (StreamError, {"stream_id": 5}),
+            (
+                WebTransportConnectionError(message="test"),
+                {"termination": None, "h3_error_code": None, "quic_error_code": None, "reason": None},
+            ),
+            (
+                WebTransportSessionError(message="test"),
+                {"response_headers": None, "status_code": None, "error_code": None, "reason": None},
+            ),
+            (WebTransportStreamError(message="test"), {"error_code": None}),
         ],
     )
-    def test_subclass_specific_attributes(
-        self, exception_class: type[WebTransportError], kwargs: dict[str, Any]
+    def test_subclass_initialization_defaults(
+        self, exception: WebTransportError, expected_attributes: dict[str, Any]
     ) -> None:
-        exception = exception_class(message="test", **kwargs)
-
-        for key, value in kwargs.items():
-            assert getattr(exception, key) == value
+        assert str(exception) == "test"
+        assert vars(exception) == expected_attributes
 
 
 class TestWebTransportErrorBase:
 
-    def test_dynamic_repr_generation(self) -> None:
-        exception = WebTransportError(message="base error", error_code=0x1)
+    def test_notes_not_in_repr(self) -> None:
+        exception = WebTransportError("base error")
+        exception.add_note("note")
 
-        assert repr(exception) == "WebTransportError(message='base error', error_code=0x1)"
-
-    def test_from_cause(self) -> None:
-        cause = WebTransportError(message="original", error_code=0x10)
-        exception = WebTransportError.from_cause(message="wrapped", cause=cause)
-
-        assert exception.message == "wrapped"
-        assert exception.error_code == 0x10
-
-    def test_from_cause_override_code_and_standard_cause(self) -> None:
-        cause = ValueError("standard error")
-        exception = WebTransportError.from_cause(message="wrapped standard", cause=cause, error_code=0x20)
-
-        assert exception.message == "wrapped standard"
-        assert exception.error_code == 0x20
-
-    def test_from_cause_standard_cause_without_code(self) -> None:
-        cause = ValueError("standard error")
-        exception = WebTransportError.from_cause(message="wrapped standard", cause=cause)
-
-        assert exception.error_code == ErrorCodes.APP_GENERIC_ERROR
-
-    def test_initialization_defaults(self) -> None:
-        exception = WebTransportError(message="base error")
-
-        assert exception.message == "base error"
-        assert exception.error_code == ErrorCodes.APP_GENERIC_ERROR
-        assert str(exception) == "base error error_code=0x1001"
+        assert repr(exception) == "WebTransportError('base error')"

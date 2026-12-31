@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any, Final
 
-from pywebtransport import ClientConfig, WebTransportClient, WebTransportSession
+from pywebtransport import ClientConfiguration, WebTransportClient, WebTransportSession
 
 SERVER_HOST: Final[str] = "127.0.0.1"
 SERVER_PORT: Final[int] = 4433
@@ -31,7 +31,7 @@ class EchoTest:
 
     def __init__(self) -> None:
         """Initialize the test runner."""
-        self._config = ClientConfig(verify_mode=ssl.CERT_NONE)
+        self._configuration = ClientConfiguration(verify_mode=ssl.CERT_NONE)
         self._results: list[tuple[str, bool, str]] = []
 
     async def run(self) -> None:
@@ -67,7 +67,7 @@ class EchoTest:
             try:
                 async with asyncio.timeout(delay=TIMEOUT):
                     received_datagram = await session.read_datagram()
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise TestFailure("Server did not echo datagram") from None
 
             if received_datagram != datagram_payload:
@@ -81,7 +81,7 @@ class EchoTest:
     @asynccontextmanager
     async def _connect(self, *, url: str) -> AsyncGenerator[WebTransportSession, None]:
         """Establish a new WebTransport session context for testing."""
-        async with WebTransportClient(config=self._config) as client:
+        async with WebTransportClient(configuration=self._configuration) as client:
             async with await client.connect(url=url) as session:
                 await session.wait_ready()
                 yield session

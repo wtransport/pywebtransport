@@ -1,19 +1,25 @@
 //! Unit tests for the `crate::protocol::events` module.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rstest::{fixture, rstest};
 
 use super::*;
 use crate::common::types::{
-    CommandId, ConnectionState, ErrorCode, ErrorSource, Headers, SessionId, SessionState,
-    StreamDirection, StreamId, StreamReceiveState, StreamSendState,
+    ApplicationErrorCode, CommandId, ConnectionState, ConnectionTermination, H3ErrorCode, Headers,
+    SessionId, SessionState, StreamDirection, StreamId, StreamReceiveState, StreamSendState,
 };
 use crate::protocol::connection::ConnectionDiagnostics;
 use crate::protocol::h3::H3Settings;
 use crate::protocol::session::{SessionDiagnostics, SessionEvent};
 use crate::protocol::stream::{StreamDiagnostics, StreamEvent};
+
+#[fixture]
+fn fixture_application_error_code() -> ApplicationErrorCode {
+    404
+}
 
 #[fixture]
 fn fixture_command_id() -> CommandId {
@@ -26,13 +32,8 @@ fn fixture_data() -> Bytes {
 }
 
 #[fixture]
-fn fixture_error_code() -> ErrorCode {
+fn fixture_error_code() -> H3ErrorCode {
     404
-}
-
-#[fixture]
-fn fixture_error_source() -> ErrorSource {
-    ErrorSource::Stream
 }
 
 #[fixture]
@@ -71,11 +72,9 @@ fn test_command_result_stream_data_content_success(fixture_data: Bytes) {
 
 #[rstest]
 #[case::connection_diagnostics(CommandResult::ConnectionDiagnostics(Box::new(ConnectionDiagnostics {
-    close_code: None,
-    close_reason: None,
-    closed_at: None,
     connected_at: None,
     connection_handle: 42,
+    error: None,
     is_client: true,
     local_goaway_sent: false,
     peer_enable_connect_protocol: 1,
@@ -95,9 +94,6 @@ fn test_command_result_stream_data_content_success(fixture_data: Bytes) {
 #[case::keying_material(CommandResult::KeyingMaterial(Bytes::from_static(b"key")))]
 #[case::none(CommandResult::None)]
 #[case::session_diagnostics(CommandResult::SessionDiagnostics(Box::new(SessionDiagnostics {
-    close_code: None,
-    close_reason: None,
-    closed_at: None,
     created_at: 0.0,
     data_consumed: 0,
     data_received: 0,
@@ -132,9 +128,9 @@ fn test_command_result_stream_data_content_success(fixture_data: Bytes) {
     created_at: 0.0,
     direction: StreamDirection::Bidirectional,
     is_peer_initiated: false,
-    receive_error_code: None,
+    receive_error: None,
     receive_state: Some(StreamReceiveState::Receive),
-    send_error_code: None,
+    send_error: None,
     send_state: Some(StreamSendState::Ready),
     session_id: 1,
     stream_id: 1,
@@ -161,6 +157,7 @@ fn test_effect_create_h3_request_stream_success(fixture_command_id: CommandId) {
 fn test_effect_emit_session_event_optional_fields_none_success(fixture_session_id: SessionId) {
     let effect = Effect::EmitSessionEvent {
         event: SessionEvent::Closed {
+            connection_error: None,
             error_code: None,
             reason: None,
             response_headers: None,
@@ -174,6 +171,7 @@ fn test_effect_emit_session_event_optional_fields_none_success(fixture_session_i
     if let Effect::EmitSessionEvent {
         event:
             SessionEvent::Closed {
+                connection_error,
                 error_code,
                 reason,
                 response_headers,
@@ -182,6 +180,7 @@ fn test_effect_emit_session_event_optional_fields_none_success(fixture_session_i
         ..
     } = effect
     {
+        assert!(connection_error.is_none());
         assert!(error_code.is_none());
         assert!(reason.is_none());
         assert!(response_headers.is_none());
@@ -193,11 +192,17 @@ fn test_effect_emit_session_event_optional_fields_none_success(fixture_session_i
 fn test_effect_emit_session_event_optional_fields_some_success(
     fixture_session_id: SessionId,
     fixture_headers: Headers,
-    fixture_error_code: ErrorCode,
+    fixture_application_error_code: ApplicationErrorCode,
 ) {
     let effect = Effect::EmitSessionEvent {
         event: SessionEvent::Closed {
-            error_code: Some(fixture_error_code),
+            connection_error: Some(Arc::new(ConnectionError {
+                h3_error_code: None,
+                quic_error_code: None,
+                reason: None,
+                termination: ConnectionTermination::IdleTimeout,
+            })),
+            error_code: Some(fixture_application_error_code),
             reason: Some("OK".to_owned()),
             response_headers: Some(fixture_headers.clone()),
             status_code: Some(403),
@@ -210,6 +215,7 @@ fn test_effect_emit_session_event_optional_fields_some_success(
     if let Effect::EmitSessionEvent {
         event:
             SessionEvent::Closed {
+                connection_error,
                 error_code,
                 reason,
                 response_headers,
@@ -218,7 +224,8 @@ fn test_effect_emit_session_event_optional_fields_some_success(
         ..
     } = effect
     {
-        assert_eq!(error_code, Some(fixture_error_code));
+        assert!(connection_error.is_some());
+        assert_eq!(error_code, Some(fixture_application_error_code));
         assert_eq!(reason, Some("OK".to_owned()));
         assert_eq!(response_headers, Some(fixture_headers));
         assert_eq!(status_code, Some(403));
@@ -260,20 +267,24 @@ fn test_effect_emit_stream_event_full_fields_success(
 #[rstest]
 fn test_effect_fail_user_command_structure_success(
     fixture_command_id: CommandId,
-    fixture_error_source: ErrorSource,
-    fixture_error_code: ErrorCode,
+    fixture_application_error_code: ApplicationErrorCode,
 ) {
     let effect = Effect::FailUserCommand {
         command_id: fixture_command_id,
-        error_code: Some(fixture_error_code),
+        error: CommandError::StreamTerminated {
+            error_code: Some(fixture_application_error_code),
+        },
         reason: Cow::Borrowed("failed"),
-        source: fixture_error_source,
     };
 
     assert!(matches!(effect, Effect::FailUserCommand { .. }));
 
-    if let Effect::FailUserCommand { source, .. } = effect {
-        assert_eq!(source, fixture_error_source);
+    if let Effect::FailUserCommand {
+        error: CommandError::StreamTerminated { error_code },
+        ..
+    } = effect
+    {
+        assert_eq!(error_code, Some(fixture_application_error_code));
     }
 }
 
@@ -416,29 +427,29 @@ fn test_protocol_event_h3_webtransport_stream_created_debug_formatting_success(
 }
 
 #[rstest]
-fn test_protocol_event_quic_connection_closed_properties_success(fixture_error_code: ErrorCode) {
-    let reason: Cow<'static, str> = Cow::Owned("connection timeout".to_owned());
+fn test_protocol_event_quic_connection_closed_properties_success(fixture_error_code: H3ErrorCode) {
+    let reason: Cow<'static, str> = Cow::Owned("closed by peer".to_owned());
     let event = ProtocolEvent::QuicConnectionClosed {
-        error_code: fixture_error_code,
-        reason: reason.clone(),
+        error: Arc::new(ConnectionError {
+            h3_error_code: Some(fixture_error_code),
+            quic_error_code: None,
+            reason: Some(reason.clone()),
+            termination: ConnectionTermination::PeerClose,
+        }),
     };
 
     assert!(matches!(event, ProtocolEvent::QuicConnectionClosed { .. }));
 
-    if let ProtocolEvent::QuicConnectionClosed {
-        error_code,
-        reason: event_reason,
-    } = event
-    {
-        assert_eq!(error_code, fixture_error_code);
-        assert_eq!(event_reason, reason);
+    if let ProtocolEvent::QuicConnectionClosed { error } = event {
+        assert_eq!(error.h3_error_code, Some(fixture_error_code));
+        assert_eq!(error.reason, Some(reason));
     }
 }
 
 #[rstest]
 fn test_protocol_event_quic_stop_sending_received_success(
     fixture_stream_id: StreamId,
-    fixture_error_code: ErrorCode,
+    fixture_error_code: H3ErrorCode,
 ) {
     let event = ProtocolEvent::QuicStopSendingReceived {
         error_code: fixture_error_code,
@@ -529,11 +540,11 @@ fn test_protocol_event_user_reject_session_success(
 fn test_protocol_event_user_stop_stream_success(
     fixture_command_id: CommandId,
     fixture_stream_id: StreamId,
-    fixture_error_code: ErrorCode,
+    fixture_application_error_code: ApplicationErrorCode,
 ) {
     let event = ProtocolEvent::UserStopStream {
         command_id: fixture_command_id,
-        error_code: fixture_error_code,
+        error_code: fixture_application_error_code,
         stream_id: fixture_stream_id,
     };
 

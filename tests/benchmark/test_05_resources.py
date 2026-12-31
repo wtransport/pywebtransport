@@ -11,7 +11,7 @@ import psutil
 import pytest
 from pytest_benchmark.fixture import BenchmarkFixture
 
-from pywebtransport import ClientConfig, WebTransportClient, WebTransportSession
+from pywebtransport import ClientConfiguration, WebTransportClient, WebTransportSession
 
 SERVER_URL_BASE: Final[str] = "https://127.0.0.1:4433"
 CONNECTION_COUNT: Final[int] = 3000
@@ -21,13 +21,15 @@ logging.basicConfig(level=logging.CRITICAL, format="%(asctime)s - %(name)s - %(l
 
 
 @pytest.fixture
-def client_config() -> ClientConfig:
-    return ClientConfig(max_connections=4000, connect_timeout=60.0, verify_mode=ssl.CERT_NONE)
+def client_configuration() -> ClientConfiguration:
+    return ClientConfiguration(max_connections=4000, connect_timeout=60.0, verify_mode=ssl.CERT_NONE)
 
 
 class TestResources:
 
-    def test_idle_memory_footprint(self, *, benchmark: BenchmarkFixture, client_config: ClientConfig) -> None:
+    def test_idle_memory_footprint(
+        self, *, benchmark: BenchmarkFixture, client_configuration: ClientConfiguration
+    ) -> None:
         url = f"{SERVER_URL_BASE}/latency"
         process = psutil.Process(pid=os.getpid())
 
@@ -38,7 +40,7 @@ class TestResources:
 
                 sessions: list[WebTransportSession] = []
 
-                async with WebTransportClient(config=client_config) as client:
+                async with WebTransportClient(configuration=client_configuration) as client:
                     try:
                         semaphore = asyncio.Semaphore(value=100)
 

@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::slice;
 use std::sync::{Arc, mpsc};
 use std::task::Poll;
-use std::thread::{Builder, JoinHandle};
+use std::thread::{self, Builder, JoinHandle};
 use std::time::Instant;
 
 use bytes::BytesMut;
@@ -21,7 +21,7 @@ use tokio::select;
 use tokio::time::{self, Instant as TokioInstant};
 use tracing::debug;
 
-use crate::common::config::{RustClientConfig, RustServerConfig};
+use crate::common::configuration::{RustClientConfiguration, RustServerConfiguration};
 use crate::runtime::channel::{RuntimeCommand, RuntimeCommandRx, RuntimeEvent, RuntimeEventTx};
 use crate::transport::endpoint::TransportEndpoint;
 
@@ -61,6 +61,11 @@ impl Reactor {
             });
         }
 
+        debug!(
+            "runtime_reactor create actual={:?}",
+            endpoint.local_addresses()
+        );
+
         Ok(Self {
             command_rx,
             datagram_workspace: vec![0u8; UDP_DATAGRAM_WORKSPACE_SIZE].into_boxed_slice(),
@@ -74,7 +79,7 @@ impl Reactor {
 
     pub(crate) fn start_client(
         command_rx: RuntimeCommandRx,
-        config: RustClientConfig,
+        configuration: RustClientConfiguration,
         event_tx: RuntimeEventTx,
         waker: WakerCallback,
     ) -> io::Result<(JoinHandle<()>, Vec<SocketAddr>)> {
@@ -82,14 +87,14 @@ impl Reactor {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         ];
-        let sockets = Self::bind_sockets(&addresses)?;
+        let sockets = Self::bind_sockets(&addresses, false)?;
         let local_addresses = sockets
             .iter()
             .map(|(socket, _)| socket.local_addr())
             .collect::<io::Result<Vec<_>>>()?;
         let may_fragment = sockets.iter().any(|(_, state)| state.may_fragment());
         let endpoint =
-            TransportEndpoint::new_client(config, local_addresses.clone(), may_fragment)?;
+            TransportEndpoint::new_client(configuration, local_addresses.clone(), may_fragment)?;
         let reactor_thread = Self::start(command_rx, endpoint, event_tx, sockets, waker)?;
 
         Ok((reactor_thread, local_addresses))
@@ -97,32 +102,36 @@ impl Reactor {
 
     pub(crate) fn start_server(
         command_rx: RuntimeCommandRx,
-        config: RustServerConfig,
+        configuration: RustServerConfiguration,
         event_tx: RuntimeEventTx,
         waker: WakerCallback,
     ) -> io::Result<(JoinHandle<()>, Vec<SocketAddr>)> {
-        let bind_address = (config.bind_host.as_str(), config.bind_port);
+        let bind_address = (configuration.bind_host.as_str(), configuration.bind_port);
         let addresses: Vec<SocketAddr> = bind_address.to_socket_addrs()?.collect();
-        let sockets = Self::bind_sockets(&addresses)?;
+        let sockets = Self::bind_sockets(&addresses, true)?;
         let local_addresses = sockets
             .iter()
             .map(|(socket, _)| socket.local_addr())
             .collect::<io::Result<Vec<_>>>()?;
         let may_fragment = sockets.iter().any(|(_, state)| state.may_fragment());
         let endpoint =
-            TransportEndpoint::new_server(config, local_addresses.clone(), may_fragment)?;
+            TransportEndpoint::new_server(configuration, local_addresses.clone(), may_fragment)?;
         let reactor_thread = Self::start(command_rx, endpoint, event_tx, sockets, waker)?;
 
         Ok((reactor_thread, local_addresses))
     }
 
-    fn bind_sockets(addresses: &[SocketAddr]) -> io::Result<Vec<(UdpSocket, UdpSocketState)>> {
+    fn bind_sockets(
+        addresses: &[SocketAddr],
+        is_port_shared: bool,
+    ) -> io::Result<Vec<(UdpSocket, UdpSocketState)>> {
         let mut sockets = Vec::new();
         let mut ipv4_bound = false;
         let mut ipv6_bound = false;
         let mut last_error = None;
+        let mut shared_port = None;
 
-        for address in addresses {
+        for mut address in addresses.iter().copied() {
             if address.is_ipv4() && ipv4_bound {
                 continue;
             }
@@ -130,14 +139,21 @@ impl Reactor {
                 continue;
             }
 
+            if let Some(port) = shared_port {
+                address.set_port(port);
+            }
+
             match UdpSocket::bind(address) {
                 Err(e) => {
-                    debug!("sys_socket create failed actual={address} err={e:?}");
+                    debug!("runtime_socket create failed actual={address:?} error={e:?}");
                     last_error = Some(e);
                 }
                 Ok(socket) => {
                     socket.set_nonblocking(true)?;
                     let state = UdpSocketState::new((&socket).into())?;
+                    if is_port_shared && shared_port.is_none() {
+                        shared_port = Some(socket.local_addr()?.port());
+                    }
                     sockets.push((socket, state));
                     if address.is_ipv4() {
                         ipv4_bound = true;
@@ -158,6 +174,7 @@ impl Reactor {
 
     async fn flush_transmits(&mut self) {
         let now_instant = Instant::now();
+        let now = now_instant.duration_since(self.start_instant).as_secs_f64();
 
         loop {
             let max_datagrams = self
@@ -167,7 +184,8 @@ impl Reactor {
                 .min()
                 .unwrap_or(1);
 
-            let Some(transmit) = self.endpoint.poll_transmit(max_datagrams, now_instant) else {
+            let Some(transmit) = self.endpoint.poll_transmit(max_datagrams, now, now_instant)
+            else {
                 break;
             };
 
@@ -330,10 +348,6 @@ impl Reactor {
             self.flush_transmits().await;
             self.flush_transport_events();
         }
-
-        self.event_tx.push(RuntimeEvent::ReactorShutdown);
-
-        (self.waker)();
     }
 
     async fn send_transmit(&self, transmit: &QuicTransmit) {
@@ -368,7 +382,7 @@ impl Reactor {
                     .await;
 
                 if let Err(e) = result {
-                    debug!("sys_socket send failed err={e:?}");
+                    debug!("runtime_socket send failed actual={address:?} error={e:?}");
                 }
             }
         }
@@ -389,7 +403,7 @@ impl Reactor {
                 .spawn(move || {
                     let runtime = match TokioBuilder::new_current_thread().enable_all().build() {
                         Err(e) => {
-                            debug!("rt create failed err={e:?}");
+                            debug!("runtime_reactor create failed error={e:?}");
                             tx.send(Err(e)).ok();
                             return;
                         }
@@ -400,7 +414,7 @@ impl Reactor {
                         let reactor =
                             match Self::new(command_rx, endpoint, event_tx, sockets, waker) {
                                 Err(e) => {
-                                    debug!("rt_reactor create failed err={e:?}");
+                                    debug!("runtime_reactor create failed error={e:?}");
                                     tx.send(Err(e)).ok();
                                     return;
                                 }
@@ -416,6 +430,17 @@ impl Reactor {
         rx.recv().map_err(Error::other)??;
 
         Ok(reactor_thread)
+    }
+}
+
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        debug!("runtime_reactor destroy");
+        self.event_tx.push(RuntimeEvent::ReactorShutdown {
+            is_panicking: thread::panicking(),
+        });
+
+        (self.waker)();
     }
 }
 

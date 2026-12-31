@@ -1,4 +1,4 @@
-//! Unit tests for the `crate::common::config` module.
+//! Unit tests for the `crate::common::configuration` module.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,27 +8,27 @@ use super::*;
 fn assert_send_sync<T: Send + Sync>() {}
 
 #[test]
-fn test_config_memory_footprint() {
-    let base_size = size_of::<RustBaseConfig>();
+fn test_configuration_memory_footprint() {
+    let base_size = size_of::<RustBaseConfiguration>();
     assert!(base_size <= 384);
 
-    let client_size = size_of::<RustClientConfig>();
+    let client_size = size_of::<RustClientConfiguration>();
     assert!(client_size <= 512);
 
-    let server_size = size_of::<RustServerConfig>();
+    let server_size = size_of::<RustServerConfiguration>();
     assert!(server_size <= 512);
 }
 
 #[test]
-fn test_config_structures_are_thread_safe() {
-    assert_send_sync::<RustBaseConfig>();
-    assert_send_sync::<RustClientConfig>();
-    assert_send_sync::<RustServerConfig>();
+fn test_configuration_structures_are_thread_safe() {
+    assert_send_sync::<RustBaseConfiguration>();
+    assert_send_sync::<RustClientConfiguration>();
+    assert_send_sync::<RustServerConfiguration>();
 }
 
 #[test]
-fn test_config_structures_instantiation_and_derives() {
-    let base = RustBaseConfig {
+fn test_configuration_structures_instantiation_and_derives() {
+    let base = RustBaseConfiguration {
         close_timeout: Duration::from_secs_f64(5.0),
         congestion_control_algorithm: "cubic".to_owned(),
         connection_receive_window: 16 * 1024 * 1024,
@@ -49,13 +49,12 @@ fn test_config_structures_instantiation_and_derives() {
         max_streams_bidi: 100,
         max_streams_uni: 100,
         max_udp_payload_size: 1472,
-        max_write_buffer_size: 1024 * 1024,
         pending_datagram_ttl: None,
         session_receive_window: 4 * 1024 * 1024,
         stream_receive_window: 1024 * 1024,
     };
 
-    let server = RustServerConfig {
+    let server = RustServerConfiguration {
         base: base.clone(),
         bind_host: "127.0.0.1".to_owned(),
         bind_port: 4433,
@@ -73,10 +72,10 @@ fn test_config_structures_instantiation_and_derives() {
     assert!(server.certfile.ends_with("cert.pem"));
 
     let server_debug_output = format!("{server:?}");
-    assert!(server_debug_output.contains("RustServerConfig"));
+    assert!(server_debug_output.contains("RustServerConfiguration"));
     assert!(server_debug_output.contains("bind_port: 4433"));
 
-    let client = RustClientConfig {
+    let client = RustClientConfiguration {
         base: base.clone(),
         cafile: None,
         certfile: None,
@@ -90,6 +89,6 @@ fn test_config_structures_instantiation_and_derives() {
     assert!(client.verify_server_certificate);
 
     let client_debug_output = format!("{client:?}");
-    assert!(client_debug_output.contains("RustClientConfig"));
+    assert!(client_debug_output.contains("RustClientConfiguration"));
     assert!(client_debug_output.contains("verify_server_certificate: true"));
 }
