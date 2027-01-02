@@ -1,5 +1,5 @@
 project = "PyWebTransport"
-copyright = "2025-2026 The WTransport Authors"
+copyright = "2025-2027 The WTransport Authors"
 
 extensions = ["sphinx.ext.autodoc"]
 
