@@ -11,8 +11,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_queue::SegQueue;
-use quinn_proto::{EcnCodepoint as QuicEcnCodepoint, Transmit as QuicTransmit};
-use quinn_udp::UdpSocketState;
+use quinn_proto::Transmit as QuicTransmit;
+use quinn_udp::{EcnCodepoint as UdpEcnCodepoint, Transmit as UdpTransmit, UdpSocketState};
 use rstest::rstest;
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -922,19 +922,17 @@ async fn test_receive_datagrams_with_ecn_codepoint_forwards_datagram() {
         assert_eq!("ok", "err");
         unreachable!()
     };
-    let Ok(sender) = TokioUdpSocket::bind("127.0.0.1:0").await else {
-        assert_eq!("ok", "err");
-        unreachable!()
-    };
-    let Ok(()) = sender.set_tos_v4(QuicEcnCodepoint::Ect0 as u32) else {
-        assert_eq!("ok", "err");
-        unreachable!()
+    let (sender, state) = bind_socket();
+    let datagram = create_unsupported_version_datagram();
+    let transmit = UdpTransmit {
+        destination: address,
+        ecn: Some(UdpEcnCodepoint::Ect0),
+        contents: &datagram,
+        segment_size: None,
+        src_ip: None,
     };
     let mut buffer = [0u8; 1200];
-    let Ok(_) = sender
-        .send_to(&create_unsupported_version_datagram(), address)
-        .await
-    else {
+    let Ok(()) = state.try_send((&sender).into(), &transmit) else {
         assert_eq!("ok", "err");
         unreachable!()
     };
@@ -944,7 +942,7 @@ async fn test_receive_datagrams_with_ecn_codepoint_forwards_datagram() {
 
     wait_until(|| {
         matches!(
-            sender.try_recv_from(&mut buffer),
+            sender.recv_from(&mut buffer),
             Ok((_, remote_address)) if remote_address == address
         )
     })
