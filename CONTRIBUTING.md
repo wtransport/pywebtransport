@@ -76,8 +76,7 @@ Execute `cargo-deny` and `pip-audit` to validate supply chain integrity. Passing
 ## Commit & PR Process
 
 1.  **Commit**: Sign-off is mandatory (`git commit -s`). Follow Conventional Commits.
-2.  **Changelog**: Add a user-facing entry to `CHANGELOG.md` under `Unreleased`.
-3.  **Submission**: Open a PR against `main` with technical rationale.
+2.  **Submission**: Open a PR against `main` with technical rationale.
 
 ## Release Process
 
