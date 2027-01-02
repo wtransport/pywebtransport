@@ -240,6 +240,16 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: dist/*.whl
 
+  conclusion:
+    needs: [lint, audit, test, build-sdist, build-wheels]
+    if: always()
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Report failure
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          exit 1
+
   publish-image:
     needs: [build-sdist, build-wheels]
     if: startsWith(github.ref, 'refs/tags/')
