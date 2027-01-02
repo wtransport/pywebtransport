@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 bytes = "1.12.2"
 crossbeam-queue = "0.3.14"
-pyo3 = { version = "0.30.1", features = ["abi3-py312", "extension-module"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
 quinn-proto = { version = "0.11.19", default-features = false, features = [
     "bloom",
     "rustls-aws-lc-rs",

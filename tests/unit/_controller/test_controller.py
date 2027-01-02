@@ -778,12 +778,18 @@ class TestEndpointController:
         mocker.patch(target="socket.socketpair", return_value=(read_socket, write_socket))
         loop = asyncio.get_running_loop()
         endpoint_future: asyncio.Future[Any] = loop.create_future()
-        mocker.patch.object(target=loop, attribute="run_in_executor", return_value=endpoint_future)
+        starting_event = asyncio.Event()
+
+        def mock_run_in_executor(*args: Any, **kwargs: Any) -> asyncio.Future[Any]:
+            starting_event.set()
+            return endpoint_future
+
+        mocker.patch.object(target=loop, attribute="run_in_executor", side_effect=mock_run_in_executor)
         controller = EndpointController(
             connection_factory=mock_connection_factory, configuration=mock_configuration, is_client=True
         )
         start_task = asyncio.create_task(coro=controller.start())
-        await asyncio.sleep(delay=0.01)
+        await starting_event.wait()
 
         start_task.cancel()
         await asyncio.sleep(delay=0)
@@ -814,12 +820,18 @@ class TestEndpointController:
         mocker.patch(target="socket.socketpair", return_value=(read_socket, write_socket))
         loop = asyncio.get_running_loop()
         endpoint_future: asyncio.Future[Any] = loop.create_future()
-        mocker.patch.object(target=loop, attribute="run_in_executor", return_value=endpoint_future)
+        starting_event = asyncio.Event()
+
+        def mock_run_in_executor(*args: Any, **kwargs: Any) -> asyncio.Future[Any]:
+            starting_event.set()
+            return endpoint_future
+
+        mocker.patch.object(target=loop, attribute="run_in_executor", side_effect=mock_run_in_executor)
         controller = EndpointController(
             connection_factory=mock_connection_factory, configuration=mock_configuration, is_client=True
         )
         start_task = asyncio.create_task(coro=controller.start())
-        await asyncio.sleep(delay=0.01)
+        await starting_event.wait()
 
         close_task = asyncio.create_task(coro=controller.close())
         await asyncio.sleep(delay=0)
@@ -921,6 +933,8 @@ class TestEndpointController:
         mock_configuration: Any,
         mock_connection_factory: Any,
     ) -> None:
+        clearing_event = asyncio.Event()
+        mock_waker.clear.side_effect = clearing_event.set
         mocker.patch(target="pywebtransport._controller.controller.Endpoint", return_value=mock_endpoint)
         mocker.patch(target="pywebtransport._controller.controller.Waker", return_value=mock_waker)
         controller = EndpointController(
@@ -935,7 +949,7 @@ class TestEndpointController:
         mock_endpoint.poll_runtime_events.assert_called_once()
 
         controller._write_socket.send(b"\x01")
-        await asyncio.sleep(delay=0.01)
+        await clearing_event.wait()
 
         mock_waker.clear.assert_called_once()
         assert mock_endpoint.poll_runtime_events.call_count == 2
