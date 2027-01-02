@@ -20,7 +20,7 @@ isort==9.0.2
     # via pywebtransport (pyproject.toml)
 librt==0.17.0
     # via mypy
-maturin[patchelf]==1.17.3
+maturin==1.17.3
     # via pywebtransport (pyproject.toml)
 mccabe==0.7.0
     # via flake8
@@ -36,8 +36,6 @@ packaging==26.4
     # via
     #   black
     #   pytest
-patchelf==0.19.3.0
-    # via maturin
 pathspec==1.1.1
     # via
     #   black
