@@ -1,7 +1,7 @@
 <div align="center">
   <img
     src="https://raw.githubusercontent.com/wtransport/pywebtransport/main/docs/assets/favicon.svg"
-    alt="PyWebTransport Logo"
+    alt="WTransport Logo"
     width="100"
   />
 
